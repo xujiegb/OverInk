@@ -1,6 +1,7 @@
 // AppKit overlay windows and the macOS 27 direct-touch bridge.
 // Cocoa and SDL handles stay inside Objective-C. Rust passes scalar IDs.
 #import <AppKit/AppKit.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -25,6 +26,21 @@ static NSWindow *OverInkCocoaWindow(SDL_Window *window) {
     }
     return (__bridge NSWindow *)SDL_GetPointerProperty(
         SDL_GetWindowProperties(window), "SDL.window.cocoa.window", NULL);
+}
+
+bool overink_macos_configure_metal(uint32_t window_id, intptr_t tag, bool extended) {
+    if (![NSThread isMainThread] || tag == 0) {
+        return false;
+    }
+    id layer = [OverInkCocoaWindow(SDL_GetWindowFromID(window_id)).contentView viewWithTag:tag].layer;
+    if (![layer isKindOfClass:CAMetalLayer.class]) {
+        return false;
+    }
+    [layer setMaximumDrawableCount:2];
+    if (!extended) {
+        [layer setColorspace:NSColorSpace.sRGBColorSpace.CGColorSpace];
+    }
+    return true;
 }
 
 void overink_macos_remove_metal_view(uint32_t window_id, intptr_t tag) {

@@ -15,6 +15,11 @@ unsafe extern "C" {
     ) -> u32;
     pub(crate) safe fn overink_macos_raise_overlay(window_id: u32, keyboard: bool) -> bool;
     pub(crate) safe fn overink_macos_order_toolbar(canvas_id: u32, toolbar_id: u32);
+    pub(super) safe fn overink_macos_configure_metal(
+        window_id: u32,
+        tag: isize,
+        extended: bool,
+    ) -> bool;
     pub(super) safe fn overink_macos_remove_metal_view(window_id: u32, tag: isize);
     pub(crate) safe fn overink_macos_set_passthrough(
         window_id: u32,
@@ -101,9 +106,10 @@ pub extern "C" fn overink_macos_touch_event(
 #[cfg(test)]
 mod tests {
     use super::{
-        overink_macos_create_overlay, overink_macos_destroy_overlay, overink_macos_install_pencil,
-        overink_macos_install_touch, overink_macos_raise_overlay, overink_macos_set_passthrough,
-        overink_macos_take_pencil, overink_macos_uninstall_pencil, overink_macos_uninstall_touch,
+        overink_macos_configure_metal, overink_macos_create_overlay, overink_macos_destroy_overlay,
+        overink_macos_install_pencil, overink_macos_install_touch, overink_macos_raise_overlay,
+        overink_macos_set_passthrough, overink_macos_take_pencil, overink_macos_uninstall_pencil,
+        overink_macos_uninstall_touch,
     };
 
     #[test]
@@ -114,11 +120,12 @@ mod tests {
                 overink_macos_raise_overlay(u32::MAX, false),
                 overink_macos_destroy_overlay(u32::MAX),
                 overink_macos_set_passthrough(u32::MAX, true, true),
+                overink_macos_configure_metal(u32::MAX, 1, false),
             )
         })
         .join()
         .map_err(|_| "Off-main-thread overlay bridge panicked")?;
-        assert_eq!(result, (0, false, false, false));
+        assert_eq!(result, (0, false, false, false, false));
         Ok(())
     }
 

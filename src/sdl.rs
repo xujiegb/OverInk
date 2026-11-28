@@ -109,8 +109,6 @@ enum SdlNativeAction<'a> {
         Option<&'a SDL_FRect>,
         Option<&'a SDL_FRect>,
     ),
-    #[cfg(test)]
-    ReadSurfacePixel(&'a OwnedSurface, i32, i32),
     ClipboardRead,
     ReadError,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -149,8 +147,6 @@ enum SdlNativeResult {
     #[cfg(target_os = "windows")]
     WindowsMonitor(Option<usize>),
     ColorProperty((bool, f32)),
-    #[cfg(test)]
-    Pixel(Option<[u8; 4]>),
 }
 
 impl SdlNativeResult {
@@ -221,15 +217,6 @@ impl SdlNativeResult {
             value
         } else {
             (false, 1.)
-        }
-    }
-
-    #[cfg(test)]
-    fn pixel(self) -> Option<[u8; 4]> {
-        if let Self::Pixel(value) = self {
-            value
-        } else {
-            None
         }
     }
 
@@ -380,24 +367,6 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                     false
                 };
                 SdlNativeResult::Success(success)
-            }
-            #[cfg(test)]
-            SdlNativeAction::ReadSurfacePixel(surface, x, y) => {
-                let [mut r, mut g, mut b, mut a] = [0; 4];
-                let pixel = if SDL_ReadSurfacePixel(
-                    surface.as_non_null().as_ptr(),
-                    x,
-                    y,
-                    &mut r,
-                    &mut g,
-                    &mut b,
-                    &mut a,
-                ) {
-                    Some([r, g, b, a])
-                } else {
-                    None
-                };
-                SdlNativeResult::Pixel(pixel)
             }
             SdlNativeAction::ClipboardRead => {
                 // SDL owns the returned allocation until the RAII guard drops.
@@ -3073,7 +3042,7 @@ impl Renderer {
             };
             #[cfg(target_os = "macos")]
             if name == "metal" {
-                crate::native::macos::configure_metal(raw, extended);
+                crate::native::macos::configure_metal(window, extended);
             }
             SDL_SetRenderDrawBlendMode(raw.as_ptr(), SDL_BLENDMODE_BLEND);
             // One shared frame clock paces both windows. Two blocking presents
@@ -3341,7 +3310,7 @@ pub struct TestSurface {
 #[cfg(test)]
 pub struct TestRenderer {
     renderer: Renderer,
-    _canvas: sdl3::render::SurfaceCanvas<'static>,
+    canvas: sdl3::render::SurfaceCanvas<'static>,
 }
 
 #[cfg(test)]
@@ -3392,42 +3361,65 @@ impl TestSurface {
                 extended: false,
                 name: "software".into(),
             },
-            _canvas: canvas,
+            canvas,
         })
     }
 
     pub fn size(&self) -> [i32; 2] {
         self.dimensions
     }
+}
 
-    fn read_pixel(
-        surface: &OwnedSurface,
-        dimensions: [i32; 2],
-        x: i32,
-        y: i32,
-    ) -> Result<[u8; 4], String> {
-        if x < 0 || y < 0 || x >= dimensions[0] || y >= dimensions[1] {
+#[cfg(test)]
+impl TestRenderer {
+    fn readback(&self) -> Result<sdl3::surface::Surface<'static>, String> {
+        use sdl3::pixels::PixelFormat;
+        let surface = self
+            .canvas
+            .read_pixels(None)
+            .map_err(|error| error.to_string())?;
+        if surface.pixel_format_enum() == PixelFormat::RGBA32 {
+            Ok(surface)
+        } else {
+            surface
+                .convert_format(PixelFormat::RGBA32)
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    pub fn pixel(&self, x: i32, y: i32) -> Result<[u8; 4], String> {
+        let surface = self.readback()?;
+        let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
+            return Err("Pixel is outside the test surface".into());
+        };
+        let (width, height) = surface.size();
+        if x >= width || y >= height {
             return Err("Pixel is outside the test surface".into());
         }
-        sdl_native(SdlNativeAction::ReadSurfacePixel(surface, x, y))
-            .pixel()
-            .ok_or_else(error)
+        let offset = y as usize * surface.pitch() as usize + x as usize * 4;
+        surface.with_lock(|pixels| {
+            pixels
+                .get(offset..offset + 4)
+                .and_then(|pixel| pixel.try_into().ok())
+                .ok_or_else(|| "Incomplete SDL pixel readback".into())
+        })
     }
 
-    pub fn pixel(renderer: &Renderer, x: i32, y: i32) -> Result<[u8; 4], String> {
-        let (surface, dimensions, _) = OwnedSurface::readback(renderer, None)?;
-        Self::read_pixel(&surface, dimensions, x, y)
-    }
-
-    pub fn pixels(renderer: &Renderer) -> Result<Vec<[u8; 4]>, String> {
-        let (surface, [width, height], _) = OwnedSurface::readback(renderer, None)?;
-        let mut pixels = Vec::with_capacity(width as usize * height as usize);
-        for y in 0..height {
-            for x in 0..width {
-                pixels.push(Self::read_pixel(&surface, [width, height], x, y)?);
+    pub fn pixels(&self) -> Result<Vec<[u8; 4]>, String> {
+        let surface = self.readback()?;
+        let (width, height) = surface.size();
+        let pitch = surface.pitch() as usize;
+        let row_bytes = width as usize * 4;
+        surface.with_lock(|pixels| {
+            if pitch == 0 || row_bytes > pitch || pixels.len() / pitch < height as usize {
+                return Err("Incomplete SDL pixel readback".into());
             }
-        }
-        Ok(pixels)
+            let mut result = Vec::with_capacity(width as usize * height as usize);
+            for row in pixels.chunks_exact(pitch).take(height as usize) {
+                result.extend_from_slice(row[..row_bytes].as_chunks::<4>().0);
+            }
+            Ok(result)
+        })
     }
 }
 
@@ -3569,8 +3561,8 @@ mod tests {
                 h: 3.,
             },
         )?;
-        assert_eq!(TestSurface::pixel(&renderer, 1, 0)?, [21, 35, 53, 255]);
-        assert_eq!(TestSurface::pixel(&renderer, 0, 2)?, [38, 61, 80, 255]);
+        assert_eq!(renderer.pixel(1, 0)?, [21, 35, 53, 255]);
+        assert_eq!(renderer.pixel(0, 2)?, [38, 61, 80, 255]);
         Ok(())
     }
 

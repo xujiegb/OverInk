@@ -10,4 +10,5 @@ fn main() {
         .flag("-fobjc-arc")
         .compile("overink_direct_touch");
     println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=QuartzCore");
 }

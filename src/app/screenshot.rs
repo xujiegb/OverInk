@@ -1057,15 +1057,15 @@ mod tests {
         assert!(screenshot.select(SelectionEvent::Move(pointer, pos2(70., 60.)), size));
         renderer.clear([0.; 4])?;
         screenshot.paint_selection(&renderer, size, 2., [0., 1., 0.], None)?;
-        assert_eq!(TestSurface::pixel(&renderer, 40, 40)?, [0; 4]);
-        assert_eq!(TestSurface::pixel(&renderer, 20, 22)?, [0, 255, 0, 255]);
-        assert!((74..=77).contains(&TestSurface::pixel(&renderer, 5, 5)?[3]));
+        assert_eq!(renderer.pixel(40, 40)?, [0; 4]);
+        assert_eq!(renderer.pixel(20, 22)?, [0, 255, 0, 255]);
+        assert!((74..=77).contains(&renderer.pixel(5, 5)?[3]));
 
         assert!(screenshot.select(SelectionEvent::Move(pointer, pos2(35., 35.)), size));
         renderer.clear([0.; 4])?;
         screenshot.paint_selection(&renderer, size, 2., [0., 1., 0.], None)?;
-        assert_eq!(TestSurface::pixel(&renderer, 28, 28)?, [0; 4]);
-        assert!((74..=77).contains(&TestSurface::pixel(&renderer, 40, 40)?[3]));
+        assert_eq!(renderer.pixel(28, 28)?, [0; 4]);
+        assert!((74..=77).contains(&renderer.pixel(40, 40)?[3]));
         Ok(())
     }
 
@@ -1125,8 +1125,8 @@ mod tests {
                             scale,
                         }),
                     )?;
-                    let expected = TestSurface::pixels(&direct)?;
-                    let actual = TestSurface::pixels(&optimized)?;
+                    let expected = direct.pixels()?;
+                    let actual = optimized.pixels()?;
                     let difference = expected.iter().zip(&actual).position(|(a, b)| a != b);
                     assert_eq!(
                         difference, None,
@@ -1240,16 +1240,9 @@ mod tests {
 
         let cancelled = AtomicU8::new(SAVE_PENDING);
         assert!(
-            write_screenshot(
-                &image,
-                Destination::Folder(missing.clone()),
-                false,
-                1.,
-                &cancelled
-            )
-            .is_err()
+            write_screenshot(&image, Destination::Folder(missing), false, 1., &cancelled).is_err()
         );
-        assert!(!missing.exists());
+        assert_eq!(std::fs::read_dir(folder.path())?.count(), 0);
         let save = || {
             write_screenshot(
                 &image,

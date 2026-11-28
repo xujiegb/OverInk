@@ -880,34 +880,51 @@ fn ink_bands(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec<SDL_
         }
         true
     });
-    let mut bands = Vec::new();
-    for (row, (left, right, mut covered_rows)) in spans.into_iter().enumerate() {
-        // A band can contain disjoint strokes. Preserve the gaps between them
-        // even when both fall inside the same 32-row bucket.
-        while covered_rows != 0 {
-            let first = covered_rows.trailing_zeros();
-            let length = (covered_rows >> first).trailing_ones();
-            covered_rows &= !((u32::MAX >> (u32::BITS - length)) << first);
-            append_ink_band(
-                &mut bands,
-                SDL_Rect {
-                    x: left,
-                    y: region.y + row as i32 * INK_BAND_HEIGHT + first as i32,
-                    w: right - left,
-                    h: length as i32,
-                },
-            );
-            if bands.len() > MAX_INK_TILES {
-                return Vec::new();
-            }
-        }
-    }
+    let spans = &spans[..count as usize];
+    // Keep the coarser layout available when splitting every transparent gap
+    // would exceed the texture budget and force a much larger grid.
+    let bands = collect_ink_bands(spans, region.y, true)
+        .or_else(|| collect_ink_bands(spans, region.y, false))
+        .unwrap_or_default();
     // Leave dense pages on the single blit path.
     let painted = bands.iter().copied().map(rect_area).sum::<i64>();
     if painted * 4 >= rect_area(region) * 3 {
         return Vec::new();
     }
     bands
+}
+
+fn collect_ink_bands(
+    spans: &[(i32, i32, u32)],
+    top: i32,
+    split_gaps: bool,
+) -> Option<Vec<SDL_Rect>> {
+    let mut bands = Vec::new();
+    for (row, &(left, right, mut covered_rows)) in spans.iter().enumerate() {
+        // Disjoint ink can fall inside the same 32-row bucket.
+        while covered_rows != 0 {
+            let first = covered_rows.trailing_zeros();
+            let height = if split_gaps {
+                (covered_rows >> first).trailing_ones()
+            } else {
+                u32::BITS - covered_rows.leading_zeros() - first
+            };
+            covered_rows &= !((u32::MAX >> (u32::BITS - height)) << first);
+            append_ink_band(
+                &mut bands,
+                SDL_Rect {
+                    x: left,
+                    y: top + row as i32 * INK_BAND_HEIGHT + first as i32,
+                    w: right - left,
+                    h: height as i32,
+                },
+            );
+            if bands.len() > MAX_INK_TILES {
+                return None;
+            }
+        }
+    }
+    Some(bands)
 }
 
 fn append_ink_band(bands: &mut Vec<SDL_Rect>, band: SDL_Rect) {
@@ -1752,10 +1769,10 @@ mod tests {
             }
         }
         fn pixel(&self, x: i32, y: i32) -> Result<[u8; 4], String> {
-            TestSurface::pixel(&self.renderer, x, y)
+            self.renderer.pixel(x, y)
         }
         fn pixels(&self) -> Result<Vec<[u8; 4]>, String> {
-            TestSurface::pixels(&self.renderer)
+            self.renderer.pixels()
         }
         fn history(&self, ink: &mut Ink, app: &mut App) -> TestResult {
             self.renderer.clear([0.; 4])?;
@@ -2151,6 +2168,37 @@ mod tests {
         assert_eq!(bands.len(), 2);
         assert!(bands[0].y + bands[0].h < 16);
         assert!(bands[1].y > 16);
+        Ok(())
+    }
+
+    #[test]
+    fn fragmented_bands_keep_the_coarse_layout_within_the_texture_limit() -> TestResult {
+        let size = [960, 1600];
+        let canvas = TestCanvas::new(size)?;
+        let mut app = app();
+        app.history.append((0..24).flat_map(|bucket| {
+            [7., 25.].into_iter().map(move |offset| Stroke {
+                tool: Tool::Pen,
+                color: InkColor::default(),
+                width: 1.,
+                opacity: 1.,
+                pressure_curve: 1.,
+                pressure_enabled: false,
+                points: [16., 912.]
+                    .into_iter()
+                    .map(|x| Point::new(x, (bucket * 64) as f32 + offset, 1., [0.; 2]))
+                    .collect(),
+            })
+        }));
+        let full = SDL_Rect {
+            x: 0,
+            y: 0,
+            w: size[0],
+            h: size[1],
+        };
+        let bands = ink_bands(&canvas.frame(), &app.history, full);
+        assert_eq!(bands.len(), 24);
+        assert!(bands.iter().all(|band| band.h < INK_BAND_HEIGHT));
         Ok(())
     }
 
