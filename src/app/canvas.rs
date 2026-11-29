@@ -979,7 +979,10 @@ impl Canvas {
                         && page.input.touches.is_empty()
                         && page.input.pending_erasures.is_empty())
                     .then(|| Ink::clear_color(page))
-                    .filter(|clear| clear[..3] == [0.; 3] || self.render.software_output_is_rgb8())
+                    .filter(|clear| {
+                        clear[..3] == [0.; 3]
+                            || self.render.software_output() != SoftwareOutput::Other
+                    })
                     .map(|clear| SoftwareSelection {
                         clear,
                         scale,

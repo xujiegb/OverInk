@@ -3279,16 +3279,19 @@ impl std::ops::Deref for TestRenderer {
 
 #[cfg(test)]
 impl TestSurface {
-    pub fn new([width, height]: [i32; 2]) -> Result<Self, String> {
+    pub fn new(size: [i32; 2]) -> Result<Self, String> {
+        Self::with_format(size, sdl3::pixels::PixelFormat::RGBA32)
+    }
+
+    pub fn with_format(
+        [width, height]: [i32; 2],
+        format: sdl3::pixels::PixelFormat,
+    ) -> Result<Self, String> {
         if width <= 0 || height <= 0 {
             return Err("Test surface dimensions must be positive".into());
         }
-        let surface = sdl3::surface::Surface::new(
-            width as u32,
-            height as u32,
-            sdl3::pixels::PixelFormat::RGBA32,
-        )
-        .map_err(|error| error.to_string())?;
+        let surface = sdl3::surface::Surface::new(width as u32, height as u32, format)
+            .map_err(|error| error.to_string())?;
         Ok(Self {
             surface,
             dimensions: [width, height],

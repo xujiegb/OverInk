@@ -1940,8 +1940,10 @@ mod tests {
         color: ColorManager,
     }
     impl TestCanvas {
-        fn new([width, height]: [i32; 2]) -> Result<Self, String> {
-            let surface = TestSurface::new([width, height])?;
+        fn new(size: [i32; 2]) -> Result<Self, String> {
+            Self::from_surface(TestSurface::new(size)?)
+        }
+        fn from_surface(surface: TestSurface) -> Result<Self, String> {
             let pixels = surface.size();
             let renderer = surface.software_renderer()?;
             Ok(Self {
@@ -2638,6 +2640,47 @@ mod tests {
             );
             assert!(layer.bytes() - layer.base_bytes() <= MAX_ORDINARY_CACHE_BYTES);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_rgbx_cache_copies_without_extra_textures() -> TestResult {
+        let canvas = TestCanvas::from_surface(TestSurface::with_format(
+            [320, 240],
+            sdl3::pixels::PixelFormat::XRGB8888,
+        )?)?;
+        let mut app = app();
+        commit(
+            &mut app,
+            Tool::Pen,
+            [230, 54, 16],
+            &[[30., 22.], [180., 116.]],
+        );
+        commit(
+            &mut app,
+            Tool::Marker,
+            [54, 160, 210],
+            &[[80., 38.], [120., 160.]],
+        );
+        let mut reference = Ink::default();
+        let mut ink = Ink::default();
+        let frame = canvas.frame();
+        canvas.renderer.clear(ORDINARY_BACKGROUND)?;
+        reference.committed(&frame, &mut app)?;
+        let expected = canvas.pixels()?;
+        let ordinary = Frame {
+            base: InkBase::Ordinary,
+            ..frame
+        };
+        for _ in 0..3 {
+            canvas.renderer.clear(ORDINARY_BACKGROUND)?;
+            ink.committed(&ordinary, &mut app)?;
+            assert_eq!(canvas.pixels()?, expected);
+        }
+        assert!(canvas.renderer.software_output() == SoftwareOutput::Rgb);
+        let layer = ink.layer.as_ref().ok_or("Missing ink cache")?;
+        assert_eq!(layer.blend, SDL_BLENDMODE_NONE);
+        assert_eq!(layer.bytes(), layer.base_bytes());
         Ok(())
     }
 
