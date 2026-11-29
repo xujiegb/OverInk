@@ -2000,8 +2000,10 @@ mod tests {
         let clipped = canvas.pixels()?;
         let expected_ink = pixel_intersection(region, clip).ok_or("Clip missed the ink")?;
         for (y, (whole, partial)) in cached
-            .chunks_exact(1920)
-            .zip(clipped.chunks_exact(1920))
+            .as_chunks::<1920>()
+            .0
+            .iter()
+            .zip(clipped.as_chunks::<1920>().0)
             .enumerate()
         {
             for (x, (&whole, &partial)) in whole.iter().zip(partial).enumerate() {
