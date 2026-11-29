@@ -2121,9 +2121,14 @@ mod tests {
             opacity: 1.,
             pressure_curve: 1.,
             pressure_enabled: false,
-            points: [[20.25, 30.75], [90.75, 80.5], [40.5, 70.25], [140.25, 120.5]]
-                .map(|[x, y]| Point::new(x, y, 1., [0.; 2]))
-                .to_vec(),
+            points: [
+                [20.25, 30.75],
+                [90.75, 80.5],
+                [40.5, 70.25],
+                [140.25, 120.5],
+            ]
+            .map(|[x, y]| Point::new(x, y, 1., [0.; 2]))
+            .to_vec(),
         };
         let mut vertices = Vec::new();
         for opacity in [1., 0.5] {
