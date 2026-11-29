@@ -1125,7 +1125,8 @@ mod tests {
             scroll_offset: 0.,
         };
         let text_revision = history.text_revision();
-        history.set_text_box(None, item.clone());
+        history.set_text_box(None, item);
+        let inserted = Arc::clone(&history.text_boxes()[0]);
         assert_ne!(history.text_revision(), text_revision);
         let inserted_revision = history.text_revision();
         history.undo();
@@ -1133,7 +1134,7 @@ mod tests {
         assert!(history.text_boxes().is_empty());
         assert_eq!(history.ink_revision(), ink_revision);
         history.redo();
-        assert_eq!(*history.text_boxes()[0], item);
+        assert!(Arc::ptr_eq(&history.text_boxes()[0], &inserted));
         assert_eq!(history.ink_revision(), ink_revision);
         history.undo();
         history.undo();
