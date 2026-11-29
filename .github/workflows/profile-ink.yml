@@ -9,6 +9,12 @@ on:
       - 'src/app/canvas/**'
       - 'src/geometry.rs'
       - 'src/sdl.rs'
+      - 'src/icc*.rs'
+      - 'src/language/**'
+      - 'src/appearance.rs'
+      - 'src/frame_rate.rs'
+      - 'src/settings_io.rs'
+      - 'src/touch.rs'
       - 'src/gnome/dialog.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -55,8 +61,12 @@ jobs:
               else:
                   raise SystemExit("Could not find the OverInk test binary")
           PY
-      - name: Verify ink pixels and cache regressions
-        run: '"$OVERINK_PROFILE_BINARY" app::ink::tests::'
+      - name: Verify rendering and core regressions
+        run: |
+          set -euo pipefail
+          for module in app::ink geometry icc icc_native language appearance frame_rate touch; do
+            "$OVERINK_PROFILE_BINARY" "$module::tests::"
+          done
       - name: Measure frame times and memory
         run: |
           set -euo pipefail

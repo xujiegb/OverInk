@@ -291,12 +291,14 @@ mod tests {
     }
 
     #[test]
-    fn rgba8_identity_preserves_alpha() -> Result<(), &'static str> {
-        let profile = ColorProfile::new_srgb()
+    fn rgba8_conversion_preserves_alpha() -> Result<(), &'static str> {
+        let profile = ColorProfile::new_display_p3()
             .encode()
-            .map_err(|_| "Cannot encode sRGB profile")?;
-        let mut pixels = [40, 80, 120, 17, 200, 150, 100, 231];
+            .map_err(|_| "Cannot encode Display P3 profile")?;
+        let original = [40, 80, 120, 17, 200, 150, 100, 231];
+        let mut pixels = original;
         convert_rgba8_to_srgb(&mut pixels, &profile);
+        assert_ne!(pixels, original);
         assert_eq!([pixels[3], pixels[7]], [17, 231]);
         Ok(())
     }
