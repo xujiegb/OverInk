@@ -2766,13 +2766,6 @@ enum RenderCommand<'a> {
     Present,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SoftwareOutput {
-    Other,
-    Rgb,
-    Rgba,
-}
-
 pub struct Renderer {
     // Only the SDL adapter may create, use or destroy this native handle.
     // Callers draw through checked, borrowed APIs rather than raw pointers.
@@ -3014,28 +3007,27 @@ impl Renderer {
 
     /// Probe one pixel on the software target to verify its channel precision.
     /// The display mode's pixel format can differ from the window's surface.
-    pub(crate) fn software_output(&self) -> SoftwareOutput {
+    pub fn software_output_is_rgb8(&self) -> bool {
         let pixel = SDL_Rect {
             x: 0,
             y: 0,
             w: 1,
             h: 1,
         };
-        self.read_surface(Some(&pixel))
-            .map_or(SoftwareOutput::Other, |surface| {
-                let format: SDL_PixelFormat = surface.pixel_format().into();
-                match format {
-                    SDL_PIXELFORMAT_XRGB8888
+        self.read_surface(Some(&pixel)).is_ok_and(|surface| {
+            let format: SDL_PixelFormat = surface.pixel_format().into();
+            matches!(
+                format,
+                SDL_PIXELFORMAT_XRGB8888
                     | SDL_PIXELFORMAT_RGBX8888
                     | SDL_PIXELFORMAT_XBGR8888
-                    | SDL_PIXELFORMAT_BGRX8888 => SoftwareOutput::Rgb,
-                    SDL_PIXELFORMAT_ARGB8888
+                    | SDL_PIXELFORMAT_BGRX8888
+                    | SDL_PIXELFORMAT_ARGB8888
                     | SDL_PIXELFORMAT_RGBA8888
                     | SDL_PIXELFORMAT_ABGR8888
-                    | SDL_PIXELFORMAT_BGRA8888 => SoftwareOutput::Rgba,
-                    _ => SoftwareOutput::Other,
-                }
-            })
+                    | SDL_PIXELFORMAT_BGRA8888
+            )
+        })
     }
 
     pub fn hdr(&self) -> (bool, f32) {

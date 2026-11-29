@@ -333,7 +333,7 @@ pub(super) struct Ink {
     live: LiveRibbon,
     activity: ReplayActivity,
     bounds: InkBounds,
-    window_output: Option<SoftwareOutput>,
+    window_rgb8: Option<bool>,
 }
 
 impl Ink {
@@ -344,7 +344,7 @@ impl Ink {
         self.activity = ReplayActivity::default();
         self.bounds = InkBounds::default();
         self.painter.software_replay = None;
-        self.window_output = None;
+        self.window_rgb8 = None;
     }
 
     pub fn release_idle_layer(&mut self, now: Instant) -> Option<Instant> {
@@ -683,22 +683,17 @@ impl Ink {
             return self.painter.history(frame, app, 0, None, 1.);
         }
         self.painter.software_replay = None;
-        // A black background contributes no RGB. RGBX targets can copy
-        // premultiplied pixels directly even in ordinary drawing mode.
-        let output = if !software || frame.base == InkBase::Other {
-            SoftwareOutput::Other
-        } else if frame.clip.is_some() {
-            SoftwareOutput::Rgba
-        } else {
-            *self
-                .window_output
-                .get_or_insert_with(|| renderer.software_output())
-        };
         // On byte-precision software targets, blending over black alpha 1
         // changes only zero alpha to one. Paint the same background into the
         // existing tiles and rebuild them on transitions to other backgrounds.
-        let ordinary = output != SoftwareOutput::Other && frame.base == InkBase::Ordinary;
-        let blend = if output != SoftwareOutput::Other {
+        let copy = software
+            && frame.base != InkBase::Other
+            && (frame.clip.is_some()
+                || *self
+                    .window_rgb8
+                    .get_or_insert_with(|| renderer.software_output_is_rgb8()));
+        let ordinary = copy && frame.base == InkBase::Ordinary;
+        let blend = if copy {
             SDL_BLENDMODE_NONE
         } else {
             SDL_BLENDMODE_BLEND_PREMULTIPLIED
@@ -894,7 +889,6 @@ impl CommittedLayer {
             .map(|tile| layer_bytes([tile.region.w, tile.region.h], self.format))
             .sum()
     }
-
 }
 
 pub(super) fn layer_bytes([width, height]: [i32; 2], format: SDL_PixelFormat) -> usize {
@@ -2645,7 +2639,7 @@ mod tests {
             ink.committed(&ordinary, &mut app)?;
             assert_eq!(canvas.pixels()?, expected);
         }
-        assert!(canvas.renderer.software_output() == SoftwareOutput::Rgb);
+        assert!(canvas.renderer.software_output_is_rgb8());
         let layer = ink.layer.as_ref().ok_or("Missing ink cache")?;
         assert_eq!(layer.blend, SDL_BLENDMODE_NONE);
         assert_eq!(

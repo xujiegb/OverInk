@@ -1090,7 +1090,7 @@ mod tests {
             let pixels = size.map(|side| (side * factor) as i32);
             let direct = TestSurface::new(pixels)?.software_renderer()?;
             let optimized = TestSurface::new(pixels)?.software_renderer()?;
-            assert!(optimized.software_output() != SoftwareOutput::Other);
+            assert!(optimized.software_output_is_rgb8());
             for (clear, coverage) in [
                 ([0.; 4], None),
                 ([0., 0., 0., 1. / 255.], Some(ink)),
