@@ -77,7 +77,12 @@ impl Image {
         })
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows", test))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "windows",
+        test
+    ))]
     fn allocate(width: u32, height: u32, encoding: Encoding) -> Result<Self, String> {
         let size = Self::byte_len(width, height, encoding)?;
         let mut rgba = Vec::new();
