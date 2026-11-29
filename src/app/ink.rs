@@ -2654,7 +2654,7 @@ mod tests {
                 .tiles
                 .iter()
                 .map(|tile| layer_bytes([tile.region.w, tile.region.h], layer.format))
-                .sum()
+                .sum::<usize>()
         );
         Ok(())
     }
