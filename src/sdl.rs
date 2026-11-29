@@ -841,24 +841,18 @@ pub fn preferred_locales() -> Vec<(String, String)> {
         // SDL allocated the returned pointer array, and the count is now
         // bounded before any pointer arithmetic or slice construction.
         let entries = NonNull::slice_from_raw_parts(locales.0, count).as_ref();
-        let name = |ptr: Option<NonNull<std::ffi::c_char>>| {
-            if let Some(ptr) = ptr {
-                CStr::from_ptr(ptr.as_ptr())
-                    .to_str()
-                    .unwrap_or_default()
-                    .to_owned()
-            } else {
-                String::new()
-            }
-        };
         entries
             .iter()
             .filter_map(|locale| locale.as_ref())
             .map(|locale| {
-                (
-                    name(NonNull::new(locale.language.cast_mut())),
-                    name(NonNull::new(locale.country.cast_mut())),
-                )
+                let [language, country] = [locale.language, locale.country].map(|name| {
+                    if name.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(name).to_str().unwrap_or_default().to_owned()
+                    }
+                });
+                (language, country)
             })
             .collect()
     }
@@ -962,15 +956,14 @@ pub fn display_info() -> Result<Vec<crate::display::Display>, String> {
                     return Err(error());
                 }
                 let name = SDL_GetDisplayName(id);
-                let mode = SDL_GetCurrentDisplayMode(id);
-                let refresh = if mode.is_null() {
-                    0.0
-                } else if (*mode).refresh_rate_numerator > 0 && (*mode).refresh_rate_denominator > 0
-                {
-                    (*mode).refresh_rate_numerator as f64 / (*mode).refresh_rate_denominator as f64
-                } else {
-                    (*mode).refresh_rate as f64
-                };
+                let refresh = SDL_GetCurrentDisplayMode(id).as_ref().map_or(0., |mode| {
+                    if mode.refresh_rate_numerator > 0 && mode.refresh_rate_denominator > 0 {
+                        f64::from(mode.refresh_rate_numerator)
+                            / f64::from(mode.refresh_rate_denominator)
+                    } else {
+                        f64::from(mode.refresh_rate)
+                    }
+                });
                 Ok(crate::display::Display {
                     id: id.0,
                     name: if name.is_null() {

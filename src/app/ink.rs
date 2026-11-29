@@ -16,7 +16,6 @@ use crate::{
 };
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -36,7 +35,6 @@ pub(super) const MAX_EXTENDED_INK_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EAGER_SDR_BYTES: usize = 4 * 1024 * 1024;
 const CACHE_STROKES: usize = 64;
 const CACHE_POINTS: usize = 8192;
-const SOFTWARE_REPLAY_POINTS: usize = 16_384;
 const CACHE_ALIGNMENT: i32 = 128;
 const INK_TILE_EDGE: i32 = 512;
 const MAX_INK_TILES: usize = 32;
@@ -82,71 +80,6 @@ struct RibbonStyle {
 struct RibbonBatch {
     vertices: Vec<SDL_Vertex>,
     indices: Vec<u32>,
-}
-
-#[derive(Default)]
-struct SoftwareReplay {
-    aa: f32,
-    color: u64,
-    strokes: Vec<(Weak<Stroke>, RibbonBatch)>,
-}
-
-impl SoftwareReplay {
-    fn keep_prefix(&self, frame: &Frame<'_>, strokes: &[Arc<Stroke>]) -> usize {
-        if self.aa != frame.aa || self.color != frame.color.revision {
-            return 0;
-        }
-        self.strokes
-            .iter()
-            .zip(strokes)
-            .take_while(|((source, _), stroke)| {
-                source
-                    .upgrade()
-                    .is_some_and(|old| Arc::ptr_eq(&old, stroke))
-            })
-            .count()
-    }
-
-    fn update(&mut self, frame: &Frame<'_>, strokes: &[Arc<Stroke>], mesh: &mut Mesh, keep: usize) {
-        self.aa = frame.aa;
-        self.color = frame.color.revision;
-        self.strokes.truncate(keep);
-        self.strokes.reserve(strokes.len() - keep);
-        for stroke in &strokes[keep..] {
-            mesh.update(
-                stroke,
-                &stroke.points,
-                0..=stroke.points.len() - 1,
-                frame.aa,
-                false,
-            );
-            let rgb = frame.color.map(stroke.color.output_rgb(false));
-            let mut vertices = Vec::with_capacity(mesh.vertices.len());
-            set_vertices(
-                mesh,
-                &mut vertices,
-                rgb,
-                stroke.opacity,
-                [1.; 2],
-                [0; 2],
-                false,
-            );
-            self.strokes.push((
-                Arc::downgrade(stroke),
-                RibbonBatch {
-                    vertices,
-                    indices: std::mem::take(&mut mesh.indices),
-                },
-            ));
-        }
-    }
-
-    fn draw(&self, renderer: &Renderer, queued: &mut usize) -> Result<(), String> {
-        for (_, batch) in &self.strokes {
-            submit(renderer, None, &batch.vertices, &batch.indices, queued)?;
-        }
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -343,7 +276,6 @@ impl Ink {
         self.unavailable_at = None;
         self.activity = ReplayActivity::default();
         self.bounds = InkBounds::default();
-        self.painter.software_replay = None;
         self.window_rgb8 = None;
     }
 
@@ -682,7 +614,6 @@ impl Ink {
         if self.unavailable_at == Some(target) {
             return self.painter.history(frame, app, 0, None, 1.);
         }
-        self.painter.software_replay = None;
         // On byte-precision software targets, blending over black alpha 1
         // changes only zero alpha to one. Paint the same background into the
         // existing tiles and rebuild them on transitions to other backgrounds.
@@ -1197,7 +1128,6 @@ struct StrokePainter {
     mesh: Mesh,
     samples: Vec<Point>,
     vertices: Vec<SDL_Vertex>,
-    software_replay: Option<SoftwareReplay>,
     queued: usize,
     paper: Option<Texture>,
     paper_unavailable: bool,
@@ -1283,49 +1213,10 @@ impl StrokePainter {
         let strokes = app.history.strokes();
         let pending_erasures = &app.input.pending_erasures;
         let has_erasures = !pending_erasures.is_empty();
-        // The software backend still rasterizes each frame. Reuse the stable
-        // pen geometry while a small page is using direct full replay.
-        let replay = first == 0
-            && region.is_none()
-            && white == 1.
-            && !frame.renderer.extended
-            && frame.renderer.name == "software"
-            && !has_erasures
-            && (1..=CACHE_STROKES).contains(&strokes.len())
-            && app.history.point_count() <= SOFTWARE_REPLAY_POINTS;
-        let mut keep = 0;
-        if replay && let Some(cache) = &mut self.software_replay {
-            keep = cache.keep_prefix(frame, strokes);
-            if keep == strokes.len() {
-                // Undo can remove a suffix without changing any retained stroke.
-                cache.strokes.truncate(keep);
-                return cache.draw(frame.renderer, &mut self.queued);
-            }
-        }
-        // The index is incrementally maintained after appends. Reuse its
-        // spacing information for full-frame replay too, not just dirty tiles.
+        // Use the stroke index to borrow distinct samples directly. SDL
+        // must rasterize these meshes anyway; keep only the reusable scratch
+        // vectors, not a second retained mesh for every committed stroke.
         let paths = app.history.stroke_index();
-        if replay
-            && strokes
-                .iter()
-                .zip(paths.bounds())
-                .skip(keep)
-                .all(|(stroke, bounds)| {
-                    stroke.tool == Tool::Pen
-                        && stroke.opacity > 0.
-                        && (1..=MESH_SEGMENTS + 1).contains(&stroke.points.len())
-                        && bounds.is_some_and(StrokeBounds::samples_are_distinct)
-                })
-        {
-            let cache = self
-                .software_replay
-                .get_or_insert_with(SoftwareReplay::default);
-            cache.update(frame, strokes, &mut self.mesh, keep);
-            return cache.draw(frame.renderer, &mut self.queued);
-        }
-        if region.is_none() {
-            self.software_replay = None;
-        }
         for (index, stroke) in strokes.iter().enumerate().skip(first) {
             let stroke_bounds = paths.bounds()[index];
             if let Some(region) = region
@@ -1930,46 +1821,6 @@ mod tests {
         })
     }
 
-    #[test]
-    #[ignore = "software append preparation profiling workload"]
-    fn profile_software_replay_append() -> TestResult {
-        const APPEND_FROM: usize = 12;
-        const REPEATS: usize = 60;
-        let canvas = TestCanvas::new([1920, 1080])?;
-        let frame = canvas.frame();
-        let mut history = History::default();
-        history.append(profiled_pen_strokes(1.));
-        let strokes = history.strokes();
-
-        for keep_prefix in [false, true] {
-            let mut total = Duration::ZERO;
-            for _ in 0..REPEATS {
-                let mut mesh = Mesh::default();
-                let mut cache = SoftwareReplay::default();
-                cache.update(&frame, &strokes[..APPEND_FROM], &mut mesh, 0);
-                let started = Instant::now();
-                for count in APPEND_FROM + 1..=strokes.len() {
-                    let next = &strokes[..count];
-                    let keep = if keep_prefix {
-                        cache.keep_prefix(&frame, next)
-                    } else {
-                        0
-                    };
-                    cache.update(&frame, next, &mut mesh, keep);
-                    std::hint::black_box(&cache);
-                }
-                total += started.elapsed();
-            }
-            let samples = REPEATS * (strokes.len() - APPEND_FROM);
-            let mode = if keep_prefix { "prefix" } else { "full" };
-            println!(
-                "APPEND_PROFILE,{mode},{samples},{:.3}",
-                total.as_secs_f64() * 1_000_000. / samples as f64
-            );
-        }
-        Ok(())
-    }
-
     // Opt-in CPU profiling fixture. Compare direct and indexed replay with
     // the production committed-ink cache on the same software surface.
     // Timed frames include SDL submission/present, but not fixture creation.
@@ -2164,7 +2015,7 @@ mod tests {
     }
 
     #[test]
-    fn software_replay_reuses_only_the_current_pen_strokes() -> TestResult {
+    fn indexed_history_tracks_replaced_appended_and_erased_pen_strokes() -> TestResult {
         let canvas = TestCanvas::new([112, 72])?;
         let frame = canvas.frame();
         let mut app = app();
@@ -2174,12 +2025,6 @@ mod tests {
                 app.history.undo();
                 commit(&mut app, Tool::Pen, [20, 150, 240], &[[12., y], [95., y]]);
             }
-            let prev = replay.software_replay.as_ref();
-            assert_eq!(
-                prev.is_some_and(|cache| cache.keep_prefix(&frame, app.history.strokes())
-                    == app.history.strokes().len()),
-                index % 2 != 0
-            );
             canvas.renderer.clear([0.; 4])?;
             replay.queued = 0;
             replay.history(&frame, &app, 0, None, 1.)?;
@@ -2196,11 +2041,6 @@ mod tests {
             [220, 50, 100],
             &[[12., 16.], [95., 16.]],
         );
-        let cache = replay
-            .software_replay
-            .as_ref()
-            .ok_or("Missing prior pen geometry")?;
-        assert_eq!(cache.keep_prefix(&frame, app.history.strokes()), 1);
         canvas.renderer.clear([0.; 4])?;
         replay.queued = 0;
         replay.history(&frame, &app, 0, None, 1.)?;
@@ -2216,7 +2056,6 @@ mod tests {
         canvas.renderer.clear([0.; 4])?;
         replay.queued = 0;
         replay.history(&frame, &app, 0, None, 1.)?;
-        assert!(replay.software_replay.is_none());
         assert_eq!(canvas.pixel(56, 52)?[3], 0);
         Ok(())
     }
