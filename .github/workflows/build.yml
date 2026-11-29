@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 env:
   CARGO_TERM_COLOR: always
-  RUST_VERSION: '1.100.0'
+  RUST_VERSION: '1.100.1'
 
 jobs:
   prepare:
@@ -589,22 +589,8 @@ jobs:
 
           for fname, checksum in files:
               deb_path = debs_dir / os.path.basename(fname)
-              if not deb_path.exists() or hashlib.sha256(deb_path.read_bytes()).hexdigest() != checksum:
-                  pending = deb_path.with_suffix(".deb.part")
-                  url = f"{repo}/{fname}"
-                  print(f"Downloading {arch} sysroot package {fname}", flush=True)
-                  try:
-                      subprocess.run([
-                          "curl", "--fail", "--silent", "--show-error", "--location",
-                          "--retry", "5", "--retry-all-errors", "--retry-max-time", "120",
-                          "--connect-timeout", "15", "--max-time", "90",
-                          "--output", str(pending), url,
-                      ], check=True)
-                      if hashlib.sha256(pending.read_bytes()).hexdigest() != checksum:
-                          raise RuntimeError(f"Bad SHA256: {fname}")
-                      pending.replace(deb_path)
-                  finally:
-                      pending.unlink(missing_ok=True)
+              if not deb_path.exists(): urllib.request.urlretrieve(f"{repo}/{fname}", deb_path)
+              if hashlib.sha256(deb_path.read_bytes()).hexdigest() != checksum: raise RuntimeError(f"Bad SHA256: {fname}")
               extract_deb(deb_path, sysroot)
 
           for name in ("lib", "lib64", "lib32", "libx32"):
