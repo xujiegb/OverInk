@@ -3025,10 +3025,14 @@ impl Renderer {
             .map_or(SoftwareOutput::Other, |surface| {
                 let format: SDL_PixelFormat = surface.pixel_format().into();
                 match format {
-                    SDL_PIXELFORMAT_XRGB8888 | SDL_PIXELFORMAT_RGBX8888
-                    | SDL_PIXELFORMAT_XBGR8888 | SDL_PIXELFORMAT_BGRX8888 => SoftwareOutput::Rgb,
-                    SDL_PIXELFORMAT_ARGB8888 | SDL_PIXELFORMAT_RGBA8888
-                    | SDL_PIXELFORMAT_ABGR8888 | SDL_PIXELFORMAT_BGRA8888 => SoftwareOutput::Rgba,
+                    SDL_PIXELFORMAT_XRGB8888
+                    | SDL_PIXELFORMAT_RGBX8888
+                    | SDL_PIXELFORMAT_XBGR8888
+                    | SDL_PIXELFORMAT_BGRX8888 => SoftwareOutput::Rgb,
+                    SDL_PIXELFORMAT_ARGB8888
+                    | SDL_PIXELFORMAT_RGBA8888
+                    | SDL_PIXELFORMAT_ABGR8888
+                    | SDL_PIXELFORMAT_BGRA8888 => SoftwareOutput::Rgba,
                     _ => SoftwareOutput::Other,
                 }
             })

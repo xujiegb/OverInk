@@ -8,6 +8,10 @@ on:
       - 'src/app/canvas.rs'
       - 'src/app/canvas/**'
       - 'src/geometry.rs'
+      - 'src/sdl.rs'
+      - 'src/gnome/dialog.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'src/model.rs'
       - 'src/model/**'
       - '.github/workflows/profile-ink.yml'
@@ -39,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release --features headless-check --no-run \
-            --message-format=json > "$RUNNER_TEMP/overink-profile-build.json"
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/overink-profile-build.json"
           python3 - <<'PY' >> "$GITHUB_ENV"
           import json, os
           with open(os.path.join(os.environ["RUNNER_TEMP"], "overink-profile-build.json")) as f:
@@ -58,6 +62,7 @@ jobs:
           /usr/bin/time -v -o profile/memory.txt "$OVERINK_PROFILE_BINARY" \
             --exact app::ink::tests::profile_software_ink --ignored --nocapture \
             | tee profile/timing.log
+          cat profile/memory.txt
           python3 - <<'PY'
           import csv, html, pathlib
           folder = pathlib.Path("profile")
