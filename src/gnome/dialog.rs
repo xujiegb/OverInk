@@ -8,6 +8,8 @@ use crate::{
     sdl::*,
 };
 
+use std::time::Duration;
+
 const WIDTH: i32 = 480;
 const HEIGHT: i32 = 180;
 
@@ -36,9 +38,9 @@ pub(super) fn run(
     color.refresh(&window, renderer.extended);
     window.show(true)?;
     window.raise();
+    let mut event_delay = Duration::ZERO;
     let decision = 'dialog: loop {
-        let mut event = SdlEvent::default();
-        while poll_event(&mut event) {
+        for event in runtime.events(std::mem::take(&mut event_delay)) {
             match event_type(&event) {
                 SDL_EVENT_WINDOW_CLOSE_REQUESTED => {
                     // SDL also queues a quit for the last window. The main
@@ -71,12 +73,11 @@ pub(super) fn run(
                     });
                 });
         });
+        let second = Duration::from_secs(1);
         let delay = output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
-            .map_or(1000, |viewport| {
-                viewport.repaint_delay.as_millis().min(1000)
-            });
+            .map_or(second, |viewport| viewport.repaint_delay.min(second));
         let background = gui.ctx.style_of(theme).visuals.panel_fill.to_array();
         renderer.begin(&window, background.map(|value| f32::from(value) / 255.))?;
         gui.paint(&renderer, &window, &color, output)?;
@@ -85,8 +86,8 @@ pub(super) fn run(
             if let Some(decision) = guide.act(action) {
                 break decision;
             }
-        } else if delay != 0 {
-            wait_for_event(delay as i32);
+        } else {
+            event_delay = delay;
         }
     };
     Ok((decision, runtime))

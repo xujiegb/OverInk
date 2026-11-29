@@ -123,8 +123,7 @@ enum SdlNativeAction<'a> {
     IndirectTouch(SDL_TouchID),
     CaptureMouse(bool),
     MouseButtonsReleased,
-    PollEvent(&'a mut SDL_Event),
-    WaitEvent(i32),
+    ReceiveEvent(&'a mut SDL_Event, i32),
     PushEvent(&'a mut SDL_Event),
     #[cfg(target_os = "linux")]
     FlushQuitEvent,
@@ -251,7 +250,7 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
     // SAFETY: Destruction variants are created only by unique Rust owners.
     // Device, event-poll and video operations are checked at the
     // owning main-thread wrappers. SDL_PushEvent copies the locally built
-    // user event, and SDL_WaitEventTimeout receives no output buffer.
+    // user event. Event reception borrows initialized storage on the SDL thread.
     // Getter outputs are initialized local scalars. SDL_free only receives
     // allocations created by SDL and kept in RAII guards.
     unsafe {
@@ -504,9 +503,8 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 let buttons = SDL_GetMouseState(&mut x, &mut y);
                 SdlNativeResult::Success(buttons.0 == 0)
             }
-            SdlNativeAction::PollEvent(event) => SdlNativeResult::Success(SDL_PollEvent(event)),
-            SdlNativeAction::WaitEvent(timeout) => {
-                SdlNativeResult::Success(SDL_WaitEventTimeout(ptr::null_mut(), timeout))
+            SdlNativeAction::ReceiveEvent(event, timeout_ms) => {
+                SdlNativeResult::Success(SDL_WaitEventTimeout(event, timeout_ms))
             }
             SdlNativeAction::PushEvent(event) => SdlNativeResult::Success(SDL_PushEvent(event)),
             #[cfg(target_os = "linux")]
@@ -636,6 +634,24 @@ impl Runtime {
         );
         SDL_VIDEO_READY.store(true, std::sync::atomic::Ordering::Release);
         Ok(Self { video })
+    }
+
+    /// Wait for the first event and drain the rest of SDL's current batch.
+    pub fn events(&self, timeout: std::time::Duration) -> impl Iterator<Item = SdlEvent> {
+        let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+        let mut first = Some(self.receive_event(timeout_ms));
+        std::iter::from_fn(move || first.take().unwrap_or_else(|| self.receive_event(0))).fuse()
+    }
+
+    fn receive_event(&self, timeout_ms: i32) -> Option<SdlEvent> {
+        // Runtime is created on the SDL main thread and its video subsystem
+        // keeps this receiver and the event batch tied to that thread.
+        let mut event = SdlEvent::default();
+        if !sdl_native(SdlNativeAction::ReceiveEvent(&mut event.raw, timeout_ms)).succeeded() {
+            return None;
+        }
+        event.text = event.copy_received_text();
+        Some(event)
     }
 }
 
@@ -998,7 +1014,7 @@ pub fn clipboard_text() -> Option<String> {
     sdl_native(SdlNativeAction::ClipboardRead).text()
 }
 
-/// Owns the text from the native queue before another poll can release it.
+/// Owns the text from the native queue before SDL can release it.
 /// Only this module can construct an event with a native SDL payload.
 #[derive(Default)]
 pub struct SdlEvent {
@@ -1092,7 +1108,7 @@ impl SdlEvent {
         event
     }
 
-    fn copy_polled_text(&mut self) -> Option<String> {
+    fn copy_received_text(&mut self) -> Option<String> {
         let (pointer, null_is_empty) = match self.raw.event_type() {
             SDL_EVENT_TEXT_INPUT => {
                 let input = tagged_event!(&self.raw, text, SDL_EVENT_TEXT_INPUT)?;
@@ -1115,9 +1131,8 @@ impl SdlEvent {
         if pointer.is_null() {
             return null_is_empty.then(String::new);
         }
-        // SAFETY: This is called only on a freshly polled SDL packet. SDL
-        // keeps the terminated text alive until the next poll. The copy
-        // completes on the polling thread before callers can use the event.
+        // SAFETY: A freshly received SDL packet holds terminated text.
+        // The copy completes before SDL dequeues another event.
         Some(
             unsafe { CStr::from_ptr(pointer) }
                 .to_string_lossy()
@@ -1285,15 +1300,6 @@ pub fn screenshot_file_stem() -> String {
     sdl_native(SdlNativeAction::ScreenshotTimestamp).screenshot_timestamp()
 }
 
-/// Take the next queued SDL event on the SDL-owning thread.
-pub fn poll_event(event: &mut SdlEvent) -> bool {
-    if !is_main_thread() || !sdl_native(SdlNativeAction::PollEvent(&mut event.raw)).succeeded() {
-        return false;
-    }
-    event.text = event.copy_polled_text();
-    true
-}
-
 /// Remove the leftover SDL quit event when dismissing a temporary guide.
 #[cfg(target_os = "linux")]
 pub fn flush_quit_event() {
@@ -1326,13 +1332,6 @@ pub fn render_reset_window_id(event: &SdlEvent) -> Option<SDL_WindowID> {
 /// Check physical buttons on macOS, and SDL's per-window state elsewhere.
 pub fn mouse_buttons_released() -> bool {
     is_main_thread() && sdl_native(SdlNativeAction::MouseButtonsReleased).succeeded()
-}
-
-/// Wait without dequeuing the SDL event, preserving the polling loop's order.
-pub fn wait_for_event(timeout_ms: i32) {
-    if is_main_thread() {
-        let _ = sdl_native(SdlNativeAction::WaitEvent(timeout_ms));
-    }
 }
 
 /// Boolean window queries return owned scalars rather than native flags.
@@ -2995,13 +2994,19 @@ impl Renderer {
         Self::create(window, force_sdr, None)
     }
     pub fn software(window: &Window) -> Result<Self, String> {
-        Self::create(window, true, Some(c"software"))
+        Self::create(window, true, Some("software"))
     }
-    fn create(window: &Window, force_sdr: bool, driver: Option<&CStr>) -> Result<Self, String> {
-        // SAFETY: SDL owns the live Window and copies borrowed CStr data.
-        // New renderer handles are checked and subsequently owned by Renderer.
+    fn create(window: &Window, force_sdr: bool, driver: Option<&str>) -> Result<Self, String> {
+        use sdl3::properties::{Properties, Setter};
+        let props = OwnedProperties::new()?;
+        if let Some(driver) = driver {
+            Properties::const_from_ll(props.id())
+                .set("SDL.renderer.create.name", driver)
+                .map_err(|error| error.to_string())?;
+        }
+        // SAFETY: The window is live and the properties remain owned through
+        // renderer creation. The resulting renderer handle is checked.
         unsafe {
-            let props = OwnedProperties::new()?;
             if !SDL_SetPointerProperty(
                 props.id(),
                 SDL_PROP_RENDERER_CREATE_WINDOW_POINTER,
@@ -3009,13 +3014,6 @@ impl Renderer {
             ) {
                 let message = error();
                 return Err(message);
-            }
-            if let Some(driver) = driver {
-                SDL_SetStringProperty(
-                    props.id(),
-                    SDL_PROP_RENDERER_CREATE_NAME_STRING,
-                    driver.as_ptr(),
-                );
             }
             let mut raw = None;
             // Windows uses D3D11's legacy blit swap chain for transparent
@@ -3055,12 +3053,9 @@ impl Renderer {
             let p = SDL_GetRendererProperties(raw.as_ptr());
             let extended = SDL_GetNumberProperty(p, SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER, 0)
                 == SDL_COLORSPACE_SRGB_LINEAR.0 as i64;
-            let name = SDL_GetRendererName(raw.as_ptr());
-            let name = if name.is_null() {
-                "unknown".into()
-            } else {
-                CStr::from_ptr(name).to_string_lossy().into_owned()
-            };
+            let name = Properties::const_from_ll(p)
+                .get_string("SDL.renderer.name", "unknown")
+                .unwrap_or_else(|_| "unknown".into());
             #[cfg(target_os = "macos")]
             if name == "metal" {
                 crate::native::macos::configure_metal(window, extended);
@@ -3658,7 +3653,7 @@ mod tests {
     fn null_text_event_semantics_remain_distinct() -> Result<(), &'static str> {
         let mut event = SdlEvent::default();
         event.raw.r#type = SDL_EVENT_TEXT_EDITING.0;
-        event.text = event.copy_polled_text();
+        event.text = event.copy_received_text();
         let edit = text_editing_data(&event, SDL_WindowID(0))
             .ok_or("SDL text editing event should have a payload")?;
         assert!(edit.text.is_empty());
@@ -3666,7 +3661,7 @@ mod tests {
         assert_eq!(edit.length, 0);
 
         event.raw.r#type = SDL_EVENT_TEXT_INPUT.0;
-        event.text = event.copy_polled_text();
+        event.text = event.copy_received_text();
         assert!(text_input_data(&event, SDL_WindowID(0)).is_none());
         assert!(text_editing_data(&event, SDL_WindowID(0)).is_none());
         Ok(())
