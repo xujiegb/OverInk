@@ -7,24 +7,26 @@ const SIZE: [f32; 2] = [1000., 700.];
 
 fn contact(app: &mut App, window: SDL_WindowID, down: bool, x: f32) {
     app.event(
-        &SdlEvent::from(SDL_PenTouchEvent {
-            r#type: if down {
-                SDL_EVENT_PEN_DOWN
-            } else {
-                SDL_EVENT_PEN_UP
+        &SDL_Event {
+            ptouch: SDL_PenTouchEvent {
+                r#type: if down {
+                    SDL_EVENT_PEN_DOWN
+                } else {
+                    SDL_EVENT_PEN_UP
+                },
+                windowID: window,
+                which: PEN,
+                pen_state: if down {
+                    SDL_PEN_INPUT_DOWN
+                } else {
+                    Default::default()
+                },
+                x,
+                y: 140.,
+                down,
+                ..Default::default()
             },
-            windowID: window,
-            which: PEN,
-            pen_state: if down {
-                SDL_PEN_INPUT_DOWN
-            } else {
-                Default::default()
-            },
-            x,
-            y: 140.,
-            down,
-            ..Default::default()
-        }),
+        },
         CANVAS,
         SIZE,
     );
@@ -32,19 +34,21 @@ fn contact(app: &mut App, window: SDL_WindowID, down: bool, x: f32) {
 
 fn motion(app: &mut App, window: SDL_WindowID, down: bool, x: f32) {
     app.event(
-        &SdlEvent::from(SDL_PenMotionEvent {
-            r#type: SDL_EVENT_PEN_MOTION,
-            windowID: window,
-            which: PEN,
-            pen_state: if down {
-                SDL_PEN_INPUT_DOWN
-            } else {
-                Default::default()
+        &SDL_Event {
+            pmotion: SDL_PenMotionEvent {
+                r#type: SDL_EVENT_PEN_MOTION,
+                windowID: window,
+                which: PEN,
+                pen_state: if down {
+                    SDL_PEN_INPUT_DOWN
+                } else {
+                    Default::default()
+                },
+                x,
+                y: 140.,
+                ..Default::default()
             },
-            x,
-            y: 140.,
-            ..Default::default()
-        }),
+        },
         CANVAS,
         SIZE,
     );
@@ -101,17 +105,19 @@ fn finger_contact(app: &mut App, ty: SDL_EventType, x: f32) {
     app.event(&finger_packet(ty, CANVAS, 3, x), CANVAS, SIZE);
 }
 
-fn finger_packet(ty: SDL_EventType, window: SDL_WindowID, finger: u64, x: f32) -> SdlEvent {
-    SdlEvent::from(SDL_TouchFingerEvent {
-        r#type: ty,
-        touchID: SDL_TouchID(9),
-        fingerID: SDL_FingerID(finger),
-        windowID: window,
-        x,
-        y: 0.2,
-        pressure: if ty == SDL_EVENT_FINGER_UP { 0. } else { 1. },
-        ..Default::default()
-    })
+fn finger_packet(ty: SDL_EventType, window: SDL_WindowID, finger: u64, x: f32) -> SDL_Event {
+    SDL_Event {
+        tfinger: SDL_TouchFingerEvent {
+            r#type: ty,
+            touchID: SDL_TouchID(9),
+            fingerID: SDL_FingerID(finger),
+            windowID: window,
+            x,
+            y: 0.2,
+            pressure: if ty == SDL_EVENT_FINGER_UP { 0. } else { 1. },
+            ..Default::default()
+        },
+    }
 }
 
 #[test]
@@ -142,11 +148,13 @@ fn xinput_registration_and_hover_leave_touch_available_after_pen_up() {
     let mut app = super::touch_tests::app();
     app.pen_hover_reliable = false;
     app.event(
-        &SdlEvent::from(SDL_PenProximityEvent {
-            r#type: SDL_EVENT_PEN_PROXIMITY_IN,
-            which: PEN,
-            ..Default::default()
-        }),
+        &SDL_Event {
+            pproximity: SDL_PenProximityEvent {
+                r#type: SDL_EVENT_PEN_PROXIMITY_IN,
+                which: PEN,
+                ..Default::default()
+            },
+        },
         CANVAS,
         SIZE,
     );
@@ -181,17 +189,19 @@ fn profile_pen_touch_input() {
             let x = 102. + sample as f32 * 4.;
             motion(&mut app, CANVAS, true, x);
             app.event(
-                std::hint::black_box(&SdlEvent::from(SDL_PenAxisEvent {
-                    r#type: SDL_EVENT_PEN_AXIS,
-                    windowID: CANVAS,
-                    which: PEN,
-                    pen_state: SDL_PEN_INPUT_DOWN,
-                    axis: SDL_PEN_AXIS_PRESSURE,
-                    value: sample as f32 / SAMPLES as f32,
-                    x,
-                    y: 140.,
-                    ..Default::default()
-                })),
+                std::hint::black_box(&SDL_Event {
+                    paxis: SDL_PenAxisEvent {
+                        r#type: SDL_EVENT_PEN_AXIS,
+                        windowID: CANVAS,
+                        which: PEN,
+                        pen_state: SDL_PEN_INPUT_DOWN,
+                        axis: SDL_PEN_AXIS_PRESSURE,
+                        value: sample as f32 / SAMPLES as f32,
+                        x,
+                        y: 140.,
+                        ..Default::default()
+                    },
+                }),
                 CANVAS,
                 SIZE,
             );
@@ -273,30 +283,34 @@ fn repeated_finger_down_after_missing_up_starts_an_independent_stroke() {
 fn long_valid_finger_release_without_pressure_preserves_endpoint() {
     let mut app = super::touch_tests::app();
     app.event(
-        &SdlEvent::from(SDL_TouchFingerEvent {
-            r#type: SDL_EVENT_FINGER_DOWN,
-            touchID: SDL_TouchID(5),
-            fingerID: SDL_FingerID(5),
-            windowID: CANVAS,
-            x: 0.1,
-            y: 0.1,
-            pressure: 0.,
-            ..Default::default()
-        }),
+        &SDL_Event {
+            tfinger: SDL_TouchFingerEvent {
+                r#type: SDL_EVENT_FINGER_DOWN,
+                touchID: SDL_TouchID(5),
+                fingerID: SDL_FingerID(5),
+                windowID: CANVAS,
+                x: 0.1,
+                y: 0.1,
+                pressure: 0.,
+                ..Default::default()
+            },
+        },
         CANVAS,
         SIZE,
     );
     app.event(
-        &SdlEvent::from(SDL_TouchFingerEvent {
-            r#type: SDL_EVENT_FINGER_UP,
-            touchID: SDL_TouchID(5),
-            fingerID: SDL_FingerID(5),
-            windowID: CANVAS,
-            x: 0.1,
-            y: 0.9,
-            pressure: 0.,
-            ..Default::default()
-        }),
+        &SDL_Event {
+            tfinger: SDL_TouchFingerEvent {
+                r#type: SDL_EVENT_FINGER_UP,
+                touchID: SDL_TouchID(5),
+                fingerID: SDL_FingerID(5),
+                windowID: CANVAS,
+                x: 0.1,
+                y: 0.9,
+                pressure: 0.,
+                ..Default::default()
+            },
+        },
         CANVAS,
         SIZE,
     );
@@ -317,16 +331,18 @@ fn long_valid_release_with_positive_pressure_preserves_shape_endpoint() {
     // Positive contact pressure at release is not evidence of a stale
     // coordinate, even if it is far away from the last motion sample.
     app.event(
-        &SdlEvent::from(SDL_TouchFingerEvent {
-            r#type: SDL_EVENT_FINGER_UP,
-            touchID: SDL_TouchID(9),
-            fingerID: SDL_FingerID(3),
-            windowID: CANVAS,
-            x: 0.8,
-            y: 0.2,
-            pressure: 1.,
-            ..Default::default()
-        }),
+        &SDL_Event {
+            tfinger: SDL_TouchFingerEvent {
+                r#type: SDL_EVENT_FINGER_UP,
+                touchID: SDL_TouchID(9),
+                fingerID: SDL_FingerID(3),
+                windowID: CANVAS,
+                x: 0.8,
+                y: 0.2,
+                pressure: 1.,
+                ..Default::default()
+            },
+        },
         CANVAS,
         SIZE,
     );
@@ -355,17 +371,19 @@ fn macos_long_pen_release_with_measured_pressure_keeps_endpoint() {
     let mut app = super::touch_tests::app();
     contact(&mut app, CANVAS, true, 10.);
     app.event(
-        &SdlEvent::from(SDL_PenAxisEvent {
-            r#type: SDL_EVENT_PEN_AXIS,
-            windowID: CANVAS,
-            which: PEN,
-            pen_state: SDL_PEN_INPUT_DOWN,
-            axis: SDL_PEN_AXIS_PRESSURE,
-            value: 0.4,
-            x: 10.,
-            y: 140.,
-            ..Default::default()
-        }),
+        &SDL_Event {
+            paxis: SDL_PenAxisEvent {
+                r#type: SDL_EVENT_PEN_AXIS,
+                windowID: CANVAS,
+                which: PEN,
+                pen_state: SDL_PEN_INPUT_DOWN,
+                axis: SDL_PEN_AXIS_PRESSURE,
+                value: 0.4,
+                x: 10.,
+                y: 140.,
+                ..Default::default()
+            },
+        },
         CANVAS,
         SIZE,
     );
@@ -391,25 +409,27 @@ fn macos_long_finger_release_after_positive_pressure_keeps_endpoint() {
 #[cfg(target_os = "macos")]
 fn cocoa_touch(app: &mut App, timestamp: u64, down: bool, x: f32) {
     app.event(
-        &SdlEvent::from(SDL_PenTouchEvent {
-            r#type: if down {
-                SDL_EVENT_PEN_DOWN
-            } else {
-                SDL_EVENT_PEN_UP
+        &SDL_Event {
+            ptouch: SDL_PenTouchEvent {
+                r#type: if down {
+                    SDL_EVENT_PEN_DOWN
+                } else {
+                    SDL_EVENT_PEN_UP
+                },
+                timestamp,
+                windowID: CANVAS,
+                which: PEN,
+                pen_state: if down {
+                    SDL_PEN_INPUT_DOWN
+                } else {
+                    Default::default()
+                },
+                down,
+                x,
+                y: 140.,
+                ..Default::default()
             },
-            timestamp,
-            windowID: CANVAS,
-            which: PEN,
-            pen_state: if down {
-                SDL_PEN_INPUT_DOWN
-            } else {
-                Default::default()
-            },
-            down,
-            x,
-            y: 140.,
-            ..Default::default()
-        }),
+        },
         CANVAS,
         SIZE,
     );
@@ -418,16 +438,18 @@ fn cocoa_touch(app: &mut App, timestamp: u64, down: bool, x: f32) {
 #[cfg(target_os = "macos")]
 fn cocoa_motion(app: &mut App, timestamp: u64, x: f32) {
     app.event(
-        &SdlEvent::from(SDL_PenMotionEvent {
-            r#type: SDL_EVENT_PEN_MOTION,
-            timestamp,
-            windowID: CANVAS,
-            which: PEN,
-            pen_state: SDL_PEN_INPUT_DOWN,
-            x,
-            y: 140.,
-            ..Default::default()
-        }),
+        &SDL_Event {
+            pmotion: SDL_PenMotionEvent {
+                r#type: SDL_EVENT_PEN_MOTION,
+                timestamp,
+                windowID: CANVAS,
+                which: PEN,
+                pen_state: SDL_PEN_INPUT_DOWN,
+                x,
+                y: 140.,
+                ..Default::default()
+            },
+        },
         CANVAS,
         SIZE,
     );
@@ -479,18 +501,20 @@ fn cocoa_pen_axis_can_start_stationary_contact_with_fresh_position() {
     let mut app = super::touch_tests::app();
     cocoa_touch(&mut app, 300_000, true, 50.);
     app.event(
-        &SdlEvent::from(SDL_PenAxisEvent {
-            r#type: SDL_EVENT_PEN_AXIS,
-            timestamp: 300_000,
-            windowID: CANVAS,
-            which: PEN,
-            pen_state: SDL_PEN_INPUT_DOWN,
-            axis: SDL_PEN_AXIS_PRESSURE,
-            value: 0.4,
-            x: 510.,
-            y: 140.,
-            ..Default::default()
-        }),
+        &SDL_Event {
+            paxis: SDL_PenAxisEvent {
+                r#type: SDL_EVENT_PEN_AXIS,
+                timestamp: 300_000,
+                windowID: CANVAS,
+                which: PEN,
+                pen_state: SDL_PEN_INPUT_DOWN,
+                axis: SDL_PEN_AXIS_PRESSURE,
+                value: 0.4,
+                x: 510.,
+                y: 140.,
+                ..Default::default()
+            },
+        },
         CANVAS,
         SIZE,
     );

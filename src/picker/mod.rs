@@ -134,7 +134,7 @@ impl Picker {
         // portal request. Late results cannot reach a new picker session.
         self.finish(Ok(None));
     }
-    pub fn event(&mut self, event: &SdlEvent, window: &Window, toolbar: &Window) {
+    pub fn event(&mut self, event: &SDL_Event, window: &Window, toolbar: &Window) {
         if !self.active() {
             return;
         }

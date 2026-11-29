@@ -7,46 +7,32 @@
 #include <stdint.h>
 #include <math.h>
 
-#include <SDL3/SDL.h>
-
-CGContextRef overink_macos_create_rgba8_bitmap(size_t width, size_t height) CF_RETURNS_RETAINED;
-
-CGContextRef overink_macos_create_rgba8_bitmap(size_t width, size_t height) {
-    const size_t max_bytes = 256 * 1024 * 1024;
-    if (width == 0 || width > max_bytes / 4 || height == 0 || height > max_bytes / (width * 4)) {
-        return NULL;
-    }
-    __auto_type space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (space == NULL) {
-        return NULL;
-    }
-    // Core Graphics owns the pixel allocation. The caller owns the context.
-    __auto_type context = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space,
-        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(space);
-    return context;
-}
-
-static NSWindow *OverInkCocoaWindowWithProperties(SDL_PropertiesID properties) {
-    return (__bridge NSWindow *)SDL_GetPointerProperty(
-        properties, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
-}
+typedef struct SDL_Window SDL_Window;
+extern uint32_t SDL_CreateProperties(void);
+extern void SDL_DestroyProperties(uint32_t);
+extern bool SDL_SetNumberProperty(uint32_t, const char *, int64_t);
+extern bool SDL_SetPointerProperty(uint32_t, const char *, void *);
+extern SDL_Window *SDL_CreateWindowWithProperties(uint32_t);
+extern uint32_t SDL_GetWindowID(SDL_Window *);
+extern void SDL_DestroyWindow(SDL_Window *);
+extern SDL_Window *SDL_GetWindowFromID(uint32_t);
+extern uint32_t SDL_GetWindowProperties(SDL_Window *);
+extern void *SDL_GetPointerProperty(uint32_t, const char *, void *);
+extern void overink_macos_touch_event(uint32_t, uint64_t, uint32_t, float, float);
 
 static NSWindow *OverInkCocoaWindow(SDL_Window *window) {
-    return window != NULL ? OverInkCocoaWindowWithProperties(SDL_GetWindowProperties(window)) : nil;
+    if (window == NULL) {
+        return nil;
+    }
+    return (__bridge NSWindow *)SDL_GetPointerProperty(
+        SDL_GetWindowProperties(window), "SDL.window.cocoa.window", NULL);
 }
 
-static id OverInkCocoaMetalView(SDL_WindowID window_id) {
-    SDL_PropertiesID properties = SDL_GetWindowProperties(SDL_GetWindowFromID(window_id));
-    NSInteger tag = SDL_GetNumberProperty(properties, SDL_PROP_WINDOW_COCOA_METAL_VIEW_TAG_NUMBER, 0);
-    return tag != 0 ? [OverInkCocoaWindowWithProperties(properties).contentView viewWithTag:tag] : nil;
-}
-
-bool overink_macos_configure_metal(uint32_t window_id, bool extended) {
-    if (![NSThread isMainThread]) {
+bool overink_macos_configure_metal(uint32_t window_id, intptr_t tag, bool extended) {
+    if (![NSThread isMainThread] || tag == 0) {
         return false;
     }
-    id layer = [OverInkCocoaMetalView(window_id) layer];
+    id layer = [OverInkCocoaWindow(SDL_GetWindowFromID(window_id)).contentView viewWithTag:tag].layer;
     if (![layer isKindOfClass:CAMetalLayer.class]) {
         return false;
     }
@@ -57,9 +43,10 @@ bool overink_macos_configure_metal(uint32_t window_id, bool extended) {
     return true;
 }
 
-void overink_macos_remove_metal_view(uint32_t window_id) {
+void overink_macos_remove_metal_view(uint32_t window_id, intptr_t tag) {
     if ([NSThread isMainThread]) {
-        [OverInkCocoaMetalView(window_id) removeFromSuperview];
+        [[OverInkCocoaWindow(SDL_GetWindowFromID(window_id)).contentView viewWithTag:tag]
+            removeFromSuperview];
     }
 }
 
@@ -234,7 +221,7 @@ uint32_t overink_macos_create_overlay(int32_t width, int32_t height, uint64_t fl
     panel.tabbingMode = NSWindowTabbingModeDisallowed;
     NSWindowCollectionBehavior behavior = NSWindowCollectionBehaviorCanJoinAllSpaces
         | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
-    if ([NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){13, 0, 0}]) {
+    if (@available(macOS 13.0, *)) {
         // NSWindowCollectionBehaviorCanJoinAllApplications, including when
         // building with a macOS 11 SDK that predates Stage Manager.
         const NSWindowCollectionBehavior canJoinAllApplications = 1UL << 18;
@@ -248,12 +235,10 @@ uint32_t overink_macos_create_overlay(int32_t width, int32_t height, uint64_t fl
     uint32_t props = SDL_CreateProperties();
     SDL_Window *window = NULL;
     if (props != 0) {
-        if (SDL_SetPointerProperty(props, SDL_PROP_WINDOW_CREATE_COCOA_WINDOW_POINTER, (__bridge void *)panel)
-            && SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width)
-            && SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height)
-            && SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, (int64_t)flags)
-            && SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING,
-                                     grip_height > 0 ? "OverInk" : "OverInk - canvas")) {
+        if (SDL_SetPointerProperty(props, "SDL.window.create.cocoa.window", (__bridge void *)panel)
+            && SDL_SetNumberProperty(props, "SDL.window.create.width", width)
+            && SDL_SetNumberProperty(props, "SDL.window.create.height", height)
+            && SDL_SetNumberProperty(props, "SDL.window.create.flags", (int64_t)flags)) {
             window = SDL_CreateWindowWithProperties(props);
         }
         SDL_DestroyProperties(props);
@@ -269,8 +254,6 @@ uint32_t overink_macos_create_overlay(int32_t width, int32_t height, uint64_t fl
         [panel close];
         return 0;
     }
-    // SDL infers this flag from the style of the external Cocoa panel.
-    SDL_SetWindowBordered(window, false);
     [view updateTrackingAreas];
     return id;
 }
@@ -338,8 +321,9 @@ bool overink_macos_destroy_overlay(uint32_t window_id) {
 @end
 
 typedef struct {
+    uint32_t window_id;
     uint64_t finger_id;
-    SDL_EventType type;
+    uint32_t phase;
     float x;
     float y;
 } OverInkSample;
@@ -370,7 +354,7 @@ typedef struct {
     return self;
 }
 
-- (void)collect:(NSEvent *)event phase:(NSTouchPhase)phase type:(SDL_EventType)type {
+- (void)collect:(NSEvent *)event phase:(NSTouchPhase)phase kind:(uint32_t)kind {
     NSView *view = self.view;
     if (view == nil) {
         return;
@@ -379,7 +363,6 @@ typedef struct {
     if (bounds.size.width <= 0 || bounds.size.height <= 0) {
         return;
     }
-    bool ending = type == SDL_EVENT_FINGER_UP || type == SDL_EVENT_FINGER_CANCELED;
     for (NSTouch *touch in [event touchesMatchingPhase:phase inView:view]) {
         if (touch.type != NSTouchTypeDirect) {
             continue;
@@ -389,34 +372,31 @@ typedef struct {
             continue;
         }
         NSNumber *finger = _fingerIDs[identity];
-        bool starting = type == SDL_EVENT_FINGER_DOWN;
-        if (starting ? finger != nil || _fingerIDs.count >= 16 : finger == nil) {
+        if (kind == 0) {
+            if (finger != nil || _fingerIDs.count >= 16) {
+                continue;
+            }
+            finger = @(++_nextFinger);
+            _fingerIDs[identity] = finger;
+        } else if (finger == nil) {
+            continue;
+        }
+        if (![touch respondsToSelector:@selector(locationInView:)]) {
             continue;
         }
         // AppKit direct-touch coordinates are in view points, not SDL pixels.
-        NSPoint point = [touch respondsToSelector:@selector(locationInView:)]
-            ? [touch locationInView:view] : NSMakePoint(NAN, NAN);
-        float x = (float)((point.x - bounds.origin.x) / bounds.size.width);
-        float y = (float)((view.isFlipped
-            ? point.y - bounds.origin.y
-            : NSMaxY(bounds) - point.y) / bounds.size.height);
-        SDL_EventType sampleType = type;
-        if (isfinite(x) && isfinite(y)) {
-            _lastLocation = point;
-        } else if (ending) {
-            // End the SDL contact even if AppKit has lost its final position.
-            sampleType = SDL_EVENT_FINGER_CANCELED;
-            x = y = 0.0f;
-        } else {
+        NSPoint point = [touch locationInView:view];
+        if (!isfinite(point.x) || !isfinite(point.y)) {
             continue;
         }
-        if (starting) {
-            finger = @(++_nextFinger);
-            _fingerIDs[identity] = finger;
-        }
-        OverInkSample sample = {finger.unsignedLongLongValue, sampleType, x, y};
+        _lastLocation = point;
+        const float x = (float)((point.x - bounds.origin.x) / bounds.size.width);
+        const float y = (float)((view.isFlipped
+            ? point.y - bounds.origin.y
+            : NSMaxY(bounds) - point.y) / bounds.size.height);
+        OverInkSample sample = {_windowID, finger.unsignedLongLongValue, kind, x, y};
         [_pending appendBytes:&sample length:sizeof(sample)];
-        if (ending) {
+        if (kind >= 2) {
             [_fingerIDs removeObjectForKey:identity];
         }
     }
@@ -424,29 +404,14 @@ typedef struct {
 
 - (void)publishTouches:(NSGestureRecognizer *)recognizer {
     (void)recognizer;
-    // Queue typed finger events on the SDL thread. AppKit objects never
-    // leave the recognizer and a closed panel cannot send stale events.
-    if (!SDL_IsMainThread() || !(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO)
-        || SDL_GetWindowFromID(_windowID) == NULL) {
-        [_pending setLength:0];
-        return;
-    }
+    // A gesture action runs on the AppKit main thread. The Rust callback
+    // copies only scalars into SDL's event queue, never the NSTouch or NSView.
+    const OverInkSample *samples = _pending.bytes;
     NSUInteger count = _pending.length / sizeof(OverInkSample);
     for (NSUInteger i = 0; i < count; ++i) {
-        OverInkSample sample;
-        [_pending getBytes:&sample range:NSMakeRange(i * sizeof(sample), sizeof(sample))];
-        SDL_Event event = {0};
-        event.tfinger = (SDL_TouchFingerEvent){
-            .type = sample.type,
-            .windowID = _windowID,
-            // SDL does not associate this synthetic device with an indirect touchpad.
-            .touchID = UINT64_C(0x4f56455200000000) | _windowID,
-            .fingerID = sample.finger_id,
-            .x = sample.x,
-            .y = sample.y,
-            .pressure = 1.0f,
-        };
-        SDL_PushEvent(&event);
+        OverInkSample sample = samples[i];
+        overink_macos_touch_event(sample.window_id, sample.finger_id,
+                                sample.phase, sample.x, sample.y);
     }
     [_pending setLength:0];
 }
@@ -469,28 +434,28 @@ typedef struct {
 }
 
 - (void)touchesBeganWithEvent:(NSEvent *)event {
-    [self collect:event phase:NSTouchPhaseBegan type:SDL_EVENT_FINGER_DOWN];
+    [self collect:event phase:NSTouchPhaseBegan kind:0];
     if (_pending.length != 0) {
         [self advanceState];
     }
 }
 
 - (void)touchesMovedWithEvent:(NSEvent *)event {
-    [self collect:event phase:NSTouchPhaseMoved type:SDL_EVENT_FINGER_MOTION];
+    [self collect:event phase:NSTouchPhaseMoved kind:1];
     if (_pending.length != 0) {
         [self advanceState];
     }
 }
 
 - (void)touchesEndedWithEvent:(NSEvent *)event {
-    [self collect:event phase:NSTouchPhaseEnded type:SDL_EVENT_FINGER_UP];
+    [self collect:event phase:NSTouchPhaseEnded kind:2];
     if (_pending.length != 0) {
         [self advanceState];
     }
 }
 
 - (void)touchesCancelledWithEvent:(NSEvent *)event {
-    [self collect:event phase:NSTouchPhaseCancelled type:SDL_EVENT_FINGER_CANCELED];
+    [self collect:event phase:NSTouchPhaseCancelled kind:3];
     if (_pending.length != 0) {
         [self publishTouches:self];
     }
@@ -521,7 +486,7 @@ int32_t overink_macos_install_touch(uint32_t window_id) {
     if (![NSThread isMainThread]) {
         return -1;
     }
-    if ([NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){27, 0, 0}]) {
+    if (@available(macOS 27.0, *)) {
         SDL_Window *window = SDL_GetWindowFromID(window_id);
         if (window == NULL) {
             return -1;
@@ -551,7 +516,12 @@ void overink_macos_uninstall_touch(uint32_t window_id) {
     if (![NSThread isMainThread]) {
         return;
     }
-    NSWindow *nsWindow = OverInkCocoaWindow(SDL_GetWindowFromID(window_id));
+    SDL_Window *window = SDL_GetWindowFromID(window_id);
+    if (window == NULL) {
+        return;
+    }
+    NSWindow *nsWindow = (__bridge NSWindow *)SDL_GetPointerProperty(
+        SDL_GetWindowProperties(window), "SDL.window.cocoa.window", NULL);
     if (nsWindow == nil) {
         return;
     }

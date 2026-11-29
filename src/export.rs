@@ -225,8 +225,7 @@ mod tests {
         };
         let recolored = TextBox {
             color: InkColor::from_rgb8([255, 0, 0]),
-            text: "中😀".into(),
-            ..item
+            ..item.clone()
         };
         let repeated = Arc::new(item);
         let doc = Document {
@@ -251,15 +250,20 @@ mod tests {
             scroll_offset: 0.,
         };
         let fonts = TextFonts::default();
-        let mut document = Document {
-            text_boxes: vec![Arc::new(item)],
-            ..Document::default()
-        };
-        let mut render = |scroll_offset| {
-            let item = Arc::get_mut(&mut document.text_boxes[0])
-                .ok_or("The export test must own its text box")?;
-            item.scroll_offset = scroll_offset;
-            svg(&document, &fonts)
+        let render = |scroll_offset| {
+            svg(
+                &Document {
+                    text_boxes: vec![
+                        TextBox {
+                            scroll_offset,
+                            ..item.clone()
+                        }
+                        .into(),
+                    ],
+                    ..Document::default()
+                },
+                &fonts,
+            )
         };
         let top = render(0.)?;
         let bottom = render(1000.)?;

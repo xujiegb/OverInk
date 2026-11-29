@@ -37,7 +37,7 @@ pub fn starts_on_window(event: SDL_TouchFingerEvent) -> bool {
         && !indirect_touch_device(event.touchID)
 }
 
-pub fn key_from_event(event: &SdlEvent) -> Option<TouchKey> {
+pub fn key_from_event(event: &SDL_Event) -> Option<TouchKey> {
     crate::sdl::finger_event(event).map(TouchKey::from)
 }
 

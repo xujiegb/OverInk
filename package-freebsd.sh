@@ -227,7 +227,7 @@ resolve_source() {
     # pkg versions cannot contain hyphens (name-version delimiter).
     PKG_VERSION=$(printf '%s' "$VERSION" | sed 's/[-+~]/./g')
     REQUIRED_RUST=$(manifest_field rust-version)
-    RUST_VERSION="${RUST_VERSION:-${REQUIRED_RUST:-1.100.1}}"
+    RUST_VERSION="${RUST_VERSION:-${REQUIRED_RUST:-1.100.0}}"
     printf '%s\n' "$RUST_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' ||
         die "RUST_VERSION must be a numeric Rust release"
     printf '[*] Source version %s; pkg version %s; Rust %s\n' "$VERSION" "$PKG_VERSION" "$RUST_VERSION"

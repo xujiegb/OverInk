@@ -78,7 +78,7 @@ enum PenEvent {
 }
 
 impl PenEvent {
-    fn read(event: &SdlEvent, ty: SDL_EventType) -> Option<Self> {
+    fn read(event: &SDL_Event, ty: SDL_EventType) -> Option<Self> {
         match ty {
             SDL_EVENT_PEN_PROXIMITY_IN | SDL_EVENT_PEN_PROXIMITY_OUT => {
                 pen_proximity_event(event).map(Self::Proximity)
@@ -1168,7 +1168,7 @@ impl App {
         }
     }
 
-    fn event(&mut self, e: &SdlEvent, overlay: SDL_WindowID, size: [f32; 2]) {
+    fn event(&mut self, e: &SDL_Event, overlay: SDL_WindowID, size: [f32; 2]) {
         let ty = event_type(e);
         if let Some(pen) = PenEvent::read(e, ty) {
             self.pen_event(pen, overlay);
@@ -1241,7 +1241,7 @@ impl App {
             _ => {}
         }
     }
-    fn keyboard(&mut self, e: &SdlEvent, toolbar_keyboard: bool) -> Commands {
+    fn keyboard(&mut self, e: &SDL_Event, toolbar_keyboard: bool) -> Commands {
         let mut c = Commands::default();
         if event_type(e) != SDL_EVENT_KEY_DOWN {
             return c;
@@ -1439,6 +1439,14 @@ fn mouse_released() -> bool {
     crate::sdl::mouse_buttons_released()
 }
 
+fn wait_for_events(timeout: Duration) {
+    if !timeout.is_zero() {
+        // Wait without removing the event from SDL's queue.
+        let milliseconds = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
+        crate::sdl::wait_for_event(milliseconds as i32);
+    }
+}
+
 // Optional, five-second counters for locating event storms and idle redraws
 // without adding a profiler dependency or logging on every frame.
 #[derive(Default)]
@@ -1560,7 +1568,7 @@ fn capture_visibility(
 
 fn handle_screenshot_event(
     app: &mut App,
-    event: &SdlEvent,
+    event: &SDL_Event,
     ty: SDL_EventType,
     canvases: &mut [canvas::Canvas],
 ) -> bool {
@@ -1739,7 +1747,9 @@ fn run_inner(options: Options) -> Result<(), String> {
     let wayland = video == "wayland";
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let mut place_kwin_toolbar = wayland && !options.smoke && crate::kwin::active();
-    let window = with_autorelease_pool(|| Window::canvas(&runtime, !options.smoke))?;
+    let window = with_autorelease_pool(|| {
+        Window::new(&runtime, "OverInk - canvas", 1100, 720, !options.smoke)
+    })?;
     let mut topology = crate::display::Topology::new(video);
     let displays = with_autorelease_pool(|| topology.connected()).unwrap_or_default();
     let xwayland = crate::background::is_xwayland(video);
@@ -1808,7 +1818,6 @@ fn run_inner(options: Options) -> Result<(), String> {
     with_autorelease_pool(|| toolbar.raise());
     if options.smoke {
         app.history = History::default();
-        with_autorelease_pool(|| smoke_event_batch(&runtime))?;
         with_autorelease_pool(|| smoke_text_history(&mut app, &mut canvases[0]))?;
         with_autorelease_pool(|| smoke_events(&mut app, canvases[0].window.id))?;
     }
@@ -1837,10 +1846,8 @@ fn run_inner(options: Options) -> Result<(), String> {
     let mut text_focus = text::ToolbarTextFocus::default();
     let mut text_pick = None;
     let mut performance = std::env::var_os("OVERINK_PROFILE").map(|_| PerformanceMonitor::new());
-    let mut event_delay = Duration::ZERO;
     while running {
         with_autorelease_pool(|| -> Result<(), String> {
-            let events = runtime.events(std::mem::take(&mut event_delay));
             let iteration_started = Instant::now();
             let mut saw_passive_mouse_motion = false;
             let mut only_mouse_motion = true;
@@ -1857,7 +1864,8 @@ fn run_inner(options: Options) -> Result<(), String> {
             let mut overlay_order_lost = false;
             // Keep the rest of this event batch modal even if Escape ends the screenshot.
             let screenshot_owns_input = app.screenshot.active();
-            for event in events {
+            let mut event = SDL_Event::default();
+            while poll_event(&mut event) {
                 let ty = event_type(&event);
                 #[cfg(target_os = "windows")]
                 if overlay_order
@@ -2367,12 +2375,13 @@ fn run_inner(options: Options) -> Result<(), String> {
                 && let Some(delay) = deadline.checked_duration_since(Instant::now())
                 && !delay.is_zero()
             {
-                // Clicks, typing and pen/touch can wake the next frame early.
+                // Do not sleep through input. SDL leaves the events queued;
+                // clicks, typing and pen/touch bypass this deadline.
                 if let Some(monitor) = &mut performance {
                     monitor.counts.event_waits += 1;
                     monitor.report();
                 }
-                event_delay = delay;
+                wait_for_events(delay);
                 return Ok(());
             }
             next_hover_frame = None;
@@ -2716,7 +2725,7 @@ fn run_inner(options: Options) -> Result<(), String> {
             )?;
             app.screenshot.acknowledge_portal_fallback_hidden();
             if hide {
-                event_delay = Duration::from_millis(8);
+                wait_for_events(Duration::from_millis(8));
                 return Ok(());
             }
 
@@ -2959,7 +2968,7 @@ fn run_inner(options: Options) -> Result<(), String> {
                 gui.paint(&toolbar_render, &toolbar, &toolbar_color, output)?;
             }
             if hide {
-                event_delay = Duration::from_millis(8);
+                wait_for_events(Duration::from_millis(8));
                 return Ok(());
             }
             if app.input.text.editing() && !app.picking && !restore_text_focus {
@@ -3430,7 +3439,7 @@ fn run_inner(options: Options) -> Result<(), String> {
                 if let Some(monitor) = &mut performance {
                     monitor.counts.event_waits += 1;
                 }
-                event_delay = timeout;
+                wait_for_events(timeout);
             }
             if let Some(monitor) = &mut performance {
                 monitor.report();
@@ -3444,25 +3453,6 @@ fn run_inner(options: Options) -> Result<(), String> {
     Ok(())
 }
 
-fn smoke_event_batch(runtime: &Runtime) -> Result<(), String> {
-    let first = register_user_event();
-    let second = register_user_event();
-    if first == second || !push_user_event(first) || !push_user_event(second) {
-        return Err("Could not queue SDL event batch smoke samples".into());
-    }
-    let mut received = runtime
-        .events(Duration::from_millis(50))
-        .map(|event| event_type(&event).0)
-        .filter(|&ty| ty == first || ty == second);
-    if received.next() != Some(first)
-        || received.next() != Some(second)
-        || received.next().is_some()
-    {
-        return Err("SDL event batch lost or reordered a queued event".into());
-    }
-    Ok(())
-}
-
 fn smoke_text_history(app: &mut App, canvas: &mut canvas::Canvas) -> Result<(), String> {
     app.use_tool(Tool::Text);
     let window_id = canvas.window.id;
@@ -3472,15 +3462,17 @@ fn smoke_text_history(app: &mut App, canvas: &mut canvas::Canvas) -> Result<(), 
     ] {
         canvas.text_event(
             app,
-            &SdlEvent::from(SDL_MouseButtonEvent {
-                r#type,
-                windowID: window_id,
-                button: LEFT_BUTTON,
-                down,
-                x: 80.,
-                y: 70.,
-                ..Default::default()
-            }),
+            &SDL_Event {
+                button: SDL_MouseButtonEvent {
+                    r#type,
+                    windowID: window_id,
+                    button: LEFT_BUTTON,
+                    down,
+                    x: 80.,
+                    y: 70.,
+                    ..Default::default()
+                },
+            },
         );
     }
     if !canvas.window.text_input_active() {
@@ -3488,7 +3480,14 @@ fn smoke_text_history(app: &mut App, canvas: &mut canvas::Canvas) -> Result<(), 
     }
     canvas.text_event(
         app,
-        &SdlEvent::text_input(window_id, 0, "Queued annotation"),
+        &SDL_Event {
+            text: SDL_TextInputEvent {
+                r#type: SDL_EVENT_TEXT_INPUT,
+                windowID: window_id,
+                text: c"Queued annotation".as_ptr(),
+                ..Default::default()
+            },
+        },
     );
     canvas.flush_text_events(app, egui::Theme::Light)?;
     app.change_history(HistoryAction::Undo);
@@ -3511,7 +3510,8 @@ fn smoke_text_history(app: &mut App, canvas: &mut canvas::Canvas) -> Result<(), 
 }
 
 fn smoke_events(app: &mut App, id: SDL_WindowID) -> Result<(), String> {
-    let e = SdlEvent::from(SDL_PenTouchEvent {
+    let mut e = SDL_Event::default();
+    e.ptouch = SDL_PenTouchEvent {
         r#type: SDL_EVENT_PEN_DOWN,
         windowID: id,
         which: SDL_PenID(7),
@@ -3519,10 +3519,10 @@ fn smoke_events(app: &mut App, id: SDL_WindowID) -> Result<(), String> {
         y: 160.,
         down: true,
         ..Default::default()
-    });
+    };
     app.event(&e, id, [1100., 720.]);
     for i in 0..128 {
-        let e = SdlEvent::from(SDL_PenAxisEvent {
+        e.paxis = SDL_PenAxisEvent {
             r#type: SDL_EVENT_PEN_AXIS,
             windowID: id,
             which: SDL_PenID(7),
@@ -3532,10 +3532,10 @@ fn smoke_events(app: &mut App, id: SDL_WindowID) -> Result<(), String> {
             y: 160. + (i as f32 * 0.08).sin() * 45.,
             pen_state: SDL_PEN_INPUT_DOWN,
             ..Default::default()
-        });
+        };
         app.event(&e, id, [1100., 720.]);
     }
-    let e = SdlEvent::from(SDL_PenTouchEvent {
+    e.ptouch = SDL_PenTouchEvent {
         r#type: SDL_EVENT_PEN_UP,
         windowID: id,
         which: SDL_PenID(7),
@@ -3543,7 +3543,7 @@ fn smoke_events(app: &mut App, id: SDL_WindowID) -> Result<(), String> {
         y: 160.,
         down: false,
         ..Default::default()
-    });
+    };
     app.event(&e, id, [1100., 720.]);
     if app.history.strokes().len() != 1
         || app.history.strokes()[0].points.len() < 128
@@ -3568,38 +3568,43 @@ fn smoke_events(app: &mut App, id: SDL_WindowID) -> Result<(), String> {
         );
         app.end(Source::Mouse(LEFT_BUTTON));
     }
-    let proximity = SdlEvent::from(SDL_PenProximityEvent {
+    let mut proximity = SDL_Event::default();
+    proximity.pproximity = SDL_PenProximityEvent {
         r#type: SDL_EVENT_PEN_PROXIMITY_OUT,
         which: SDL_PenID(7),
         ..Default::default()
-    });
+    };
     app.event(&proximity, id, [1100., 720.]);
     app.tool = Tool::Pen;
     for (finger, x) in [(1, 0.15), (2, 0.45)] {
-        let event = SdlEvent::from(SDL_TouchFingerEvent {
-            r#type: SDL_EVENT_FINGER_DOWN,
-            touchID: SDL_TouchID(9),
-            fingerID: SDL_FingerID(finger),
-            windowID: id,
-            x,
-            y: 0.8,
-            ..Default::default()
-        });
+        let event = SDL_Event {
+            tfinger: SDL_TouchFingerEvent {
+                r#type: SDL_EVENT_FINGER_DOWN,
+                touchID: SDL_TouchID(9),
+                fingerID: SDL_FingerID(finger),
+                windowID: id,
+                x,
+                y: 0.8,
+                ..Default::default()
+            },
+        };
         app.event(&event, id, [1100., 720.]);
     }
     if app.input.touches.len() != 2 {
         return Err("Multi-touch down smoke failed".into());
     }
     for (finger, x) in [(1, 0.35), (2, 0.65)] {
-        let event = SdlEvent::from(SDL_TouchFingerEvent {
-            r#type: SDL_EVENT_FINGER_UP,
-            touchID: SDL_TouchID(9),
-            fingerID: SDL_FingerID(finger),
-            windowID: id,
-            x,
-            y: 0.9,
-            ..Default::default()
-        });
+        let event = SDL_Event {
+            tfinger: SDL_TouchFingerEvent {
+                r#type: SDL_EVENT_FINGER_UP,
+                touchID: SDL_TouchID(9),
+                fingerID: SDL_FingerID(finger),
+                windowID: id,
+                x,
+                y: 0.9,
+                ..Default::default()
+            },
+        };
         app.event(&event, id, [1100., 720.]);
     }
     if app.history.strokes().len() != 7 || !app.input.touches.is_empty() {
@@ -3676,19 +3681,21 @@ mod touch_tests {
         }
     }
     fn finger(app: &mut App, ty: SDL_EventType, device: u64, id: u64, x: f32, y: f32) {
-        let event = SdlEvent::from(SDL_TouchFingerEvent {
-            r#type: ty,
-            touchID: SDL_TouchID(device),
-            fingerID: SDL_FingerID(id),
-            windowID: if ty == SDL_EVENT_FINGER_CANCELED {
-                SDL_WindowID(0)
-            } else {
-                SDL_WindowID(1)
+        let event = SDL_Event {
+            tfinger: SDL_TouchFingerEvent {
+                r#type: ty,
+                touchID: SDL_TouchID(device),
+                fingerID: SDL_FingerID(id),
+                windowID: if ty == SDL_EVENT_FINGER_CANCELED {
+                    SDL_WindowID(0)
+                } else {
+                    SDL_WindowID(1)
+                },
+                x,
+                y,
+                ..Default::default()
             },
-            x,
-            y,
-            ..Default::default()
-        });
+        };
         app.event(&event, SDL_WindowID(1), [800., 600.]);
     }
 
@@ -3729,11 +3736,13 @@ mod touch_tests {
         finger(&mut a, SDL_EVENT_FINGER_CANCELED, 1, 2, 0.3, 0.1);
         let overlay = SDL_WindowID(1);
         a.event(
-            &SdlEvent::from(SDL_WindowEvent {
-                r#type: SDL_EVENT_WINDOW_FOCUS_LOST,
-                windowID: overlay,
-                ..Default::default()
-            }),
+            &SDL_Event {
+                window: SDL_WindowEvent {
+                    r#type: SDL_EVENT_WINDOW_FOCUS_LOST,
+                    windowID: overlay,
+                    ..Default::default()
+                },
+            },
             overlay,
             [800., 600.],
         );
@@ -3760,14 +3769,16 @@ mod touch_tests {
                 (SDL_EVENT_MOUSE_BUTTON_UP, 90.),
             ] {
                 a.event(
-                    &SdlEvent::from(SDL_MouseButtonEvent {
-                        r#type: kind,
-                        windowID: window,
-                        button: LEFT_BUTTON,
-                        x,
-                        y: 80.,
-                        ..Default::default()
-                    }),
+                    &SDL_Event {
+                        button: SDL_MouseButtonEvent {
+                            r#type: kind,
+                            windowID: window,
+                            button: LEFT_BUTTON,
+                            x,
+                            y: 80.,
+                            ..Default::default()
+                        },
+                    },
                     window,
                     [800., 600.],
                 );
@@ -3787,14 +3798,16 @@ mod touch_tests {
     fn mouse_buttons_own_their_contacts_and_erase_is_one_edit() {
         fn button(a: &mut App, kind: SDL_EventType, button: u8, x: f32) {
             a.event(
-                &SdlEvent::from(SDL_MouseButtonEvent {
-                    r#type: kind,
-                    windowID: SDL_WindowID(1),
-                    button,
-                    x,
-                    y: 80.,
-                    ..Default::default()
-                }),
+                &SDL_Event {
+                    button: SDL_MouseButtonEvent {
+                        r#type: kind,
+                        windowID: SDL_WindowID(1),
+                        button,
+                        x,
+                        y: 80.,
+                        ..Default::default()
+                    },
+                },
                 SDL_WindowID(1),
                 [800., 600.],
             );
@@ -3854,11 +3867,13 @@ mod touch_tests {
         assert_eq!(fragments, 0);
         assert_eq!(a.history.strokes().len(), 1);
         a.keyboard(
-            &SdlEvent::from(SDL_KeyboardEvent {
-                r#type: SDL_EVENT_KEY_DOWN,
-                key: SDLK_ESCAPE,
-                ..Default::default()
-            }),
+            &SDL_Event {
+                key: SDL_KeyboardEvent {
+                    r#type: SDL_EVENT_KEY_DOWN,
+                    key: SDLK_ESCAPE,
+                    ..Default::default()
+                },
+            },
             false,
         );
         assert!(a.input.pending_erasures.is_empty());
@@ -3875,16 +3890,18 @@ mod touch_tests {
             finger(&mut a, SDL_EVENT_FINGER_DOWN, 1, 1, 0.1, 0.1);
             assert_eq!(a.input.pending_erasures.len(), 1);
             a.keyboard(
-                &SdlEvent::from(SDL_KeyboardEvent {
-                    r#type: SDL_EVENT_KEY_DOWN,
-                    key,
-                    r#mod: if cfg!(target_os = "macos") {
-                        SDL_KMOD_LGUI
-                    } else {
-                        SDL_KMOD_LCTRL
+                &SDL_Event {
+                    key: SDL_KeyboardEvent {
+                        r#type: SDL_EVENT_KEY_DOWN,
+                        key,
+                        r#mod: if cfg!(target_os = "macos") {
+                            SDL_KMOD_LGUI
+                        } else {
+                            SDL_KMOD_LCTRL
+                        },
+                        ..Default::default()
                     },
-                    ..Default::default()
-                }),
+                },
                 false,
             );
             assert!(a.input.pending_erasures.is_empty());
@@ -3929,12 +3946,14 @@ mod touch_tests {
         assert_eq!(a.input.pending_erasures.len(), 2);
         assert_eq!(a.history.strokes().len(), 3);
         a.event(
-            &SdlEvent::from(SDL_PenProximityEvent {
-                r#type: SDL_EVENT_PEN_PROXIMITY_IN,
-                which: SDL_PenID(7),
-                windowID: SDL_WindowID(1),
-                ..Default::default()
-            }),
+            &SDL_Event {
+                pproximity: SDL_PenProximityEvent {
+                    r#type: SDL_EVENT_PEN_PROXIMITY_IN,
+                    which: SDL_PenID(7),
+                    windowID: SDL_WindowID(1),
+                    ..Default::default()
+                },
+            },
             SDL_WindowID(1),
             [800., 600.],
         );
@@ -4019,30 +4038,34 @@ mod touch_tests {
         let id = SDL_WindowID(1);
         let size = [800., 600.];
         a.event(
-            &SdlEvent::from(SDL_PenTouchEvent {
-                r#type: SDL_EVENT_PEN_DOWN,
-                windowID: id,
-                which: SDL_PenID(4),
-                x: 100.,
-                y: 80.,
-                down: true,
-                ..Default::default()
-            }),
+            &SDL_Event {
+                ptouch: SDL_PenTouchEvent {
+                    r#type: SDL_EVENT_PEN_DOWN,
+                    windowID: id,
+                    which: SDL_PenID(4),
+                    x: 100.,
+                    y: 80.,
+                    down: true,
+                    ..Default::default()
+                },
+            },
             id,
             size,
         );
         a.event(
-            &SdlEvent::from(SDL_PenAxisEvent {
-                r#type: SDL_EVENT_PEN_AXIS,
-                windowID: id,
-                which: SDL_PenID(4),
-                x: 200.,
-                y: 80.,
-                axis: SDL_PEN_AXIS_XTILT,
-                value: 20.,
-                pen_state: SDL_PEN_INPUT_DOWN,
-                ..Default::default()
-            }),
+            &SDL_Event {
+                paxis: SDL_PenAxisEvent {
+                    r#type: SDL_EVENT_PEN_AXIS,
+                    windowID: id,
+                    which: SDL_PenID(4),
+                    x: 200.,
+                    y: 80.,
+                    axis: SDL_PEN_AXIS_XTILT,
+                    value: 20.,
+                    pen_state: SDL_PEN_INPUT_DOWN,
+                    ..Default::default()
+                },
+            },
             id,
             size,
         );
@@ -4067,36 +4090,40 @@ mod touch_tests {
         let size = [800., 600.];
         let axis = |app: &mut App, axis, value, x, pen_state| {
             app.event(
-                &SdlEvent::from(SDL_PenAxisEvent {
-                    r#type: SDL_EVENT_PEN_AXIS,
-                    windowID: id,
-                    which: pen,
-                    axis,
-                    value,
-                    x,
-                    y: 80.,
-                    pen_state,
-                    ..Default::default()
-                }),
+                &SDL_Event {
+                    paxis: SDL_PenAxisEvent {
+                        r#type: SDL_EVENT_PEN_AXIS,
+                        windowID: id,
+                        which: pen,
+                        axis,
+                        value,
+                        x,
+                        y: 80.,
+                        pen_state,
+                        ..Default::default()
+                    },
+                },
                 id,
                 size,
             );
         };
         let contact = |app: &mut App, down, x| {
             app.event(
-                &SdlEvent::from(SDL_PenTouchEvent {
-                    r#type: if down {
-                        SDL_EVENT_PEN_DOWN
-                    } else {
-                        SDL_EVENT_PEN_UP
+                &SDL_Event {
+                    ptouch: SDL_PenTouchEvent {
+                        r#type: if down {
+                            SDL_EVENT_PEN_DOWN
+                        } else {
+                            SDL_EVENT_PEN_UP
+                        },
+                        windowID: id,
+                        which: pen,
+                        x,
+                        y: 80.,
+                        down,
+                        ..Default::default()
                     },
-                    windowID: id,
-                    which: pen,
-                    x,
-                    y: 80.,
-                    down,
-                    ..Default::default()
-                }),
+                },
                 id,
                 size,
             );
@@ -4398,11 +4425,13 @@ mod touch_tests {
         assert_eq!(app.tool, Tool::Pen);
         assert!(!app.hidden);
 
-        let space = SdlEvent::from(SDL_KeyboardEvent {
-            r#type: SDL_EVENT_KEY_DOWN,
-            key: SDLK_SPACE,
-            ..Default::default()
-        });
+        let space = SDL_Event {
+            key: SDL_KeyboardEvent {
+                r#type: SDL_EVENT_KEY_DOWN,
+                key: SDLK_SPACE,
+                ..Default::default()
+            },
+        };
         assert!(app.keyboard(&space, false).mode);
         assert!(!app.pass);
         assert_eq!(app.tool, Tool::Pen);
@@ -4420,19 +4449,23 @@ mod touch_tests {
             (SDLK_B, Tool::Pencil),
             (SDLK_E, Tool::Eraser),
         ] {
-            let event = SdlEvent::from(SDL_KeyboardEvent {
-                r#type: SDL_EVENT_KEY_DOWN,
-                key,
-                ..Default::default()
-            });
+            let event = SDL_Event {
+                key: SDL_KeyboardEvent {
+                    r#type: SDL_EVENT_KEY_DOWN,
+                    key,
+                    ..Default::default()
+                },
+            };
             assert!(a.keyboard(&event, false).mode);
             assert!(!a.pass);
             assert_eq!(a.tool, tool);
-            let space = SdlEvent::from(SDL_KeyboardEvent {
-                r#type: SDL_EVENT_KEY_DOWN,
-                key: SDLK_SPACE,
-                ..Default::default()
-            });
+            let space = SDL_Event {
+                key: SDL_KeyboardEvent {
+                    r#type: SDL_EVENT_KEY_DOWN,
+                    key: SDLK_SPACE,
+                    ..Default::default()
+                },
+            };
             assert!(a.keyboard(&space, false).mode);
             assert!(a.pass);
         }
@@ -4652,11 +4685,13 @@ mod touch_tests {
         assert!(a.input.touches.is_empty() && a.history.strokes().is_empty());
         finger(&mut a, SDL_EVENT_FINGER_DOWN, 1, 2, 0.2, 0.2);
         a.event(
-            &SdlEvent::from(SDL_WindowEvent {
-                r#type: SDL_EVENT_WINDOW_FOCUS_LOST,
-                windowID: SDL_WindowID(1),
-                ..Default::default()
-            }),
+            &SDL_Event {
+                window: SDL_WindowEvent {
+                    r#type: SDL_EVENT_WINDOW_FOCUS_LOST,
+                    windowID: SDL_WindowID(1),
+                    ..Default::default()
+                },
+            },
             SDL_WindowID(1),
             [800., 600.],
         );
@@ -4667,13 +4702,13 @@ mod touch_tests {
     fn pen_proximity_rejects_palms_and_requires_a_new_finger_down() {
         let mut a = app();
         finger(&mut a, SDL_EVENT_FINGER_DOWN, 1, 1, 0.2, 0.2);
-        let pen = |ty| {
-            SdlEvent::from(SDL_PenProximityEvent {
+        let pen = |ty| SDL_Event {
+            pproximity: SDL_PenProximityEvent {
                 r#type: ty,
                 which: SDL_PenID(7),
                 windowID: SDL_WindowID(1),
                 ..Default::default()
-            })
+            },
         };
         a.event(
             &pen(SDL_EVENT_PEN_PROXIMITY_IN),
@@ -4697,16 +4732,18 @@ mod touch_tests {
     fn emulated_touch_mouse_packets_are_ignored() {
         let mut a = app();
         finger(&mut a, SDL_EVENT_FINGER_DOWN, 1, 1, 0.2, 0.2);
-        let event = SdlEvent::from(SDL_MouseButtonEvent {
-            r#type: SDL_EVENT_MOUSE_BUTTON_DOWN,
-            windowID: SDL_WindowID(1),
-            which: SDL_TOUCH_MOUSEID,
-            button: 1,
-            down: true,
-            x: 160.,
-            y: 120.,
-            ..Default::default()
-        });
+        let event = SDL_Event {
+            button: SDL_MouseButtonEvent {
+                r#type: SDL_EVENT_MOUSE_BUTTON_DOWN,
+                windowID: SDL_WindowID(1),
+                which: SDL_TOUCH_MOUSEID,
+                button: 1,
+                down: true,
+                x: 160.,
+                y: 120.,
+                ..Default::default()
+            },
+        };
         a.event(&event, SDL_WindowID(1), [800., 600.]);
         assert!(a.history.active.is_none());
         finger(&mut a, SDL_EVENT_FINGER_UP, 1, 1, 0.4, 0.4);
