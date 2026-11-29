@@ -83,12 +83,12 @@ enum SdlNativeAction<'a> {
     RegisterUserEvent,
     FreeAllocation(NonNull<c_void>),
     CreateProperties,
-    DestroyProperties(SDL_PropertiesID),
     DestroyTexture(NonNull<SDL_Texture>),
     DestroyRenderer(NonNull<SDL_Renderer>),
     DestroyWindow(SDL_WindowID, NonNull<SDL_Window>),
     LookupWindow(SDL_WindowID),
     SaveBmp(&'a sdl3::surface::SurfaceRef, &'a CStr),
+    TextureBlend(&'a OwnedTexture, SDL_BlendMode),
     TextureModulation(&'a OwnedTexture, [f32; 3], f32),
     TextureUpload(&'a OwnedTexture, Option<&'a SDL_Rect>, &'a [u8], i32),
     RendererColorProperty(&'a Renderer, RendererPropertyQuery),
@@ -271,10 +271,6 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             SdlNativeAction::CreateProperties => {
                 SdlNativeResult::Properties(SDL_CreateProperties())
             }
-            SdlNativeAction::DestroyProperties(id) => {
-                SDL_DestroyProperties(id);
-                SdlNativeResult::Done
-            }
             SdlNativeAction::DestroyTexture(texture) => {
                 SDL_DestroyTexture(texture.as_ptr());
                 SdlNativeResult::Done
@@ -298,6 +294,9 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             }
             SdlNativeAction::SaveBmp(surface, name) => {
                 SdlNativeResult::Success(SDL_SaveBMP(surface.raw(), name.as_ptr()))
+            }
+            SdlNativeAction::TextureBlend(texture, blend) => {
+                SdlNativeResult::Success(SDL_SetTextureBlendMode(texture.0.as_ptr(), blend))
             }
             SdlNativeAction::TextureModulation(texture, rgb, alpha) => {
                 let raw = texture.as_non_null().as_ptr();
@@ -1722,15 +1721,15 @@ impl Window {
                         | SDL_WINDOW_NOT_FOCUSABLE,
                 ),
             };
-            let raw = NonNull::new(raw).ok_or_else(error)?;
-            let id = SDL_GetWindowID(raw.as_ptr());
+            let window = NonNull::new(raw).ok_or_else(error)?;
+            let id = SDL_GetWindowID(raw);
             if id.0 == 0 {
                 let message = error();
-                SDL_DestroyWindow(raw.as_ptr());
+                SDL_DestroyWindow(raw);
                 return Err(format!("SDL did not assign a window ID: {message}"));
             }
             Ok(Self {
-                raw,
+                raw: window,
                 id,
                 owner: None,
             })
@@ -2297,7 +2296,10 @@ fn paint_toolbar_mask(
 
 /// SDL properties have unique caller ownership and must be destroyed even
 /// when renderer or texture construction returns early or unwinds.
-struct OwnedProperties(SDL_PropertiesID);
+struct OwnedProperties {
+    id: SDL_PropertiesID,
+    owner: sdl3::properties::Properties,
+}
 
 impl OwnedProperties {
     fn new() -> Result<Self, String> {
@@ -2306,23 +2308,18 @@ impl OwnedProperties {
         let id = sdl_native(SdlNativeAction::CreateProperties)
             .properties()
             .ok_or_else(error)?;
-        (id.0 != 0).then(|| Self(id)).ok_or_else(error)
+        if id.0 == 0 {
+            return Err(error());
+        }
+        Ok(Self {
+            id,
+            owner: sdl3::properties::Properties::from_ll(id),
+        })
     }
 
     fn id(&self) -> SDL_PropertiesID {
-        self.0
+        self.id
     }
-}
-
-impl Drop for OwnedProperties {
-    fn drop(&mut self) {
-        let _ = sdl_native(SdlNativeAction::DestroyProperties(self.0));
-    }
-}
-
-/// Consume one uniquely owned SDL texture via the native resource dispatcher.
-fn destroy_owned_texture(raw: NonNull<SDL_Texture>) {
-    let _ = sdl_native(SdlNativeAction::DestroyTexture(raw));
 }
 
 /// Uniquely owned, non-null SDL texture shared by the ink and GUI layers.
@@ -2347,7 +2344,7 @@ impl OwnedTexture {
         unsafe {
             let raw = SDL_CreateTexture(renderer.as_ptr(), format, access, width, height);
             let texture = Self(NonNull::new(raw).ok_or_else(error)?);
-            check(SDL_SetTextureBlendMode(raw, blend))?;
+            texture.set_blend(blend)?;
             check(SDL_SetTextureScaleMode(raw, scale))?;
             Ok(texture)
         }
@@ -2356,11 +2353,15 @@ impl OwnedTexture {
     fn as_non_null(&self) -> NonNull<SDL_Texture> {
         self.0
     }
+
+    fn set_blend(&self, blend: SDL_BlendMode) -> Result<(), String> {
+        check(sdl_native(SdlNativeAction::TextureBlend(self, blend)).succeeded())
+    }
 }
 
 impl Drop for OwnedTexture {
     fn drop(&mut self) {
-        destroy_owned_texture(self.0);
+        let _ = sdl_native(SdlNativeAction::DestroyTexture(self.0));
     }
 }
 
@@ -2438,6 +2439,10 @@ impl InkTexture {
         // Both native modulation calls use only the live texture and copied
         // scalar values. A failed color update never performs the alpha update.
         check(sdl_native(SdlNativeAction::TextureModulation(&self.raw, rgb, alpha)).succeeded())
+    }
+
+    pub(crate) fn set_blend(&self, blend: SDL_BlendMode) -> Result<(), String> {
+        self.raw.set_blend(blend)
     }
 
     pub fn draw(
@@ -2524,7 +2529,7 @@ impl SnapshotTexture {
             ))?;
             let raw = SDL_CreateTextureWithProperties(renderer.as_ptr(), props.id());
             let texture = OwnedTexture(NonNull::new(raw).ok_or_else(error)?);
-            check(SDL_SetTextureBlendMode(raw, SDL_BLENDMODE_NONE))?;
+            texture.set_blend(SDL_BLENDMODE_NONE)?;
             check(SDL_SetTextureScaleMode(raw, SDL_SCALEMODE_LINEAR))?;
             Ok(Self {
                 raw: texture,
@@ -2878,13 +2883,20 @@ impl Renderer {
         Self::create(window, force_sdr, None)
     }
     pub fn software(window: &Window) -> Result<Self, String> {
-        Self::create(window, true, Some(c"software"))
+        Self::create(window, true, Some("software"))
     }
-    fn create(window: &Window, force_sdr: bool, driver: Option<&CStr>) -> Result<Self, String> {
-        // SAFETY: SDL owns the live Window and copies borrowed CStr data.
-        // New renderer handles are checked and subsequently owned by Renderer.
+    fn create(window: &Window, force_sdr: bool, driver: Option<&str>) -> Result<Self, String> {
+        use sdl3::properties::Setter;
+        let props = OwnedProperties::new()?;
+        if let Some(driver) = driver {
+            props
+                .owner
+                .set("SDL.renderer.create.name", driver)
+                .map_err(|error| error.to_string())?;
+        }
+        // SAFETY: The live Window and owned properties are valid through
+        // renderer creation. A returned handle is checked before it is used.
         unsafe {
-            let props = OwnedProperties::new()?;
             if !SDL_SetPointerProperty(
                 props.id(),
                 SDL_PROP_RENDERER_CREATE_WINDOW_POINTER,
@@ -2893,22 +2905,14 @@ impl Renderer {
                 let message = error();
                 return Err(message);
             }
-            if let Some(driver) = driver {
-                SDL_SetStringProperty(
-                    props.id(),
-                    SDL_PROP_RENDERER_CREATE_NAME_STRING,
-                    driver.as_ptr(),
-                );
-            }
             let mut raw = None;
             // Windows uses D3D11's legacy blit swap chain for transparent
             // windows. Some HDR drivers can still create an FP16 scRGB
             // renderer on that path; attempt it only on an HDR display, then
             // fall back to SDR if SDL rejects it. Do not make all translucent
             // SDR windows pay for an unnecessary 16-bit-per-channel surface.
-            let transparent = SDL_GetWindowFlags(window.raw.as_ptr()) & SDL_WINDOW_TRANSPARENT != 0;
             let extended_output = cfg!(target_os = "macos")
-                || (cfg!(target_os = "windows") && (!transparent || window.hdr_enabled()));
+                || (cfg!(target_os = "windows") && (!window.transparent() || window.hdr_enabled()));
             if !force_sdr && extended_output {
                 SDL_SetNumberProperty(
                     props.id(),
@@ -2936,23 +2940,21 @@ impl Renderer {
                 return Err(message);
             };
             drop(props);
-            let p = SDL_GetRendererProperties(raw.as_ptr());
+            let native = raw.as_ptr();
+            let p = SDL_GetRendererProperties(native);
             let extended = SDL_GetNumberProperty(p, SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER, 0)
                 == SDL_COLORSPACE_SRGB_LINEAR.0 as i64;
-            let name = SDL_GetRendererName(raw.as_ptr());
-            let name = if name.is_null() {
-                "unknown".into()
-            } else {
-                CStr::from_ptr(name).to_string_lossy().into_owned()
-            };
+            let name = sdl3::properties::Properties::const_from_ll(p)
+                .get_string("SDL.renderer.name", "unknown")
+                .unwrap_or_else(|_| "unknown".into());
             #[cfg(target_os = "macos")]
             if name == "metal" {
                 crate::native::macos::configure_metal(window, extended);
             }
-            SDL_SetRenderDrawBlendMode(raw.as_ptr(), SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_BLEND);
             // One shared frame clock paces both windows. Two blocking presents
             // would halve the requested rate on some desktop drivers.
-            SDL_SetRenderVSync(raw.as_ptr(), 0);
+            SDL_SetRenderVSync(native, 0);
             Ok(Self {
                 raw: Some(raw),
                 extended,
@@ -3195,11 +3197,8 @@ impl Renderer {
             i32::try_from(vertices.len()).map_err(|_| "SDL geometry vertex count exceeds i32")?;
         let index_count =
             i32::try_from(indices.len()).map_err(|_| "SDL geometry index count exceeds i32")?;
-        if indices.iter().any(|&index| index >= vertex_count as u32) {
-            return Err("SDL geometry index refers outside the vertex buffer".into());
-        }
-        // A closed command variant holds the live texture and both checked
-        // input slices through SDL's synchronous native geometry submission.
+        // SDL validates all indices before reading any indexed vertex.
+        // The borrowed slices remain live for its synchronous submission.
         self.run_command(RenderCommand::Geometry(
             texture,
             vertices,

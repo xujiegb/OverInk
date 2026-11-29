@@ -55,6 +55,7 @@ struct Frame<'a> {
     aa: f32,
     extended_budget: usize,
     clip: Option<SDL_Rect>,
+    copy_ink: bool,
 }
 
 pub(super) struct PaintScope {
@@ -214,6 +215,7 @@ struct CommittedLayer {
     region: SDL_Rect,
     surface: [i32; 2],
     format: SDL_PixelFormat,
+    blend: SDL_BlendMode,
     revision: Option<LayerRevision>,
     count: usize,
     append: u64,
@@ -322,6 +324,7 @@ pub(super) struct Ink {
     live: LiveRibbon,
     activity: ReplayActivity,
     bounds: InkBounds,
+    window_rgb8: Option<bool>,
 }
 
 impl Ink {
@@ -332,6 +335,7 @@ impl Ink {
         self.activity = ReplayActivity::default();
         self.bounds = InkBounds::default();
         self.painter.software_replay = None;
+        self.window_rgb8 = None;
     }
 
     pub fn release_idle_layer(&mut self, now: Instant) -> Option<Instant> {
@@ -423,6 +427,7 @@ impl Ink {
             aa: antialias(scale),
             extended_budget: scope.extended_budget,
             clip: scope.damage.map(|(rect, _)| rect),
+            copy_ink: bg == [0.; 4] && (!background.frozen || app.pass),
         };
         self.painter.queued = 0;
         if background.frozen
@@ -529,6 +534,7 @@ impl Ink {
                 aa: antialias(scale),
                 extended_budget: 0,
                 clip: None,
+                copy_ink: false,
             };
             self.paint_laser(&frame, app, laser_now)?;
         }
@@ -659,16 +665,36 @@ impl Ink {
             return self.painter.history(frame, app, 0, None, 1.);
         }
         self.painter.software_replay = None;
+        // Tiles are disjoint and already premultiplied. Over zero their
+        // source-over result is exactly their stored pixels.
+        let blend = if software
+            && frame.copy_ink
+            && (frame.clip.is_some()
+                || *self
+                    .window_rgb8
+                    .get_or_insert_with(|| renderer.software_output_is_rgb8()))
+        {
+            SDL_BLENDMODE_NONE
+        } else {
+            SDL_BLENDMODE_BLEND_PREMULTIPLIED
+        };
         let layer = self.layer.get_or_insert_with(|| CommittedLayer {
             tiles: Vec::new(),
             region,
             surface: frame.pixels,
             format,
+            blend,
             revision: None,
             count: 0,
             append: 0,
             erase: 0,
         });
+        if layer.blend != blend {
+            for tile in &layer.tiles {
+                tile.texture.set_blend(blend)?;
+            }
+            layer.blend = blend;
+        }
         let layout_changed = layer.tiles.is_empty()
             || changed_plan && !layer.tiles.iter().map(|tile| &tile.region).eq(&plan.tiles);
         if layout_changed && layer.resize(renderer, &plan.tiles).is_err() {
@@ -814,7 +840,7 @@ impl CommittedLayer {
                     renderer,
                     [region.w, region.h],
                     SDL_TEXTUREACCESS_TARGET,
-                    SDL_BLENDMODE_BLEND_PREMULTIPLIED,
+                    self.blend,
                     self.format,
                 )?;
                 Ok(InkTile {
@@ -1102,7 +1128,14 @@ fn simplify_laser(samples: &mut Vec<Point>, [sx, sy]: [f32; 2]) {
 }
 
 fn pixel_bounds(bounds: Bounds, pixels: [i32; 2], scale: [f32; 2], aa: f32) -> Option<SDL_Rect> {
-    let bounds = bounds.padded(aa + 2. / scale[0].min(scale[1]));
+    pixel_rect(
+        bounds.padded(aa + 2. / scale[0].min(scale[1])),
+        pixels,
+        scale,
+    )
+}
+
+fn pixel_rect(bounds: Bounds, pixels: [i32; 2], scale: [f32; 2]) -> Option<SDL_Rect> {
     let min: [i32; 2] =
         std::array::from_fn(|i| ((bounds.min[i] * scale[i]).floor() as i32).clamp(0, pixels[i]));
     let max: [i32; 2] =
@@ -1178,19 +1211,14 @@ impl StrokePainter {
         if first < app.history.strokes().len() {
             self.history(frame, app, first, clip, white)?;
         }
-        if let Some(region) = damage.and_then(|bounds| dirty_rect(frame, bounds)) {
-            let left = region.x.max(target.x);
-            let top = region.y.max(target.y);
-            let width = (region.x + region.w).min(target.x + target.w) - left;
-            let height = (region.y + region.h).min(target.y + target.h) - top;
-            if width <= 0 || height <= 0 {
-                return Ok(());
-            }
+        if let Some(region) = damage
+            .and_then(|bounds| dirty_rect(frame, bounds))
+            .and_then(|region| pixel_intersection(region, target))
+        {
             let local = SDL_Rect {
-                x: left - origin[0],
-                y: top - origin[1],
-                w: width,
-                h: height,
+                x: region.x - origin[0],
+                y: region.y - origin[1],
+                ..region
             };
             renderer.try_set_clip_rect(Some(&local))?;
             let rect = SDL_FRect {
@@ -1199,16 +1227,7 @@ impl StrokePainter {
                 w: local.w as f32,
                 h: local.h as f32,
             };
-            let clip = InkClip::new(
-                SDL_Rect {
-                    x: left,
-                    y: top,
-                    w: width,
-                    h: height,
-                },
-                origin,
-                frame.scale,
-            );
+            let clip = InkClip::new(region, origin, frame.scale);
             let result = renderer
                 .clear_rect_transparent(&rect)
                 .and_then(|()| self.history(frame, app, 0, Some(clip), white));
@@ -1637,6 +1656,12 @@ impl StrokePainter {
                 for x in (left..right).step_by(tile_width as usize) {
                     let width = (right - x).min(tile_width) as f32;
                     let height = (bottom - y).min(tile_height) as f32;
+                    let src = SDL_FRect {
+                        x: 0.,
+                        y: 0.,
+                        w: width,
+                        h: height,
+                    };
                     let tile = Bounds {
                         min: [x as f32 / frame.scale[0], y as f32 / frame.scale[1]],
                         max: [
@@ -1652,7 +1677,14 @@ impl StrokePainter {
                     self.queued = 0;
                     renderer.with_target(mask, || {
                         renderer.set_render_scale([1., 1.])?;
-                        renderer.clear([1., 1., 1., 0.])?;
+                        let clear = [1., 1., 1., 0.];
+                        if renderer.name == "software"
+                            && (width < tile_width as f32 || height < tile_height as f32)
+                        {
+                            renderer.replace_rect(&src, clear)?;
+                        } else {
+                            renderer.clear(clear)?;
+                        }
                         let skip = |segment: usize| {
                             // Include the ribbon's miter and antialias coverage.
                             // Only tessellate segments that can reach this tile.
@@ -1693,12 +1725,6 @@ impl StrokePainter {
                         Ok(())
                     })?;
                     self.queued = 0;
-                    let src = SDL_FRect {
-                        x: 0.,
-                        y: 0.,
-                        w: width,
-                        h: height,
-                    };
                     let dst = SDL_FRect {
                         x: (x - origin[0]) as f32,
                         y: (y - origin[1]) as f32,
@@ -1716,18 +1742,7 @@ impl StrokePainter {
 
 fn marker_rect(frame: &Frame<'_>, samples: &[Point], margin: f32) -> Option<SDL_Rect> {
     let bounds = Bounds::points(samples.iter().copied())?.padded(margin);
-    let [left, top] = std::array::from_fn(|i| {
-        ((bounds.min[i] * frame.scale[i]).floor() as i32).clamp(0, frame.pixels[i])
-    });
-    let [right, bottom] = std::array::from_fn(|i| {
-        ((bounds.max[i] * frame.scale[i]).ceil() as i32).clamp(0, frame.pixels[i])
-    });
-    (left < right && top < bottom).then_some(SDL_Rect {
-        x: left,
-        y: top,
-        w: right - left,
-        h: bottom - top,
-    })
+    pixel_rect(bounds, frame.pixels, frame.scale)
 }
 
 fn set_vertices(
@@ -1817,6 +1832,7 @@ mod tests {
                 aa: 0.8,
                 extended_budget: MAX_EXTENDED_INK_TEXTURE_BYTES,
                 clip: None,
+                copy_ink: false,
             }
         }
         fn pixel(&self, x: i32, y: i32) -> Result<[u8; 4], String> {
@@ -1935,7 +1951,10 @@ mod tests {
                 );
             }
             let now = Instant::now();
-            let frame = canvas.frame();
+            let frame = Frame {
+                copy_ink: true,
+                ..canvas.frame()
+            };
             app.input.prune_laser(now);
             for scenario in ["prepared", "indexed", "cached", "laser"] {
                 let mut ink = Ink::default();
@@ -2363,6 +2382,55 @@ mod tests {
     }
 
     #[test]
+    fn copying_premultiplied_ink_matches_blending_over_zero() -> TestResult {
+        let canvas = TestCanvas::new([320, 240])?;
+        let mut app = app();
+        commit(
+            &mut app,
+            Tool::Pen,
+            [230, 54, 16],
+            &[[30., 22.], [180., 116.]],
+        );
+        commit(
+            &mut app,
+            Tool::Marker,
+            [54, 160, 210],
+            &[[80., 38.], [120., 160.]],
+        );
+        let mut frame = canvas.frame();
+        frame.scale = [1.25, 1.5];
+        frame.aa = antialias(frame.scale);
+        let mut ink = Ink::default();
+        let mut reference = Ink::default();
+        canvas.renderer.set_render_scale(frame.scale)?;
+        for clear in [
+            [0.; 4],
+            [0., 0., 0., 1. / 255.],
+            [0.2, 0.4, 0.1, 0.7],
+            [0.; 4],
+        ] {
+            canvas.renderer.clear(clear)?;
+            reference.committed(&frame, &mut app)?;
+            let expected = canvas.pixels()?;
+
+            canvas.renderer.clear(clear)?;
+            let copy = Frame {
+                copy_ink: clear == [0.; 4],
+                ..frame
+            };
+            ink.committed(&copy, &mut app)?;
+            let blend = if copy.copy_ink {
+                SDL_BLENDMODE_NONE
+            } else {
+                SDL_BLENDMODE_BLEND_PREMULTIPLIED
+            };
+            assert_eq!(ink.layer.as_ref().map(|layer| layer.blend), Some(blend));
+            assert!(canvas.pixels()? == expected, "Cached pixels over {clear:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn software_cache_preserves_fractional_damage_clip_and_restores_it() -> TestResult {
         let canvas = TestCanvas::new([270, 180])?;
         let mut frame = canvas.frame();
@@ -2722,6 +2790,15 @@ mod tests {
         );
         assert_eq!(canvas.pixel(64, 35)?, small);
         assert_eq!(canvas.pixel(1026, 80)?, canvas.pixel(1080, 80)?);
+        commit(
+            &mut app,
+            Tool::Marker,
+            [255, 200, 0],
+            &[[24., 124.], [110., 124.]],
+        );
+        canvas.history(&mut ink, &mut app)?;
+        assert_eq!(canvas.pixel(64, 124)?, small);
+        assert_eq!(canvas.pixel(124, 124)?, [0; 4]);
         Ok(())
     }
 
