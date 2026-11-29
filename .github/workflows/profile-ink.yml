@@ -9,6 +9,7 @@ on:
       - 'src/app/canvas/**'
       - 'src/geometry.rs'
       - 'src/sdl.rs'
+      - 'src/native.rs'
       - 'src/sdl/**'
       - 'src/picker/**'
       - 'src/background/**'
@@ -72,7 +73,7 @@ jobs:
       - name: Verify rendering and core regressions
         run: |
           set -euo pipefail
-          for module in app::ink app::screenshot background background::screenshot picker picker::portal sdl sdl::dialog sdl::dialog_unix gui keyboard::unix_ime geometry model::eraser icc icc_native language appearance frame_rate touch; do
+          for module in app::ink app::screenshot background background::screenshot picker picker::portal sdl sdl::dialog sdl::dialog_unix gui keyboard::unix_ime geometry model::eraser native icc icc_native language appearance frame_rate touch; do
             "$OVERINK_PROFILE_BINARY" "$module::tests::"
           done
           dbus-run-session -- "$OVERINK_PROFILE_BINARY" --exact picker::portal::tests::portal_response_before_method_reply_and_cancellation --ignored

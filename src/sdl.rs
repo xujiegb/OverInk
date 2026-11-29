@@ -530,9 +530,10 @@ fn without_nuls(value: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn cstring(v: &str) -> CString {
-    CString::new(v).unwrap_or_else(|_| {
-        // Only malformed inputs need a second allocation to remove NULs.
-        CString::new(v.replace('\0', "")).unwrap_or_default()
+    CString::new(v).unwrap_or_else(|error| {
+        let mut bytes = error.into_vec();
+        bytes.retain(|&byte| byte != 0);
+        CString::new(bytes).unwrap_or_default()
     })
 }
 /// Read only the known Win32 HMONITOR SDL display property. This returns an

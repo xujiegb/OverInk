@@ -1606,15 +1606,23 @@ impl StrokePainter {
                         w: width,
                         h: height,
                     };
-                    let tile = Bounds {
+                    let mut tile = Bounds {
                         min: [x as f32 / frame.scale[0], y as f32 / frame.scale[1]],
                         max: [
                             (x as f32 + width) / frame.scale[0],
                             (y as f32 + height) / frame.scale[1],
                         ],
                     };
-                    if region.is_some_and(|region| !region.intersects(tile)) {
-                        continue;
+                    if let Some(region) = region {
+                        if !region.intersects(tile) {
+                            continue;
+                        }
+                        // Intersect the two axis-aligned clips once per tile,
+                        // rather than testing both for every ribbon segment.
+                        for axis in 0..2 {
+                            tile.min[axis] = tile.min[axis].max(region.bounds.min[axis]);
+                            tile.max[axis] = tile.max[axis].min(region.bounds.max[axis]);
+                        }
                     }
                     // The mask accumulates coverage at full opacity. Tint it and
                     // apply the marker's opacity only once, after intersections.
@@ -1635,10 +1643,7 @@ impl StrokePainter {
                             let bounds =
                                 Bounds::between(self.samples[segment], self.samples[segment + 1])
                                     .padded(margin);
-                            usize::from(
-                                !(tile.intersects(bounds)
-                                    && region.is_none_or(|region| region.intersects(bounds))),
-                            )
+                            usize::from(!tile.intersects(bounds))
                         };
                         for range in
                             geometry::mesh_ranges(self.samples.len(), MESH_SEGMENTS, Some(skip))

@@ -460,18 +460,50 @@ pub fn controller_bounds(canvas: &Window, controller: &Window) -> Option<[f32; 4
         let [cx, cy] = controller.position().ok()?;
         let [top, left, bottom, right] = controller.border_size();
         let size = controller.size();
-        Some([
-            (cx - x - left) as f32,
-            (cy - y - top) as f32,
-            size[0] + (left + right) as f32,
-            size[1] + (top + bottom) as f32,
-        ])
+        Some(bordered_controller_bounds(
+            [x, y],
+            [cx, cy],
+            [top, left, bottom, right],
+            size,
+        ))
     }
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+fn bordered_controller_bounds(
+    [x, y]: [i32; 2],
+    [cx, cy]: [i32; 2],
+    [top, left, bottom, right]: [i32; 4],
+    size: [f32; 2],
+) -> [f32; 4] {
+    [
+        (i64::from(cx) - i64::from(x) - i64::from(left)) as f32,
+        (i64::from(cy) - i64::from(y) - i64::from(top)) as f32,
+        size[0] + (i64::from(left) + i64::from(right)) as f32,
+        size[1] + (i64::from(top) + i64::from(bottom)) as f32,
+    ]
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{checked_native_rect_size, passthrough_style};
+    use super::{bordered_controller_bounds, checked_native_rect_size, passthrough_style};
+
+    #[test]
+    fn controller_coordinates_do_not_overflow_at_native_limits() {
+        assert_eq!(
+            bordered_controller_bounds([10, 20], [30, 40], [1, 2, 3, 4], [100., 200.]),
+            [18., 19., 106., 204.]
+        );
+        assert_eq!(
+            bordered_controller_bounds(
+                [i32::MIN; 2],
+                [i32::MAX; 2],
+                [0; 4],
+                [100., 200.]
+            ),
+            [u32::MAX as f32, u32::MAX as f32, 100., 200.]
+        );
+    }
 
     #[test]
     fn switching_back_to_ink_restores_the_original_win32_layered_style() {
