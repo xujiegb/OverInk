@@ -855,7 +855,8 @@ impl InkTile {
             y: (y - self.region.y) as f32,
             ..destination
         });
-        self.texture.draw(renderer, source.as_ref(), Some(&destination))
+        self.texture
+            .draw(renderer, source.as_ref(), Some(&destination))
     }
 }
 
@@ -2559,6 +2560,54 @@ mod tests {
                 Some(copy.base == InkBase::Ordinary)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_single_texture_tracks_append_erase_and_undo() -> TestResult {
+        let canvas = TestCanvas::new([320, 240])?;
+        let mut app = app();
+        let mut ink = Ink::default();
+        let reference = canvas.frame();
+        let ordinary = Frame {
+            base: InkBase::Ordinary,
+            ..reference
+        };
+        let compare = |ink: &mut Ink, app: &mut App| -> TestResult {
+            canvas.renderer.clear(ORDINARY_BACKGROUND)?;
+            ink.committed(&ordinary, app)?;
+            let actual = canvas.pixels()?;
+            canvas.renderer.clear(ORDINARY_BACKGROUND)?;
+            Ink::default().committed(&reference, app)?;
+            assert_eq!(actual, canvas.pixels()?);
+            Ok(())
+        };
+        commit(
+            &mut app,
+            Tool::Pen,
+            [230, 54, 16],
+            &[[20., 60.], [280., 60.]],
+        );
+        compare(&mut ink, &mut app)?;
+        commit(
+            &mut app,
+            Tool::Marker,
+            [54, 160, 210],
+            &[[140., 20.], [140., 200.]],
+        );
+        compare(&mut ink, &mut app)?;
+        app.erase_sample(1, Point::new(100., 60., 1., [0.; 2]));
+        compare(&mut ink, &mut app)?;
+        app.reset_contacts();
+        compare(&mut ink, &mut app)?;
+        app.erase_sample(2, Point::new(100., 60., 1., [0.; 2]));
+        compare(&mut ink, &mut app)?;
+        app.commit_erase(2);
+        compare(&mut ink, &mut app)?;
+        app.history.undo();
+        compare(&mut ink, &mut app)?;
+        app.history.redo();
+        compare(&mut ink, &mut app)?;
         Ok(())
     }
 

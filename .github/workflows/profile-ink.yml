@@ -55,6 +55,8 @@ jobs:
               else:
                   raise SystemExit("Could not find the OverInk test binary")
           PY
+      - name: Verify ink pixels and cache regressions
+        run: '"$OVERINK_PROFILE_BINARY" app::ink::tests::'
       - name: Measure frame times and memory
         run: |
           set -euo pipefail
@@ -117,6 +119,7 @@ jobs:
           fi
           mv "$perf_data" profile/perf.data
           "$perf_bin" report --stdio --no-children -i profile/perf.data > profile/cpu-hotspots.txt
+          head -n 60 profile/cpu-hotspots.txt
           # Emit one symbol and DSO per physical stack frame for stackcollapse.
           "$perf_bin" script --no-inline -i profile/perf.data > "$RUNNER_TEMP/overink-stacks.txt"
           git clone https://github.com/brendangregg/FlameGraph.git "$RUNNER_TEMP/FlameGraph"

@@ -839,7 +839,7 @@ pub fn preferred_locales() -> Vec<(String, String)> {
         };
         // SDL allocated the returned pointer array, and the count is now
         // bounded before any pointer arithmetic or slice construction.
-        let entries = std::slice::from_raw_parts(locales.0.as_ptr(), count);
+        let entries = NonNull::slice_from_raw_parts(locales.0, count).as_ref();
         let name = |ptr: Option<NonNull<std::ffi::c_char>>| {
             if let Some(ptr) = ptr {
                 CStr::from_ptr(ptr.as_ptr())
