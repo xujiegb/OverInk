@@ -495,12 +495,7 @@ mod tests {
             [18., 19., 106., 204.]
         );
         assert_eq!(
-            bordered_controller_bounds(
-                [i32::MIN; 2],
-                [i32::MAX; 2],
-                [0; 4],
-                [100., 200.]
-            ),
+            bordered_controller_bounds([i32::MIN; 2], [i32::MAX; 2], [0; 4], [100., 200.]),
             [u32::MAX as f32, u32::MAX as f32, 100., 200.]
         );
     }
