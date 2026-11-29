@@ -469,18 +469,32 @@ impl Erasure {
         let geometry = history.stroke_index.get_mut();
         let mut saved = mem::take(geometry);
         let mut bounds = saved.bounds.into_iter();
-        let mut remap = Vec::new();
-        let mut undo_edits = Vec::with_capacity(self.edits.len());
-        let mut undo_strokes = Vec::with_capacity(self.edits.len());
+        let edited = self.edits.len();
+        let count = previous.len() - edited
+            + self
+                .edits
+                .values()
+                .map(|edit| edit.paths.fragments.len())
+                .sum::<usize>();
+        // The exact final length is already known from the preview. Avoid
+        // growing both arrays while the old document and index are live.
+        history.doc.strokes = Vec::with_capacity(count);
+        geometry.bounds = Vec::with_capacity(count);
+        let mut remap = Vec::with_capacity(if other_bytes != 0 { previous.len() } else { 0 });
+        let mut undo_edits = Vec::with_capacity(edited);
+        let mut undo_strokes = Vec::with_capacity(edited);
+        let mut edits = self.edits.into_iter().peekable();
         for (index, stroke) in previous.into_iter().enumerate() {
             let old_bounds = bounds.next();
             let start = history.doc.strokes.len();
-            let edit = self.edits.remove(&index);
+            let edit = edits.next_if(|(edited, _)| *edited == index);
             let replaced = edit.is_some();
-            if let Some(edit) = edit {
+            if let Some((_, edit)) = edit {
                 edit.paths.visit(&stroke, |style, points, bounds| {
                     let mut samples = Vec::with_capacity(points.len());
-                    samples.extend(points.iter());
+                    samples.extend(points.start);
+                    samples.extend_from_slice(points.points);
+                    samples.extend(points.end);
                     let stroke = Arc::new(Stroke {
                         points: samples,
                         ..*style
@@ -1003,6 +1017,8 @@ mod tests {
             )
             .map_err(|error| format!("{error:?}"))?;
         assert_eq!(history.doc.strokes.len(), count);
+        assert_eq!(history.doc.strokes.capacity(), count);
+        assert_eq!(history.stroke_index().bounds.capacity(), count);
         assert!(
             history
                 .doc
