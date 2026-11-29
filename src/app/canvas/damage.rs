@@ -1,6 +1,6 @@
 use super::{Canvas, CanvasPaintTimings, PaintScope};
 use crate::{
-    app::{App, Board, ink::MAX_COMPOSITION_BYTES},
+    app::{App, Board},
     controller,
     model::{Bounds, Point, Stroke},
     sdl::*,
@@ -8,6 +8,7 @@ use crate::{
 use egui::{Pos2, Rect, Vec2};
 use std::time::Instant;
 
+const MAX_COMPOSITION_BYTES: usize = 32 * 1024 * 1024;
 const MIN_INK_COMPOSITION_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -95,7 +96,7 @@ impl Canvas {
             return Ok(false);
         }
         let cached = self.ink.cached_bytes();
-        if self.ink.base_cached_bytes() < MIN_INK_COMPOSITION_BYTES {
+        if cached < MIN_INK_COMPOSITION_BYTES {
             self.damage = None;
             return Ok(false);
         }

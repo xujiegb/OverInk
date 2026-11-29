@@ -34,8 +34,6 @@ pub(super) const MAX_EXTENDED_INK_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
 // Cheap documents should not reserve a large render target for a few strokes.
 // Small SDR targets still benefit from incremental painting immediately.
 const MAX_EAGER_SDR_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ORDINARY_CACHE_BYTES: usize = 4 * 1024 * 1024;
-pub(super) const MAX_COMPOSITION_BYTES: usize = 32 * 1024 * 1024;
 const CACHE_STROKES: usize = 64;
 const CACHE_POINTS: usize = 8192;
 const SOFTWARE_REPLAY_POINTS: usize = 16_384;
@@ -212,12 +210,11 @@ struct LayerRevision {
     color: u64,
     history: u64,
     white: f32,
+    ordinary: bool,
 }
 
 struct InkTile {
     texture: Texture,
-    ordinary: Option<Texture>,
-    ordinary_unavailable: bool,
     region: SDL_Rect,
     fresh: bool,
 }
@@ -228,7 +225,6 @@ struct CommittedLayer {
     surface: [i32; 2],
     format: SDL_PixelFormat,
     blend: SDL_BlendMode,
-    ordinary: bool,
     revision: Option<LayerRevision>,
     count: usize,
     append: u64,
@@ -380,10 +376,6 @@ impl Ink {
 
     pub(super) fn cached_bytes(&self) -> usize {
         self.layer.as_ref().map_or(0, CommittedLayer::bytes)
-    }
-
-    pub(super) fn base_cached_bytes(&self) -> usize {
-        self.layer.as_ref().map_or(0, CommittedLayer::base_bytes)
     }
 
     pub(super) fn clear_color(app: &App) -> [f32; 4] {
@@ -702,10 +694,11 @@ impl Ink {
                 .window_output
                 .get_or_insert_with(|| renderer.software_output())
         };
-        let ordinary = output == SoftwareOutput::Rgba && frame.base == InkBase::Ordinary;
-        let blend = if output == SoftwareOutput::Rgb
-            || output == SoftwareOutput::Rgba && frame.base == InkBase::Transparent
-        {
+        // On byte-precision software targets, blending over black alpha 1
+        // changes only zero alpha to one. Paint the same background into the
+        // existing tiles and rebuild them on transitions to other backgrounds.
+        let ordinary = output != SoftwareOutput::Other && frame.base == InkBase::Ordinary;
+        let blend = if output != SoftwareOutput::Other {
             SDL_BLENDMODE_NONE
         } else {
             SDL_BLENDMODE_BLEND_PREMULTIPLIED
@@ -716,7 +709,6 @@ impl Ink {
             surface: frame.pixels,
             format,
             blend,
-            ordinary,
             revision: None,
             count: 0,
             append: 0,
@@ -727,13 +719,6 @@ impl Ink {
                 tile.texture.set_blend(blend)?;
             }
             layer.blend = blend;
-        }
-        if layer.ordinary != ordinary {
-            for tile in &mut layer.tiles {
-                tile.ordinary = None;
-                tile.ordinary_unavailable = false;
-            }
-            layer.ordinary = ordinary;
         }
         let layout_changed = layer.tiles.is_empty()
             || changed_plan && !layer.tiles.iter().map(|tile| &tile.region).eq(&plan.tiles);
@@ -753,6 +738,7 @@ impl Ink {
             } else {
                 0.
             },
+            ordinary,
         };
         let erase = app.history.erase_revision();
         let append = app.history.append_revision();
@@ -764,8 +750,15 @@ impl Ink {
         layer.count = count;
         layer.append = append;
         layer.erase = erase;
-        let updating = rebuild || layout_changed || damage.is_some() || first < count;
-        if updating {
+        if rebuild || layout_changed || damage.is_some() || first < count {
+            let tile_frame = Frame {
+                base: if ordinary {
+                    InkBase::Ordinary
+                } else {
+                    InkBase::Other
+                },
+                ..*frame
+            };
             let mut changed = damage;
             if !rebuild && first < count {
                 let bounds = app.history.stroke_bounds();
@@ -795,7 +788,7 @@ impl Ink {
                             1.
                         };
                         self.painter.repaint_layer(
-                            frame,
+                            &tile_frame,
                             app,
                             tile.region,
                             (!tile_rebuild).then_some(first),
@@ -803,9 +796,6 @@ impl Ink {
                             white,
                         )
                     })?;
-                    // Reuse the canonical texture while editing. Do not
-                    // reblend the whole tile for every small dirty rectangle.
-                    tile.ordinary = None;
                     tile.fresh = false;
                     Ok(())
                 });
@@ -818,8 +808,8 @@ impl Ink {
             layer.revision = Some(revision);
         }
 
-        // The history was painted with source-over into a transparent
-        // texture, so its stored RGB is already premultiplied by alpha.
+        // The tile stores premultiplied ink, including the ordinary
+        // background's alpha floor when the destination permits copying.
         // Keep aligned allocations for reuse, but blend only the visible ink
         // area on software. SDL otherwise scans the transparent padding too.
         let full = if software { coverage } else { region };
@@ -831,34 +821,12 @@ impl Ink {
         } else {
             full
         };
-        // Keep the existing local-composition eligibility and cap the
-        // optional copies independently. Large RGBA tiles fall back to blending.
-        let mut ordinary_budget = 0;
-        if ordinary {
-            let base = layer.base_bytes();
-            let composition = layer_bytes(frame.pixels, format).saturating_add(base);
-            let limit = if composition <= MAX_COMPOSITION_BYTES {
-                MAX_ORDINARY_CACHE_BYTES.min(MAX_COMPOSITION_BYTES - composition)
-            } else {
-                MAX_ORDINARY_CACHE_BYTES
-            };
-            let mut used = layer.bytes() - base;
-            if used > limit {
-                for tile in &mut layer.tiles {
-                    tile.ordinary = None;
-                }
-                used = 0;
-            }
-            if !updating && !app.has_contacts() && app.input.pending_erasures.is_empty() {
-                ordinary_budget = limit - used;
-            }
-        }
         let white_scale = revision_white_scale(layer);
         renderer.with_pixel_scale_and_clip(frame.scale, frame.clip.as_ref(), || {
             renderer.with_color_scale(white_scale, || {
                 layer
                     .tiles
-                    .iter_mut()
+                    .iter()
                     .filter_map(|tile| {
                         let area = if software {
                             pixel_intersection(tile.region, visible)
@@ -867,49 +835,13 @@ impl Ink {
                         };
                         area.map(|area| (tile, area))
                     })
-                    .try_for_each(|(tile, area)| {
-                        if ordinary_budget != 0 {
-                            tile.prepare_ordinary(renderer, &mut ordinary_budget)?;
-                        }
-                        tile.draw(renderer, area)
-                    })
+                    .try_for_each(|(tile, area)| tile.draw(renderer, area))
             })
         })
     }
 }
 
 impl InkTile {
-    // Blend the 1/255 background once per changed tile, not every frame.
-    // Use SDL itself for the composition to retain its exact pixel rounding.
-    fn composite_ordinary(&self, renderer: &Renderer, texture: &Texture) -> Result<(), String> {
-        renderer.with_target(texture, || {
-            renderer.set_render_scale([1.; 2])?;
-            renderer.clear(ORDINARY_BACKGROUND)?;
-            self.texture.draw(renderer, None, None)
-        })
-    }
-
-    fn prepare_ordinary(&mut self, renderer: &Renderer, budget: &mut usize) -> Result<(), String> {
-        let bytes = layer_bytes(self.texture.dimensions(), SDL_PIXELFORMAT_RGBA32);
-        if self.ordinary.is_some() || self.ordinary_unavailable || bytes > *budget {
-            return Ok(());
-        }
-        match Texture::new(
-            renderer,
-            self.texture.dimensions(),
-            SDL_TEXTUREACCESS_TARGET,
-            SDL_BLENDMODE_NONE,
-        ) {
-            Ok(texture) => {
-                self.composite_ordinary(renderer, &texture)?;
-                self.ordinary = Some(texture);
-                *budget -= bytes;
-            }
-            Err(_) => self.ordinary_unavailable = true,
-        }
-        Ok(())
-    }
-
     fn draw(&self, renderer: &Renderer, draw: SDL_Rect) -> Result<(), String> {
         let SDL_Rect { x, y, w, h } = draw;
         let destination = SDL_FRect {
@@ -923,11 +855,7 @@ impl InkTile {
             y: (y - self.region.y) as f32,
             ..destination
         });
-        self.ordinary.as_ref().unwrap_or(&self.texture).draw(
-            renderer,
-            source.as_ref(),
-            Some(&destination),
-        )
+        self.texture.draw(renderer, source.as_ref(), Some(&destination))
     }
 }
 
@@ -951,8 +879,6 @@ impl CommittedLayer {
                 )?;
                 Ok(InkTile {
                     texture,
-                    ordinary: None,
-                    ordinary_unavailable: false,
                     region,
                     fresh: true,
                 })
@@ -961,22 +887,13 @@ impl CommittedLayer {
         Ok(())
     }
 
-    fn base_bytes(&self) -> usize {
+    fn bytes(&self) -> usize {
         self.tiles
             .iter()
             .map(|tile| layer_bytes([tile.region.w, tile.region.h], self.format))
             .sum()
     }
 
-    fn bytes(&self) -> usize {
-        self.base_bytes()
-            + self
-                .tiles
-                .iter()
-                .filter(|tile| tile.ordinary.is_some())
-                .map(|tile| layer_bytes([tile.region.w, tile.region.h], self.format))
-                .sum::<usize>()
-    }
 }
 
 pub(super) fn layer_bytes([width, height]: [i32; 2], format: SDL_PixelFormat) -> usize {
@@ -1306,6 +1223,11 @@ impl StrokePainter {
         white: f32,
     ) -> Result<(), String> {
         let renderer = frame.renderer;
+        let clear = if frame.base == InkBase::Ordinary {
+            ORDINARY_BACKGROUND
+        } else {
+            [0.; 4]
+        };
         renderer.set_render_scale([1.; 2])?;
         let origin = if renderer.name == "software" {
             // SDL truncates software vertices before applying the viewport.
@@ -1323,7 +1245,7 @@ impl StrokePainter {
         };
         let clip = Some(InkClip::new(target, origin, frame.scale));
         let Some(first) = first else {
-            renderer.clear([0.; 4])?;
+            renderer.clear(clear)?;
             return self.history(frame, app, 0, clip, white);
         };
         if first < app.history.strokes().len() {
@@ -1347,7 +1269,7 @@ impl StrokePainter {
             };
             let clip = InkClip::new(region, origin, frame.scale);
             let result = renderer
-                .clear_rect_transparent(&rect)
+                .replace_rect(&rect, clear)
                 .and_then(|()| self.history(frame, app, 0, Some(clip), white));
             let reset_clip = renderer.try_set_clip_rect(None);
             result.and(reset_clip)?;
@@ -2105,7 +2027,7 @@ mod tests {
                 let mut ink = Ink::default();
                 let mut total = Duration::ZERO;
                 let mut slowest = Duration::ZERO;
-                // Warm both the canonical layer and bounded idle copies.
+                // Warm the index and the committed texture.
                 for i in 0..FRAMES + 2 {
                     let started = Instant::now();
                     canvas.renderer.clear(background)?;
@@ -2524,8 +2446,6 @@ mod tests {
                 sparse.renderer.with_pixel_scale(frame.scale, || {
                     InkTile {
                         texture,
-                        ordinary: None,
-                        ordinary_unavailable: false,
                         region,
                         fresh: false,
                     }
@@ -2623,7 +2543,7 @@ mod tests {
                 ..frame
             };
             ink.committed(&copy, &mut app)?;
-            let blend = if copy.base == InkBase::Transparent {
+            let blend = if copy.base != InkBase::Other {
                 SDL_BLENDMODE_NONE
             } else {
                 SDL_BLENDMODE_BLEND_PREMULTIPLIED
@@ -2635,10 +2555,9 @@ mod tests {
             assert_eq!(canvas.pixels()?, expected);
             let layer = ink.layer.as_ref().ok_or("Missing ink cache")?;
             assert_eq!(
-                layer.tiles.iter().any(|tile| tile.ordinary.is_some()),
-                copy.base == InkBase::Ordinary
+                layer.revision.as_ref().map(|revision| revision.ordinary),
+                Some(copy.base == InkBase::Ordinary)
             );
-            assert!(layer.bytes() - layer.base_bytes() <= MAX_ORDINARY_CACHE_BYTES);
         }
         Ok(())
     }
@@ -2680,7 +2599,14 @@ mod tests {
         assert!(canvas.renderer.software_output() == SoftwareOutput::Rgb);
         let layer = ink.layer.as_ref().ok_or("Missing ink cache")?;
         assert_eq!(layer.blend, SDL_BLENDMODE_NONE);
-        assert_eq!(layer.bytes(), layer.base_bytes());
+        assert_eq!(
+            layer.bytes(),
+            layer
+                .tiles
+                .iter()
+                .map(|tile| layer_bytes([tile.region.w, tile.region.h], layer.format))
+                .sum()
+        );
         Ok(())
     }
 
@@ -2776,8 +2702,6 @@ mod tests {
                 })?;
                 InkTile {
                     texture,
-                    ordinary: None,
-                    ordinary_unavailable: false,
                     region,
                     fresh: false,
                 }
