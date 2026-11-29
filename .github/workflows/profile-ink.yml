@@ -63,7 +63,7 @@ jobs:
           folder = pathlib.Path("profile")
           header = ["width", "height", "scenario", "frames", "mean_ms", "max_ms"]
           rows = [line.split("PROFILE,", 1)[1].split(",") for line in (folder / "timing.log").read_text().splitlines() if "PROFILE," in line]
-          if len(rows) != 8:
+          if len(rows) != 12:
               raise SystemExit("Missing profile results")
           with (folder / "frame-times.csv").open("w") as f:
               csv.writer(f).writerows([header, *rows])
