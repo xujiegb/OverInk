@@ -1852,15 +1852,15 @@ impl Window {
                     | SDL_WINDOW_HIGH_PIXEL_DENSITY
                     | SDL_WINDOW_NOT_FOCUSABLE,
             );
-            let raw = NonNull::new(raw).ok_or_else(error)?;
-            let id = SDL_GetWindowID(raw.as_ptr());
+            let window = NonNull::new(raw).ok_or_else(error)?;
+            let id = SDL_GetWindowID(raw);
             if id.0 == 0 {
                 let message = error();
-                SDL_DestroyWindow(raw.as_ptr());
+                SDL_DestroyWindow(raw);
                 return Err(format!("SDL did not assign a window ID: {message}"));
             }
             Ok(Self {
-                raw,
+                raw: window,
                 id,
                 owner: None,
             })
@@ -2361,23 +2361,10 @@ impl OwnedTexture {
         // the SDL thread. The NonNull guard releases it if configuration
         // fails, and only one OwnedTexture takes ownership on success.
         unsafe {
-            let raw = NonNull::new(SDL_CreateTexture(
-                renderer.as_ptr(),
-                format,
-                access,
-                width,
-                height,
-            ))
-            .ok_or_else(error)?;
-            let texture = Self(raw);
-            check(SDL_SetTextureBlendMode(
-                texture.as_non_null().as_ptr(),
-                blend,
-            ))?;
-            check(SDL_SetTextureScaleMode(
-                texture.as_non_null().as_ptr(),
-                scale,
-            ))?;
+            let raw = SDL_CreateTexture(renderer.as_ptr(), format, access, width, height);
+            let texture = Self(NonNull::new(raw).ok_or_else(error)?);
+            check(SDL_SetTextureBlendMode(raw, blend))?;
+            check(SDL_SetTextureScaleMode(raw, scale))?;
             Ok(texture)
         }
     }
@@ -2553,14 +2540,8 @@ impl SnapshotTexture {
             ))?;
             let raw = SDL_CreateTextureWithProperties(renderer.as_ptr(), props.id());
             let texture = OwnedTexture(NonNull::new(raw).ok_or_else(error)?);
-            check(SDL_SetTextureBlendMode(
-                texture.as_non_null().as_ptr(),
-                SDL_BLENDMODE_NONE,
-            ))?;
-            check(SDL_SetTextureScaleMode(
-                texture.as_non_null().as_ptr(),
-                SDL_SCALEMODE_LINEAR,
-            ))?;
+            check(SDL_SetTextureBlendMode(raw, SDL_BLENDMODE_NONE))?;
+            check(SDL_SetTextureScaleMode(raw, SDL_SCALEMODE_LINEAR))?;
             Ok(Self {
                 raw: texture,
                 size,
@@ -2970,7 +2951,8 @@ impl Renderer {
                 return Err(message);
             };
             drop(props);
-            let p = SDL_GetRendererProperties(raw.as_ptr());
+            let native = raw.as_ptr();
+            let p = SDL_GetRendererProperties(native);
             let extended = SDL_GetNumberProperty(p, SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER, 0)
                 == SDL_COLORSPACE_SRGB_LINEAR.0 as i64;
             let name = Properties::const_from_ll(p)
@@ -2980,10 +2962,10 @@ impl Renderer {
             if name == "metal" {
                 crate::native::macos::configure_metal(window, extended);
             }
-            SDL_SetRenderDrawBlendMode(raw.as_ptr(), SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_BLEND);
             // One shared frame clock paces both windows. Two blocking presents
             // would halve the requested rate on some desktop drivers.
-            SDL_SetRenderVSync(raw.as_ptr(), 0);
+            SDL_SetRenderVSync(native, 0);
             Ok(Self {
                 raw: Some(raw),
                 extended,

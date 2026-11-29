@@ -479,6 +479,7 @@ impl Ink {
         let rgb = frame
             .color
             .map(laser.color.output_rgb(frame.renderer.extended));
+        let inverse_lifetime = LASER_LIFETIME.as_secs_f32().recip();
         self.painter.samples.clear();
         for trail in app.input.laser.values() {
             for sample in trail {
@@ -486,9 +487,8 @@ impl Ink {
                     self.painter.paint_laser_segment(frame, &laser, rgb)?;
                 }
                 self.painter.samples.push(Point {
-                    pressure: 1.
-                        - now.duration_since(sample.at).as_secs_f32()
-                            / LASER_LIFETIME.as_secs_f32(),
+                    pressure: (1. - now.duration_since(sample.at).as_secs_f32() * inverse_lifetime)
+                        .max(0.),
                     ..sample.point
                 });
             }
@@ -527,7 +527,7 @@ impl Ink {
                 color,
                 pixels: window.pixel_size(),
                 scale,
-                aa: 0.8 / scale[0].max(scale[1]),
+                aa: antialias(scale),
                 extended_budget: 0,
                 clip: None,
             };
@@ -1171,6 +1171,73 @@ fn dirty_rect(frame: &Frame<'_>, bounds: Bounds) -> Option<SDL_Rect> {
     pixel_bounds(bounds, frame.pixels, frame.scale, frame.aa)
 }
 
+// The software renderer rasterizes every ribbon triangle on the CPU. Remove
+// redundant samples within short spans while bounding positional and fade error.
+fn simplify_laser(samples: &mut Vec<Point>, scale: [f32; 2]) {
+    const SPAN: usize = 16;
+    if samples.len() <= 4 {
+        return;
+    }
+    // Keep the original endpoint tangents for the round caps.
+    let end = samples.len() - 2;
+    let tip = samples[end + 1];
+    let mut write = 2;
+    for first in (1..end).step_by(SPAN) {
+        let last = (first + SPAN).min(end);
+        let mut keep = laser_sample_mask(&samples[first..=last], scale) >> 1;
+        while keep != 0 {
+            let offset = keep.trailing_zeros() as usize + 1;
+            samples[write] = samples[first + offset];
+            write += 1;
+            keep &= keep - 1;
+        }
+    }
+    samples[write] = tip;
+    samples.truncate(write + 1);
+}
+
+fn laser_sample_mask(samples: &[Point], [sx, sy]: [f32; 2]) -> u32 {
+    const PIXEL_ERROR: f32 = 0.25;
+    const ALPHA_ERROR: f32 = 2. / 255.;
+    let last = samples.len() - 1;
+    let a = samples[0];
+    let b = samples[last];
+    let dx = (b.x - a.x) * sx;
+    let dy = (b.y - a.y) * sy;
+    let length_sq = dx * dx + dy * dy;
+    if !length_sq.is_finite() || length_sq <= f32::EPSILON {
+        return (1 << samples.len()) - 1;
+    }
+    let position_weight = ALPHA_ERROR / (PIXEL_ERROR * PIXEL_ERROR);
+    let alpha_delta = b.pressure - a.pressure;
+    let mut worst_error = ALPHA_ERROR * length_sq;
+    let mut split = None;
+    let mut previous = 0.;
+    for (index, point) in samples.iter().enumerate().take(last).skip(1) {
+        let x = (point.x - a.x) * sx;
+        let y = (point.y - a.y) * sy;
+        let along = x * dx + y * dy;
+        let cross = x * dy - y * dx;
+        let alpha_error = (point.pressure - a.pressure) * length_sq - alpha_delta * along;
+        if !along.is_finite() || along <= previous || along >= length_sq {
+            split = Some(index);
+            break;
+        }
+        let error = (cross * cross * position_weight).max(alpha_error.abs());
+        if error > worst_error {
+            worst_error = error;
+            split = Some(index);
+        }
+        previous = along;
+    }
+    if let Some(index) = split {
+        laser_sample_mask(&samples[..=index], [sx, sy])
+            | (laser_sample_mask(&samples[index..], [sx, sy]) << index)
+    } else {
+        1 | (1 << last)
+    }
+}
+
 fn antialias(scale: [f32; 2]) -> f32 {
     0.8 / scale[0].max(scale[1])
 }
@@ -1459,6 +1526,9 @@ impl StrokePainter {
         rgb: [f32; 3],
     ) -> Result<(), String> {
         if !self.samples.is_empty() {
+            if frame.renderer.name == "software" {
+                simplify_laser(&mut self.samples, frame.scale);
+            }
             self.draw_ribbon(frame, laser, rgb, None, RibbonInput::default(), None)?;
             self.samples.clear();
         }
@@ -2829,6 +2899,27 @@ mod tests {
         full.committed(&frame, &mut app)?;
         assert!(sparse == canvas.pixels()?);
         Ok(())
+    }
+
+    #[test]
+    fn software_laser_discards_redundant_samples_but_keeps_caps_turns_and_fade() {
+        let mut samples: Vec<_> = (0..35)
+            .map(|x| {
+                Point::new(
+                    x as f32,
+                    if x == 12 { 3. } else { 0. },
+                    if x == 24 { 0.4 } else { 1. - x as f32 / 100. },
+                    [0.; 2],
+                )
+            })
+            .collect();
+        simplify_laser(&mut samples, [1.25, 2.]);
+        let positions: Vec<_> = samples.iter().map(|point| point.x as u32).collect();
+        assert!(positions.len() < 18, "{positions:?}");
+        for x in [0, 1, 12, 24, 33, 34] {
+            assert!(positions.contains(&x), "{positions:?} lost point {x}");
+        }
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]
