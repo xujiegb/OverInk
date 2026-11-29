@@ -217,7 +217,6 @@ impl SdlNativeResult {
             0
         }
     }
-
 }
 
 /// Native SDL operations are restricted to typed actions; application code
