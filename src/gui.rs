@@ -863,7 +863,7 @@ mod tests {
         let scale = [1.5, 1.5];
         renderer.clear([0.; 4])?;
         gui.paint_meshes(&renderer, &color, layout(), [0, 0, 320, 180], scale)?;
-        let full = TestSurface::pixels(&renderer)?;
+        let full = renderer.pixels()?;
         assert!(full.iter().any(|pixel| pixel[3] > 0));
 
         let crop = [93, 46, 54, 51];
@@ -881,7 +881,7 @@ mod tests {
         })?;
         let [x, y, w, h] = crop.map(|coordinate| coordinate as f32);
         cropped.draw(&renderer, None, Some(&SDL_FRect { x, y, w, h }))?;
-        assert_eq!(TestSurface::pixels(&renderer)?, full);
+        assert_eq!(renderer.pixels()?, full);
         Ok(())
     }
 
