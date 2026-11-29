@@ -47,8 +47,14 @@ pub struct NativeWindowHandle<'a> {
 impl NativeWindowHandle<'_> {
     /// Keep the non-null identity and the SDL window borrow tied together
     /// across all supported native backends.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn as_non_null(&self) -> NonNull<c_void> {
         self.raw
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn as_hwnd(&self) -> windows::Win32::Foundation::HWND {
+        windows::Win32::Foundation::HWND(self.raw.as_ptr())
     }
 }
 
@@ -93,7 +99,6 @@ enum SdlNativeAction<'a> {
     RegisterUserEvent,
     FreeAllocation(NonNull<c_void>),
     CreateProperties,
-    DestroyProperties(SDL_PropertiesID),
     DestroySurface(NonNull<SDL_Surface>),
     DestroyTexture(NonNull<SDL_Texture>),
     DestroyRenderer(NonNull<SDL_Renderer>),
@@ -281,10 +286,6 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             SdlNativeAction::CreateProperties => {
                 SdlNativeResult::Properties(SDL_CreateProperties())
             }
-            SdlNativeAction::DestroyProperties(id) => {
-                SDL_DestroyProperties(id);
-                SdlNativeResult::Done
-            }
             SdlNativeAction::DestroySurface(surface) => {
                 SDL_DestroySurface(surface.as_ptr());
                 SdlNativeResult::Done
@@ -298,7 +299,7 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 SdlNativeResult::Done
             }
             SdlNativeAction::DestroyWindow(id, window) => {
-                if SDL_GetWindowFromID(id) == window.as_ptr() {
+                if NonNull::new(SDL_GetWindowFromID(id)) == Some(window) {
                     #[cfg(target_os = "macos")]
                     if crate::native::macos::overink_macos_destroy_overlay(id.0) {
                         return SdlNativeResult::Done;
@@ -412,7 +413,8 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 {
                     let bytes = if size > 0 && size <= 16 * 1024 * 1024 {
                         Some(
-                            std::slice::from_raw_parts(profile.0.as_ptr().cast::<u8>(), size)
+                            NonNull::slice_from_raw_parts(profile.0.cast::<u8>(), size)
+                                .as_ref()
                                 .to_vec(),
                         )
                     } else {
@@ -865,7 +867,7 @@ pub fn preferred_locales() -> Vec<(String, String)> {
         };
         // SDL allocated the returned pointer array, and the count is now
         // bounded before any pointer arithmetic or slice construction.
-        let entries = std::slice::from_raw_parts(locales.0.as_ptr(), count);
+        let entries = NonNull::slice_from_raw_parts(locales.0, count).as_ref();
         let name = |ptr: Option<NonNull<std::ffi::c_char>>| {
             if let Some(ptr) = ptr {
                 CStr::from_ptr(ptr.as_ptr())
@@ -946,7 +948,7 @@ pub fn display_info() -> Result<Vec<DisplayInfo>, String> {
             .ok_or_else(|| "SDL returned an invalid display count".to_owned())?;
         // Keep the owned SDL allocation alive while iterating a bounded
         // borrowed slice; Rust performs subsequent indexing safely.
-        let displays = std::slice::from_raw_parts(list.0.as_ptr(), count);
+        let displays = NonNull::slice_from_raw_parts(list.0, count).as_ref();
         displays
             .iter()
             .copied()
@@ -2344,7 +2346,10 @@ fn paint_toolbar_mask(
 
 /// SDL properties have unique caller ownership and must be destroyed even
 /// when renderer or texture construction returns early or unwinds.
-struct OwnedProperties(SDL_PropertiesID);
+struct OwnedProperties {
+    id: SDL_PropertiesID,
+    owner: sdl3::properties::Properties,
+}
 
 impl OwnedProperties {
     fn new() -> Result<Self, String> {
@@ -2353,17 +2358,17 @@ impl OwnedProperties {
         let id = sdl_native(SdlNativeAction::CreateProperties)
             .properties()
             .ok_or_else(error)?;
-        (id.0 != 0).then(|| Self(id)).ok_or_else(error)
+        if id.0 == 0 {
+            return Err(error());
+        }
+        Ok(Self {
+            id,
+            owner: sdl3::properties::Properties::from_ll(id),
+        })
     }
 
     fn id(&self) -> SDL_PropertiesID {
-        self.0
-    }
-}
-
-impl Drop for OwnedProperties {
-    fn drop(&mut self) {
-        let _ = sdl_native(SdlNativeAction::DestroyProperties(self.0));
+        self.id
     }
 }
 
@@ -3000,7 +3005,8 @@ impl Renderer {
         use sdl3::properties::{Properties, Setter};
         let props = OwnedProperties::new()?;
         if let Some(driver) = driver {
-            Properties::const_from_ll(props.id())
+            props
+                .owner
                 .set("SDL.renderer.create.name", driver)
                 .map_err(|error| error.to_string())?;
         }
