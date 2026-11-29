@@ -298,8 +298,10 @@ mod tests {
         let Ok(image) = Image::buffer(2, 2) else {
             panic!("test image allocation failed");
         };
-        let mut picker = Picker::default();
-        picker.stage = Stage::ChoosingImage(image);
+        let mut picker = Picker {
+            stage: Stage::ChoosingImage(image),
+            ..Picker::default()
+        };
         assert!(picker.choosing());
         assert!(!picker.hides_windows());
         picker.cancel();
