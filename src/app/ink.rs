@@ -973,26 +973,22 @@ fn software_pen_blits(
     }
     let bands = coverage.bands()?;
     let mut blits = Vec::new();
+    let (mut full, mut covered) = (0, 0);
     for (index, &tile) in tiles.iter().enumerate() {
-        for band in &bands {
-            if let Some(area) = pixel_intersection(tile, *band) {
+        let Some(tile) = pixel_intersection(tile, visible) else {
+            continue;
+        };
+        full += rect_area(tile);
+        for &band in &bands {
+            if let Some(area) = pixel_intersection(tile, band) {
                 blits.push((index, area));
+                covered += rect_area(area);
                 if blits.len() > MAX_INK_TILES * 2 {
                     return None;
                 }
             }
         }
     }
-    let full = tiles
-        .iter()
-        .filter_map(|&tile| pixel_intersection(tile, visible))
-        .map(rect_area)
-        .sum::<i64>();
-    let covered = blits
-        .iter()
-        .filter_map(|&(_, area)| pixel_intersection(area, visible))
-        .map(rect_area)
-        .sum::<i64>();
     // Additional SDL copies pay off only when they avoid a meaningful amount
     // of blending. An empty plan falls back to the conservative tile draws.
     (!blits.is_empty() && covered * 10 <= full * 9).then_some(blits)
@@ -1963,7 +1959,7 @@ mod tests {
         let canvas = TestCanvas::new([1920, 1080])?;
         let mut app = app();
         app.history.append(profiled_pen_strokes(1.));
-        let frame = canvas.frame();
+        let mut frame = canvas.frame();
         let mut ink = Ink::default();
         let bg = [0.25, 0.4, 0.7, 0.5];
         canvas.renderer.clear(bg)?;
@@ -1990,6 +1986,31 @@ mod tests {
         }
         .draw(&canvas.renderer, region)?;
         assert!(cached == canvas.pixels()?, "Pen cache changed the pixels");
+
+        let clip = SDL_Rect {
+            x: 120,
+            y: 53,
+            w: 65,
+            h: 50,
+        };
+        frame.clip = Some(clip);
+        canvas.renderer.clear(bg)?;
+        canvas.renderer.try_set_clip_rect(Some(&clip))?;
+        ink.committed(&frame, &mut app)?;
+        let clipped = canvas.pixels()?;
+        let expected_ink = pixel_intersection(region, clip).ok_or("Clip missed the ink")?;
+        for (y, (whole, partial)) in cached
+            .chunks_exact(1920)
+            .zip(clipped.chunks_exact(1920))
+            .enumerate()
+        {
+            for (x, (&whole, &partial)) in whole.iter().zip(partial).enumerate() {
+                let inside = (expected_ink.x..expected_ink.x + expected_ink.w)
+                    .contains(&(x as i32))
+                    && (expected_ink.y..expected_ink.y + expected_ink.h).contains(&(y as i32));
+                assert_eq!(partial, if inside { whole } else { cached[0] });
+            }
+        }
         Ok(())
     }
 

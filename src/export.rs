@@ -225,7 +225,8 @@ mod tests {
         };
         let recolored = TextBox {
             color: InkColor::from_rgb8([255, 0, 0]),
-            ..item.clone()
+            text: "中😀".into(),
+            ..item
         };
         let repeated = Arc::new(item);
         let doc = Document {
