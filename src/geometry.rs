@@ -319,7 +319,9 @@ mod tests {
             mesh_ranges(9, 2, Some(skip)).collect::<Vec<_>>(),
             [0..=2, 5..=7, 7..=8]
         );
-        assert_eq!(mesh_ranges(1, 2, Some(skip)).collect::<Vec<_>>(), [0..=0]);
+        let mut dot = mesh_ranges(1, 2, Some(skip));
+        assert_eq!(dot.next(), Some(0..=0));
+        assert!(dot.next().is_none());
         assert!(mesh_ranges(0, 2, Some(skip)).next().is_none());
     }
 
