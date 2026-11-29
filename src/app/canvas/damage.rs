@@ -17,7 +17,7 @@ struct CompositionKey {
     ink: [u64; 3],
     color: u64,
     units: f32,
-    board: u8,
+    board: Option<Board>,
     pass: bool,
     protected: Option<controller::Rect>,
 }
@@ -25,7 +25,7 @@ struct CompositionKey {
 pub(super) struct DamageLayer {
     texture: InkTexture,
     key: CompositionKey,
-    footprint: Option<Rect>,
+    footprint: Rect,
 }
 
 fn dirty_rect(rect: Rect, screen: Rect) -> Option<SDL_Rect> {
@@ -114,7 +114,7 @@ impl Canvas {
             return Ok(false);
         };
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::from(size));
-        let previous = self.damage.as_ref().and_then(|layer| layer.footprint);
+        let previous = self.damage.as_ref().map(|layer| layer.footprint);
         let dirty = previous.map_or(footprint, |previous| footprint.union(previous));
         // A full-size texture copy costs more than a small direct draw.
         // Use retained composition for a local change over a large ink layer.
@@ -131,20 +131,17 @@ impl Canvas {
             ],
             color: self.color.revision,
             units: app.input.canvas_units,
-            board: match app.board {
-                None => 0,
-                Some(Board::White) => 1,
-                Some(Board::Black) => 2,
-            },
+            board: app.board,
             pass: app.pass,
             protected: app.input.protected,
         };
-        let mut layer = if let Some(layer) = self
+        let (texture, region) = if let Some(layer) = self
             .damage
             .take()
             .filter(|layer| layer.key.pixels == pixels)
         {
-            layer
+            let region = if layer.key == key { dirty } else { screen };
+            (layer.texture, region)
         } else {
             let Ok(texture) = InkTexture::with_format(
                 &self.render,
@@ -155,24 +152,15 @@ impl Canvas {
             ) else {
                 return Ok(false);
             };
-            DamageLayer {
-                texture,
-                key,
-                footprint: None,
-            }
-        };
-        let region = if layer.key == key && layer.footprint.is_some() {
-            dirty
-        } else {
-            screen
+            (texture, screen)
         };
         let ink_start = timings.as_ref().map(|_| Instant::now());
         if let Some(rect) = dirty_rect(region, screen) {
-            let result = self.render.with_target(&layer.texture, || {
+            let result = self.render.with_target(&texture, || {
                 let result = (|| {
                     let scope = PaintScope {
                         extended_budget: 0,
-                        damage: Some(rect),
+                        damage: Some((rect, pixels)),
                     };
                     let scale = self.ink.paint(
                         app,
@@ -204,20 +192,18 @@ impl Canvas {
         let swap_started = timings.as_ref().map(|_| Instant::now());
         self.render.set_render_scale([1.; 2])?;
         self.render.try_set_clip_rect(None)?;
-        layer.texture.draw(&self.render, None, None)?;
+        texture.draw(&self.render, None, None)?;
         self.render.present()?;
         if let (Some(start), Some(metrics)) = (swap_started, timings) {
             metrics.present += start.elapsed();
         }
         self.ink.release_unused_layer(app);
         self.animation = !app.input.laser.is_empty();
-        // Keep the prior footprint for the next local redraw. Once no
-        // overlays remain, the caller falls back to a normal full repaint.
-        if self.animation || app.history.active.is_some() {
-            layer.key = key;
-            layer.footprint = Some(footprint);
-            self.damage = Some(layer);
-        }
+        self.damage = Some(DamageLayer {
+            texture,
+            key,
+            footprint,
+        });
         Ok(true)
     }
 }

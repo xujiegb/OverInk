@@ -18,7 +18,7 @@ mod x11;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Display {
     pub id: u32,
-    pub name: String,
+    pub name: Arc<str>,
     pub bounds: [i32; 4],
     pub refresh: f64,
     pub scale: f32,
@@ -50,7 +50,7 @@ impl Topology {
     }
 
     pub fn connected(&mut self) -> Result<Vec<Display>, String> {
-        let displays = sdl_displays()?;
+        let displays = crate::sdl::display_info()?;
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(areas) = self.randr.as_mut().and_then(x11::Randr::active_areas) {
             return Ok(filter_x11_displays(displays, areas));
@@ -71,25 +71,10 @@ fn filter_x11_displays(mut displays: Vec<Display>, areas: &[[i32; 4]]) -> Vec<Di
     }
     displays
 }
-fn sdl_displays() -> Result<Vec<Display>, String> {
-    crate::sdl::display_info().map(|displays| {
-        displays
-            .into_iter()
-            .map(|info| Display {
-                id: info.id,
-                name: info.name,
-                bounds: info.bounds,
-                refresh: info.refresh,
-                scale: info.scale,
-            })
-            .collect()
-    })
-}
-
 // SDL instance IDs identify live outputs. Use names and positions on disk.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct DisplayKey {
-    name: String,
+    name: Arc<str>,
     origin: [i32; 2],
     slot: u32,
 }
@@ -213,7 +198,7 @@ impl Pages {
                 continue;
             }
             let mut key = DisplayKey {
-                name: display.name.clone(),
+                name: Arc::clone(&display.name),
                 origin: [display.bounds[0], display.bounds[1]],
                 slot: 0,
             };
@@ -451,11 +436,11 @@ mod tests {
                 Document::default(),
             );
         }
-        assert!(take_unique_page(&mut docs, |key, _| key.name == "Right").is_none());
+        assert!(take_unique_page(&mut docs, |key, _| key.name.as_ref() == "Right").is_none());
         assert_eq!(docs.len(), 3);
-        assert!(take_unique_page(&mut docs, |key, _| key.name == "Left").is_some());
+        assert!(take_unique_page(&mut docs, |key, _| key.name.as_ref() == "Left").is_some());
         assert_eq!(docs.len(), 2);
-        assert!(take_unique_page(&mut docs, |key, _| key.name == "Left").is_none());
+        assert!(take_unique_page(&mut docs, |key, _| key.name.as_ref() == "Left").is_none());
     }
 
     #[test]
@@ -615,7 +600,7 @@ mod tests {
         restored.save(&history, &path)?;
         let file: Session<DisplayKey, Document> = serde_json::from_slice(&fs::read(&path)?)?;
         assert_eq!(file.version, SESSION_VERSION);
-        assert_eq!(file.pages[0].0.name, "Right");
+        assert_eq!(file.pages[0].0.name.as_ref(), "Right");
         fs::remove_file(&path)?;
         Ok(())
     }

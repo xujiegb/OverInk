@@ -703,13 +703,16 @@ impl App {
             .selected_text(
                 self.displays
                     .get(self.display)
-                    .map(|d| d.name.as_str())
+                    .map(|d| d.name.as_ref())
                     .unwrap_or(tr.text("No display")),
             )
             .show_ui(ui, |ui| {
                 for display in &self.displays {
                     if ui
-                        .selectable_label(self.pages.active == Some(display.id), &display.name)
+                        .selectable_label(
+                            self.pages.active == Some(display.id),
+                            display.name.as_ref(),
+                        )
                         .clicked()
                     {
                         commands.display = Some(display.id);

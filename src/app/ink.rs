@@ -59,7 +59,7 @@ struct Frame<'a> {
 
 pub(super) struct PaintScope {
     pub extended_budget: usize,
-    pub damage: Option<SDL_Rect>,
+    pub damage: Option<(SDL_Rect, [i32; 2])>,
 }
 
 #[derive(PartialEq)]
@@ -398,9 +398,9 @@ impl Ink {
         scope: PaintScope,
     ) -> Result<[f32; 2], String> {
         let bg = Self::clear_color(app);
-        let (pixels, scale) = if let Some(rect) = scope.damage {
-            let (pixels, scale) = window.render_size();
-            renderer.set_render_scale(scale)?;
+        let (pixels, scale) = if let Some((rect, pixels)) = scope.damage {
+            // Retained software composition only uses 1:1 canvases.
+            renderer.set_render_scale([1.; 2])?;
             renderer.try_set_clip_rect(Some(&rect))?;
             renderer.replace_rect(
                 &SDL_FRect {
@@ -411,7 +411,7 @@ impl Ink {
                 },
                 bg,
             )?;
-            (pixels, scale)
+            (pixels, [1.; 2])
         } else {
             renderer.begin(window, bg)?
         };
@@ -422,7 +422,7 @@ impl Ink {
             scale,
             aa: antialias(scale),
             extended_budget: scope.extended_budget,
-            clip: scope.damage,
+            clip: scope.damage.map(|(rect, _)| rect),
         };
         self.painter.queued = 0;
         if background.frozen
@@ -478,6 +478,7 @@ impl Ink {
         let rgb = frame
             .color
             .map(laser.color.output_rgb(frame.renderer.extended));
+        let fade_rate = LASER_LIFETIME.as_secs_f32().recip();
         self.painter.samples.clear();
         for trail in app.input.laser.values() {
             for sample in trail {
@@ -485,9 +486,8 @@ impl Ink {
                     self.painter.paint_laser_segment(frame, &laser, rgb)?;
                 }
                 self.painter.samples.push(Point {
-                    pressure: 1.
-                        - now.duration_since(sample.at).as_secs_f32()
-                            / LASER_LIFETIME.as_secs_f32(),
+                    pressure: (1. - now.duration_since(sample.at).as_secs_f32() * fade_rate)
+                        .max(0.),
                     ..sample.point
                 });
             }
@@ -526,7 +526,7 @@ impl Ink {
                 color,
                 pixels: window.pixel_size(),
                 scale,
-                aa: 0.8 / scale[0].max(scale[1]),
+                aa: antialias(scale),
                 extended_budget: 0,
                 clip: None,
             };
@@ -549,6 +549,16 @@ impl Ink {
             && !app.input.pending_erasures.values().any(Erasure::has_edits)
         {
             self.invalidate_layer();
+        }
+        // Once the committed layer owns the painted marker pixels, the
+        // scratch mask is only needed again for a new stroke or repair.
+        if self.painter.marker_mask.is_some()
+            && app.history.active.is_none()
+            && !app.input.has_contacts()
+            && (self.layer.is_some() || app.history.strokes().is_empty())
+            && app.input.pending_erasures.is_empty()
+        {
+            self.painter.marker_mask = None;
         }
     }
 
@@ -616,8 +626,8 @@ impl Ink {
             ],
         };
         let software = renderer.name == "software";
-        let plan = match &mut self.plan {
-            Some(plan) if plan.key == key => plan,
+        let (plan, changed_plan) = match &mut self.plan {
+            Some(plan) if plan.key == key => (plan, false),
             slot => {
                 let mut tiles = occupied_tiles(frame, &app.history, region);
                 if software {
@@ -630,7 +640,7 @@ impl Ink {
                     }
                 }
                 self.unavailable_at = None;
-                slot.insert(LayerPlan { key, tiles })
+                (slot.insert(LayerPlan { key, tiles }), true)
             }
         };
         if renderer.extended
@@ -659,7 +669,8 @@ impl Ink {
             append: 0,
             erase: 0,
         });
-        let layout_changed = !layer.tiles.iter().map(|tile| &tile.region).eq(&plan.tiles);
+        let layout_changed = layer.tiles.is_empty()
+            || changed_plan && !layer.tiles.iter().map(|tile| &tile.region).eq(&plan.tiles);
         if layout_changed && layer.resize(renderer, &plan.tiles).is_err() {
             self.layer = None;
             self.activity = ReplayActivity::default();
@@ -1053,6 +1064,43 @@ fn antialias(scale: [f32; 2]) -> f32 {
     0.8 / scale[0].max(scale[1])
 }
 
+fn simplify_laser(samples: &mut Vec<Point>, [sx, sy]: [f32; 2]) {
+    if samples.len() <= 4 {
+        return;
+    }
+    // Keep cap tangents. On each short span, collapse only forward motion
+    // within a quarter of a device pixel and two levels of 8-bit alpha.
+    let end = samples.len() - 2;
+    let tip = samples[end + 1];
+    let mut write = 2;
+    for first in (1..end).step_by(4) {
+        let last = (first + 4).min(end);
+        let (a, b) = (samples[first], samples[last]);
+        let (dx, dy) = ((b.x - a.x) * sx, (b.y - a.y) * sy);
+        let length = dx * dx + dy * dy;
+        let mut previous = 0.;
+        let straight = length.is_finite()
+            && length > 0.
+            && samples[first + 1..last].iter().all(|p| {
+                let (x, y) = ((p.x - a.x) * sx, (p.y - a.y) * sy);
+                let along = x * dx + y * dy;
+                let across = x * dy - y * dx;
+                let fade = (p.pressure - a.pressure) * length - (b.pressure - a.pressure) * along;
+                let close = along > previous
+                    && along < length
+                    && across * across <= length * 0.0625
+                    && fade.abs() <= length * (2. / 255.);
+                previous = along;
+                close
+            });
+        let start = if straight { last } else { first + 1 };
+        samples.copy_within(start..=last, write);
+        write += last - start + 1;
+    }
+    samples[write] = tip;
+    samples.truncate(write + 1);
+}
+
 fn pixel_bounds(bounds: Bounds, pixels: [i32; 2], scale: [f32; 2], aa: f32) -> Option<SDL_Rect> {
     let bounds = bounds.padded(aa + 2. / scale[0].min(scale[1]));
     let min: [i32; 2] =
@@ -1322,6 +1370,9 @@ impl StrokePainter {
         rgb: [f32; 3],
     ) -> Result<(), String> {
         if !self.samples.is_empty() {
+            if frame.renderer.name == "software" {
+                simplify_laser(&mut self.samples, frame.scale);
+            }
             self.draw_ribbon(frame, laser, rgb, None, RibbonInput::default(), None)?;
             self.samples.clear();
         }
@@ -2501,6 +2552,25 @@ mod tests {
     }
 
     #[test]
+    fn software_laser_keeps_caps_turns_and_fade_changes() {
+        let mut samples: Vec<_> = (0..21)
+            .map(|x| {
+                Point::new(
+                    x as f32,
+                    if x == 6 { 3. } else { 0. },
+                    if x == 13 { 0.2 } else { 1. - x as f32 / 100. },
+                    [0.; 2],
+                )
+            })
+            .collect();
+        simplify_laser(&mut samples, [1.25, 2.]);
+        assert!(samples.len() < 18);
+        for x in [0., 1., 6., 13., 19., 20.] {
+            assert!(samples.iter().any(|point| point.x == x));
+        }
+    }
+
+    #[test]
     fn fading_laser_keeps_breaks_and_prunes_expired_samples() -> TestResult {
         let canvas = TestCanvas::new([104, 64])?;
         let mut app = app();
@@ -2591,6 +2661,32 @@ mod tests {
         app.history.clear();
         canvas.history(&mut ink, &mut app)?;
         assert!(ink.layer.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn committed_marker_releases_its_scratch_texture() -> TestResult {
+        let canvas = TestCanvas::new([960, 960])?;
+        let mut app = app();
+        let mut ink = Ink::default();
+        commit(
+            &mut app,
+            Tool::Marker,
+            [255, 200, 0],
+            &[[20., 20.], [920., 920.]],
+        );
+        canvas.history(&mut ink, &mut app)?;
+        assert_eq!(
+            ink.painter.marker_mask.as_ref().map(Texture::dimensions),
+            Some([1024, 1024])
+        );
+        let before = canvas.pixel(480, 480)?;
+        assert!(before[3] > 0);
+        ink.release_unused_layer(&app);
+        assert!(ink.painter.marker_mask.is_none());
+        canvas.history(&mut ink, &mut app)?;
+        assert!(ink.painter.marker_mask.is_none());
+        assert_eq!(canvas.pixel(480, 480)?, before);
         Ok(())
     }
 

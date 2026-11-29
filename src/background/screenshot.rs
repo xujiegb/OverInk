@@ -459,7 +459,7 @@ mod tests {
     fn portal_crop_uses_the_monitor_origin_and_expected_desktop_sizes() -> Result<(), String> {
         let display = |id, bounds| Display {
             id,
-            name: id.to_string(),
+            name: id.to_string().into(),
             bounds,
             refresh: 60.,
             scale: 1.5,
