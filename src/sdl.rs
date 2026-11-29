@@ -2546,7 +2546,11 @@ impl SnapshotTexture {
 
     pub fn draw(&self, renderer: &Renderer, destination: &SDL_FRect) -> Result<(), String> {
         let draw = || {
-            renderer.run_command(RenderCommand::DrawTexture(&self.raw, None, Some(destination)))
+            renderer.run_command(RenderCommand::DrawTexture(
+                &self.raw,
+                None,
+                Some(destination),
+            ))
         };
         if !self.linear {
             return draw();
@@ -2722,7 +2726,11 @@ enum RenderCommand<'a> {
     SetColorScale(f32),
     ReadTarget(&'a mut Option<NonNull<SDL_Texture>>),
     SetTarget(RenderTarget<'a>),
-    DrawTexture(&'a OwnedTexture, Option<&'a SDL_FRect>, Option<&'a SDL_FRect>),
+    DrawTexture(
+        &'a OwnedTexture,
+        Option<&'a SDL_FRect>,
+        Option<&'a SDL_FRect>,
+    ),
     Geometry(GeometryTexture<'a>, &'a [SDL_Vertex], &'a [u32], i32, i32),
     Flush,
     Present,
