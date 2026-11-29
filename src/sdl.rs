@@ -398,7 +398,8 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 {
                     let bytes = if size > 0 && size <= 16 * 1024 * 1024 {
                         Some(
-                            std::slice::from_raw_parts(profile.0.as_ptr().cast::<u8>(), size)
+                            NonNull::slice_from_raw_parts(profile.0.cast::<u8>(), size)
+                                .as_ref()
                                 .to_vec(),
                         )
                     } else {
