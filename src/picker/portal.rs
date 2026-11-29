@@ -428,7 +428,7 @@ async fn request(
         return Ok(None);
     }
     if code != 0 {
-        return Err("Screen capture was denied or failed".into());
+        return Err("Screen capture or color selection was denied or failed".into());
     }
     Ok(Some(values))
 }
@@ -552,8 +552,8 @@ mod tests {
         // response and cancellation, without loading a real desktop image.
         let mock_job = || {
             SystemJob::spawn("overink-mock-portal", |cancelled| {
-                let values = zbus::block_on(request(false, cancelled))
-                    .map_err(|error| error.to_string())?;
+                let values =
+                    zbus::block_on(request(false, cancelled)).map_err(|error| error.to_string())?;
                 values.map(|_| Image::buffer(1, 1)).transpose()
             })
         };

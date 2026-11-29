@@ -310,18 +310,18 @@ fn replace_selection_rects(
     rects: &[Rect],
     color: [f32; 4],
 ) -> Result<(), String> {
+    let mut fills = [SDL_FRect::default(); 4];
+    let mut count = 0;
     for rect in rects.iter().filter(|rect| rect.is_positive()) {
-        renderer.replace_rect(
-            &SDL_FRect {
-                x: rect.left(),
-                y: rect.top(),
-                w: rect.width(),
-                h: rect.height(),
-            },
-            color,
-        )?;
+        fills[count] = SDL_FRect {
+            x: rect.left(),
+            y: rect.top(),
+            w: rect.width(),
+            h: rect.height(),
+        };
+        count += 1;
     }
-    Ok(())
+    renderer.replace_rects(&fills[..count], color)
 }
 
 fn paint_selection_quads(
@@ -541,10 +541,12 @@ impl Screenshot {
 
     pub fn recover_mouse_drag(&mut self, released: bool) -> bool {
         if released
-            && let Stage::Selecting(Some(drag @ Drag {
-                pointer: Pointer::Mouse(_),
-                ..
-            })) = self.stage
+            && let Stage::Selecting(Some(
+                drag @ Drag {
+                    pointer: Pointer::Mouse(_),
+                    ..
+                },
+            )) = self.stage
         {
             capture_mouse(drag.pointer, false);
             self.stage = Stage::Selecting(None);

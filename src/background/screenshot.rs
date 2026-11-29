@@ -116,7 +116,13 @@ impl Job {
                         });
                         mapping.map(|(mapped, sizes)| {
                             Box::new(move |image: Image| {
-                                mapped.apply_portal(image, sizes)
+                                if !sizes.contains(&[image.width, image.height]) {
+                                    return Err(
+                                        "The portal screenshot dimensions do not match the desktop"
+                                            .into(),
+                                    );
+                                }
+                                mapped.apply(image)
                             })
                                 as crate::picker::portal::ScreenshotFallback
                         })

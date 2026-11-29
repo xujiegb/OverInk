@@ -129,7 +129,7 @@ jobs:
           test -n "$perf_bin"
           perf_data="$RUNNER_TEMP/overink-perf.data"
           record() {
-            "$perf_bin" record -e "$1" -F 99 --call-graph dwarf,16384 -o "$perf_data" -- \
+            "$perf_bin" record -e "$1" -F 99 --call-graph dwarf,32768 -o "$perf_data" -- \
               "$OVERINK_PROFILE_BINARY" --exact app::ink::tests::profile_software_ink --ignored --nocapture
           }
           if ! record cpu-clock:u; then

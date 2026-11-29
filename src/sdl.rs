@@ -2747,7 +2747,7 @@ enum RenderTarget<'a> {
 enum RenderCommand<'a> {
     Clear([f32; 4]),
     DrawBlend(SDL_BlendMode),
-    ReplaceRect(&'a SDL_FRect, [f32; 4]),
+    ReplaceRects(&'a [SDL_FRect], [f32; 4]),
     Clip(Option<&'a SDL_Rect>),
     Viewport(&'a SDL_Rect),
     Scale([f32; 2]),
@@ -2814,10 +2814,12 @@ impl Renderer {
                     check(SDL_RenderClear(native))
                 }
                 RenderCommand::DrawBlend(blend) => check(SDL_SetRenderDrawBlendMode(native, blend)),
-                RenderCommand::ReplaceRect(rect, [r, g, b, a]) => {
+                RenderCommand::ReplaceRects(rects, [r, g, b, a]) => {
                     check(SDL_SetRenderDrawColorFloat(native, r, g, b, a))?;
                     check(SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_NONE))?;
-                    let draw = check(SDL_RenderFillRect(native, rect));
+                    let draw = rects
+                        .iter()
+                        .try_for_each(|rect| check(SDL_RenderFillRect(native, rect)));
                     let restore = check(SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_BLEND));
                     draw.and(restore)
                 }
@@ -3072,7 +3074,14 @@ impl Renderer {
     }
 
     pub fn replace_rect(&self, rect: &SDL_FRect, color: [f32; 4]) -> Result<(), String> {
-        self.run_command(RenderCommand::ReplaceRect(rect, color))
+        self.replace_rects(std::slice::from_ref(rect), color)
+    }
+
+    pub(crate) fn replace_rects(&self, rects: &[SDL_FRect], color: [f32; 4]) -> Result<(), String> {
+        if rects.is_empty() {
+            return Ok(());
+        }
+        self.run_command(RenderCommand::ReplaceRects(rects, color))
     }
 
     pub fn set_render_scale(&self, scale: [f32; 2]) -> Result<(), String> {
