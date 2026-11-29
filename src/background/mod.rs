@@ -45,16 +45,16 @@ fn pixel_delta<const N: usize, const INVERSE: bool>(bytes: &mut [u8]) {
     let mut previous = [0_u8; N];
     for pixel in bytes.as_chunks_mut::<N>().0 {
         if INVERSE {
-            for (value, last) in pixel.iter_mut().zip(&mut previous) {
-                *value = value.wrapping_add(*last);
-                *last = *value;
+            for (value, last) in pixel.iter_mut().zip(previous) {
+                *value = value.wrapping_add(last);
             }
+            previous = *pixel;
         } else {
-            for (value, last) in pixel.iter_mut().zip(&mut previous) {
-                let current = *value;
-                *value = current.wrapping_sub(*last);
-                *last = current;
+            let current = *pixel;
+            for (value, last) in pixel.iter_mut().zip(previous) {
+                *value = value.wrapping_sub(last);
             }
+            previous = current;
         }
     }
 }
@@ -319,6 +319,7 @@ impl Snapshot {
         let mut compressor = Compress::new(Compression::fast(), true);
         let mut write = 0;
         let size = snapshot.bytes.len();
+        snapshot.blocks = Vec::with_capacity(size.div_ceil(block_size));
         for start in (0..size).step_by(block_size) {
             if cancelled.load(Ordering::Relaxed) {
                 return Ok(None);
@@ -388,7 +389,7 @@ impl Snapshot {
         let stride = self.width as usize * self.encoding.bytes_per_pixel();
         let rows = self.rows_per_block(stride);
         let mut buffer = vec![0; rows * stride + 1];
-        let mut decoder = flate2::Decompress::new(true);
+        let mut decoder = None;
         let mut bytes = self.bytes.as_slice();
         let mut blocks = self.blocks.iter();
         for first in (0..self.height as usize).step_by(rows) {
@@ -412,6 +413,7 @@ impl Snapshot {
                 }
                 buffer[..len].copy_from_slice(data);
             } else {
+                let decoder = decoder.get_or_insert_with(|| flate2::Decompress::new(true));
                 decoder.reset(true);
                 let status = decoder
                     .decompress(data, &mut buffer[..=len], flate2::FlushDecompress::Finish)
@@ -1031,8 +1033,11 @@ mod tests {
             let bpp = encoding.bytes_per_pixel();
             let mut original = vec![0; SNAPSHOT_UPLOAD_BYTES];
             let mut input = vec![0; original.len()];
-            let mut output = vec![0; original.len()];
+            let mut output = vec![0; lz4_flex::block::get_maximum_output_size(original.len())];
+            let mut decoded = vec![0; original.len() + 1];
             let mut compressor = Compress::new(Compression::fast(), true);
+            let mut decompressor = flate2::Decompress::new(true);
+            let mut table = lz4_flex::block::CompressTable::large();
             for scene in ["ui", "gradient", "noise"] {
                 let mut random = 1_u32;
                 for (i, pixel) in original.chunks_exact_mut(bpp).enumerate() {
@@ -1042,6 +1047,11 @@ mod tests {
                     let x = i % 512;
                     let y = i / 512;
                     for (lane, value) in pixel.iter_mut().enumerate() {
+                        if lane == 4 {
+                            random ^= random << 13;
+                            random ^= random >> 17;
+                            random ^= random << 5;
+                        }
                         *value = match scene {
                             "ui" => (x / 64 + y / 32 + lane * 32) as u8,
                             "gradient" => (x / (lane + 1) + y + lane * 32) as u8,
@@ -1049,32 +1059,76 @@ mod tests {
                         };
                     }
                 }
-                for predict in [false, true] {
-                    let mut elapsed = Duration::ZERO;
-                    let mut stored = 0;
-                    for _ in 0..16 {
-                        input.copy_from_slice(&original);
-                        let started = Instant::now();
-                        if predict {
-                            encoding.predict::<false>(&mut input);
+                for codec in ["deflate", "lz4"] {
+                    for predict in [false, true] {
+                        let mut elapsed = Duration::ZERO;
+                        let mut decode = Duration::ZERO;
+                        let mut stored = 0;
+                        for _ in 0..16 {
+                            input.copy_from_slice(&original);
+                            let started = Instant::now();
+                            if predict {
+                                encoding.predict::<false>(&mut input);
+                            }
+                            stored = if codec == "lz4" {
+                                lz4_flex::block::compress_into_with_table(
+                                    &input,
+                                    &mut output,
+                                    &mut table,
+                                )
+                                .map_err(|error| format!("{error:?}"))?
+                                .min(input.len())
+                            } else {
+                                compressor.reset();
+                                let status = compressor.compress(
+                                    &input,
+                                    &mut output[..input.len()],
+                                    FlushCompress::Finish,
+                                )?;
+                                if status == Status::StreamEnd {
+                                    (compressor.total_out() as usize).min(input.len())
+                                } else {
+                                    input.len()
+                                }
+                            };
+                            if predict && stored == input.len() {
+                                encoding.predict::<true>(&mut input);
+                            }
+                            elapsed += started.elapsed();
+                            if stored == input.len() {
+                                assert_eq!(input, original);
+                                continue;
+                            }
+                            let started = Instant::now();
+                            if codec == "lz4" {
+                                let count = lz4_flex::block::decompress_into(
+                                    &output[..stored],
+                                    &mut decoded[..input.len()],
+                                )
+                                .map_err(|error| format!("{error:?}"))?;
+                                assert_eq!(count, input.len());
+                            } else {
+                                decompressor.reset(true);
+                                let status = decompressor.decompress(
+                                    &output[..stored],
+                                    &mut decoded,
+                                    flate2::FlushDecompress::Finish,
+                                )?;
+                                assert_eq!(status, Status::StreamEnd);
+                                assert_eq!(decompressor.total_out() as usize, input.len());
+                            }
+                            if predict {
+                                encoding.predict::<true>(&mut decoded[..input.len()]);
+                            }
+                            decode += started.elapsed();
+                            assert_eq!(&decoded[..input.len()], &original);
                         }
-                        compressor.reset();
-                        let status =
-                            compressor.compress(&input, &mut output, FlushCompress::Finish)?;
-                        stored = if status == Status::StreamEnd {
-                            (compressor.total_out() as usize).min(input.len())
-                        } else {
-                            input.len()
-                        };
-                        if predict && stored == input.len() {
-                            encoding.predict::<true>(&mut input);
-                        }
-                        elapsed += started.elapsed();
+                        println!(
+                            "CODEC,{encoding:?},{scene},{codec},{predict},{stored},{:.3},{:.3}",
+                            elapsed.as_secs_f64() * 1000. / 16.,
+                            decode.as_secs_f64() * 1000. / 16.,
+                        );
                     }
-                    println!(
-                        "PREDICTOR,{encoding:?},{scene},{predict},{stored},{:.3}",
-                        elapsed.as_secs_f64() * 1000. / 16.,
-                    );
                 }
             }
         }
