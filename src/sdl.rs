@@ -2804,8 +2804,9 @@ impl Renderer {
             return Err("Renderer has been destroyed".into());
         };
         // SAFETY: Renderer owns a live SDL_Renderer on SDL's main thread.
-        // Each command passes only initialized scalars or a borrowed SDL_Rect
-        // whose lifetime covers the synchronous native call.
+        // Each command passes initialized scalars or borrowed storage whose
+        // lifetime covers the synchronous native call. ReplaceRects borrows
+        // the first element of a contiguous slice with a checked element count.
         unsafe {
             let native = renderer.as_ptr();
             match command {
@@ -2815,11 +2816,13 @@ impl Renderer {
                 }
                 RenderCommand::DrawBlend(blend) => check(SDL_SetRenderDrawBlendMode(native, blend)),
                 RenderCommand::ReplaceRects(rects, [r, g, b, a]) => {
+                    let Some(first) = rects.first() else {
+                        return Ok(());
+                    };
+                    let count = i32::try_from(rects.len()).map_err(|_| "Too many rectangles")?;
                     check(SDL_SetRenderDrawColorFloat(native, r, g, b, a))?;
                     check(SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_NONE))?;
-                    let draw = rects
-                        .iter()
-                        .try_for_each(|rect| check(SDL_RenderFillRect(native, rect)));
+                    let draw = check(SDL_RenderFillRects(native, first, count));
                     let restore = check(SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_BLEND));
                     draw.and(restore)
                 }
@@ -3488,6 +3491,47 @@ mod tests {
         assert_eq!(bounded_sdl_count(-1, 256), None);
         assert_eq!(bounded_sdl_count(257, 256), None);
         assert_eq!(bounded_sdl_count(i32::MAX, 256), None);
+    }
+
+    #[test]
+    fn batched_replacement_matches_individual_rectangles() -> Result<(), String> {
+        let renderer = TestSurface::new([8, 8])?.software_renderer()?;
+        let rects = [
+            SDL_FRect {
+                x: 0.,
+                y: 0.,
+                w: 2.,
+                h: 8.,
+            },
+            SDL_FRect {
+                x: 2.,
+                y: 0.,
+                w: 4.,
+                h: 2.,
+            },
+            SDL_FRect {
+                x: 6.,
+                y: 0.,
+                w: 2.,
+                h: 8.,
+            },
+            SDL_FRect {
+                x: 2.,
+                y: 6.,
+                w: 4.,
+                h: 2.,
+            },
+        ];
+        let color = [0.25, 0.5, 0.75, 0.5];
+        renderer.clear([0.; 4])?;
+        for rect in &rects {
+            renderer.replace_rect(rect, color)?;
+        }
+        let expected = renderer.pixels()?;
+        renderer.clear([0.; 4])?;
+        renderer.replace_rects(&rects, color)?;
+        assert_eq!(renderer.pixels()?, expected);
+        Ok(())
     }
 
     #[test]

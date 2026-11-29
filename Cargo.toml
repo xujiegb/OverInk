@@ -27,10 +27,6 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 png = "0.18"
 tempfile = "3"
 
-[dev-dependencies]
-# Compare safe, allocation-free LZ4 blocks in profiling tests only.
-lz4_flex = { version = "=0.14.2", default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }
-
 [build-dependencies]
 cc = "=1.11.3"
 

@@ -1729,6 +1729,9 @@ fn submit(
     indices: &[u32],
     queued: &mut usize,
 ) -> Result<(), String> {
+    if indices.is_empty() {
+        return Ok(());
+    }
     // Never split antialiased ribbons into many tiny SDL submissions.
     // Only a wholly opaque, untextured mesh can skip source-over.
     let opaque = texture.is_none()

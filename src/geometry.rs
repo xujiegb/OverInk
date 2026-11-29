@@ -74,10 +74,14 @@ fn ribbon(m: &mut Mesh, p: &[Point], range: RangeInclusive<usize>, stroke: &Stro
         let length = a.dist(b).max(1e-6);
         [(b.x - a.x) / length, (b.y - a.y) / length]
     };
-    let mut d0 = direction(p[first.saturating_sub(1)], p[first]);
+    let mut d0 = if first == 0 {
+        [0.; 2]
+    } else {
+        direction(p[first - 1], p[first])
+    };
     for i in range {
         let q = p[i];
-        let d1 = direction(q, p[(i + 1).min(p.len() - 1)]);
+        let d1 = p.get(i + 1).map_or([0.; 2], |&next| direction(q, next));
         let (normal, factor) = if i == 0 {
             ([-d1[1], d1[0]], 1.)
         } else if i == p.len() - 1 {
@@ -245,8 +249,12 @@ pub fn mesh_ranges(
             first = (first + count).min(end);
         }
         let start = first;
-        while first < end && first - start < chunk && skip(first) == 0 {
+        // The initial segment was already accepted by the preceding scan.
+        if first < end && chunk != 0 {
             first += 1;
+            while first < end && first - start < chunk && skip(first) == 0 {
+                first += 1;
+            }
         }
         (first > start).then_some(start..=first)
     })
@@ -293,6 +301,20 @@ impl Mesh {
 mod tests {
     use super::*;
     use crate::color::InkColor;
+    #[test]
+    fn mesh_ranges_preserve_visible_segments_and_batch_boundaries() {
+        let skip = |segment| if segment == 2 { 3 } else { 0 };
+        assert_eq!(
+            mesh_ranges(9, 2, Some(skip)).collect::<Vec<_>>(),
+            [0..=2, 5..=7, 7..=8]
+        );
+        assert_eq!(
+            mesh_ranges(1, 2, Some(skip)).collect::<Vec<_>>(),
+            [0..=0]
+        );
+        assert!(mesh_ranges(0, 2, Some(skip)).next().is_none());
+    }
+
     #[test]
     fn batching_ribbons_preserves_the_join_and_emits_caps_once() {
         let stroke = Stroke {
