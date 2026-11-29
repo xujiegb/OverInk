@@ -639,9 +639,8 @@ impl Screenshot {
     ) -> Option<Result<bool, String>> {
         let result = match &mut self.stage {
             Stage::Waiting(region, due) if Instant::now() >= *due => {
-                let display = displays
-                    .iter()
-                    .find(|display| Some(display.id) == window.display_id());
+                let id = window.display_id();
+                let display = displays.iter().find(|display| Some(display.id) == id);
                 let job = display
                     .ok_or_else(|| "The screenshot display is unavailable".to_owned())
                     .and_then(|display| {
@@ -1458,6 +1457,19 @@ mod tests {
         assert!(screenshot.reject_touch_drag());
         assert!(matches!(screenshot.stage, Stage::Selecting(None)));
         assert!(!screenshot.reject_touch_drag());
+        screenshot.stage = Stage::Selecting(Some(Drag {
+            pointer: Pointer::Pen(SDL_PenID(7)),
+            start: pos2(10., 10.),
+            end: pos2(20., 30.),
+        }));
+        assert!(!screenshot.reject_touch_drag());
+        assert!(matches!(
+            screenshot.stage,
+            Stage::Selecting(Some(Drag {
+                pointer: Pointer::Pen(SDL_PenID(7)),
+                ..
+            }))
+        ));
     }
 
     #[test]

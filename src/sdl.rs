@@ -116,7 +116,6 @@ enum SdlNativeAction<'a> {
 enum SdlNativeResult {
     Done,
     ModState(SDL_Keymod),
-    ScreenshotTimestamp(String),
     EventType(u32),
     Properties(SDL_PropertiesID),
     Success(bool),
@@ -219,13 +218,6 @@ impl SdlNativeResult {
         }
     }
 
-    fn screenshot_timestamp(self) -> String {
-        if let Self::ScreenshotTimestamp(stem) = self {
-            stem
-        } else {
-            "OverInk".into()
-        }
-    }
 }
 
 /// Native SDL operations are restricted to typed actions; application code
@@ -255,7 +247,7 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 } else {
                     "OverInk".into()
                 };
-                SdlNativeResult::ScreenshotTimestamp(stem)
+                SdlNativeResult::Text(Some(stem))
             }
             SdlNativeAction::RegisterUserEvent => SdlNativeResult::EventType(SDL_RegisterEvents(1)),
             SdlNativeAction::FreeAllocation(raw) => {
@@ -1190,7 +1182,9 @@ impl Drop for SystemCursor {
 
 /// Local timestamp for screenshot filenames, using SDL's platform clock.
 pub fn screenshot_file_stem() -> String {
-    sdl_native(SdlNativeAction::ScreenshotTimestamp).screenshot_timestamp()
+    sdl_native(SdlNativeAction::ScreenshotTimestamp)
+        .text()
+        .unwrap_or_else(|| "OverInk".into())
 }
 
 /// Take the next queued SDL event on the SDL-owning thread.
@@ -2683,6 +2677,7 @@ impl<F: FnOnce()> Drop for RestoreOnDrop<F> {
 
 /// One of the only legal sources for a geometry texture. The native pointer
 /// cannot outlive the borrowed Rust texture.
+#[derive(Clone, Copy)]
 pub enum GeometryTexture<'a> {
     Solid,
     Ink(&'a InkTexture),

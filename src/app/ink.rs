@@ -1742,6 +1742,7 @@ fn submit(
     let opaque = texture.is_none()
         && renderer.name == "software"
         && vertices.iter().all(|vertex| vertex.color.a == 1.);
+    let texture = texture.map_or(GeometryTexture::Solid, GeometryTexture::Ink);
     for batch in indices.chunks(GEOMETRY_BATCH) {
         if *queued + batch.len() > GEOMETRY_BATCH {
             renderer.flush()?;
@@ -1750,11 +1751,7 @@ fn submit(
         if opaque {
             renderer.geometry_opaque(vertices, batch)?;
         } else {
-            renderer.geometry(
-                texture.map_or(GeometryTexture::Solid, GeometryTexture::Ink),
-                vertices,
-                batch,
-            )?;
+            renderer.geometry(texture, vertices, batch)?;
         }
         *queued += batch.len();
     }

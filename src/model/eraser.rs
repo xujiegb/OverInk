@@ -646,6 +646,10 @@ impl Sweep {
             return None;
         }
         let points = fragment.points(source);
+        let len = points.len();
+        if len == 0 {
+            return None;
+        }
         let radius = |point| {
             if fragment.head {
                 stroke.width * 0.5
@@ -654,7 +658,7 @@ impl Sweep {
             }
         };
         let margin = stroke.max_radius() * 2. + 0.1;
-        if points.len() == 1 {
+        if len == 1 {
             let dot = points.at(0)?;
             return (segment_distance(dot, self.from, self.to) < self.radius + radius(dot))
                 .then(|| fragment.bounds.path.padded(margin));
@@ -665,7 +669,7 @@ impl Sweep {
         let mut next = 0;
         let mut block_end = 0;
         let candidates = std::iter::from_fn(move || {
-            while next < points.len() - 1 {
+            while next < len - 1 {
                 if next >= block_end
                     && !blocks.is_empty()
                     && let Some(raw) = next.checked_sub(prefix)
@@ -730,7 +734,7 @@ impl Sweep {
             {
                 Bounds::include(&mut damage, Bounds::between(previous, start));
             }
-            if index + 2 < points.len()
+            if index + 2 < len
                 && let Some(next_point) = points.at(index + 2)
             {
                 Bounds::include(&mut damage, Bounds::between(b, next_point));
@@ -741,8 +745,8 @@ impl Sweep {
             tail = (exit < 1.).then(|| a.interpolate(b, exit));
             next = index + 1;
         }
-        if tail.is_some() || next + 1 < points.len() {
-            run_end(next, points.len(), tail, None, &mut damage);
+        if tail.is_some() || next + 1 < len {
+            run_end(next, len, tail, None, &mut damage);
         }
         let marker_split = stroke.tool == Tool::Marker && kept.len() > 1;
         let damage = if !matches!(stroke.tool, Tool::Pen | Tool::Marker)
