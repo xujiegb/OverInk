@@ -11,7 +11,6 @@ use crate::{icc::ColorManager, sdl::*};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
     time::{Duration, Instant},
 };
 
@@ -258,46 +257,7 @@ struct Snapshot {
     height: u32,
     encoding: Encoding,
     bytes: Vec<u8>,
-    compressed: bool,
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-struct SnapshotOutput<'a> {
-    bytes: Vec<u8>,
-    limit: usize,
-    cancelled: &'a AtomicBool,
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-impl std::io::Write for SnapshotOutput<'_> {
-    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
-        use std::io::{Error, ErrorKind};
-        if self.cancelled.load(Ordering::Relaxed) {
-            return Err(Error::from(ErrorKind::BrokenPipe));
-        }
-        if chunk.is_empty() {
-            return Ok(0);
-        }
-        let needed = self
-            .bytes
-            .len()
-            .checked_add(chunk.len())
-            .filter(|&len| len <= self.limit)
-            .ok_or_else(|| Error::from(ErrorKind::StorageFull))?;
-        let capacity = self.bytes.capacity();
-        if needed > capacity {
-            let capacity = capacity.saturating_mul(2).max(needed).min(self.limit);
-            self.bytes
-                .try_reserve_exact(capacity - self.bytes.len())
-                .map_err(|_| Error::from(ErrorKind::OutOfMemory))?;
-        }
-        self.bytes.extend_from_slice(chunk);
-        Ok(chunk.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    blocks: Vec<usize>,
 }
 
 impl From<Image> for Snapshot {
@@ -307,51 +267,71 @@ impl From<Image> for Snapshot {
             height: image.height,
             encoding: image.encoding,
             bytes: image.rgba,
-            compressed: false,
+            blocks: Vec::new(),
         }
     }
 }
 
 impl Snapshot {
+    fn rows_per_block(&self, stride: usize) -> usize {
+        (SNAPSHOT_UPLOAD_BYTES / stride)
+            .max(1)
+            .min(self.height as usize)
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
     fn compress(image: Image, cancelled: &AtomicBool) -> Result<Option<Self>, String> {
-        use std::io::{ErrorKind, Write};
+        use flate2::{Compress, Compression, FlushCompress, Status};
         let mut snapshot = Self::from(image);
-        let output = SnapshotOutput {
-            bytes: Vec::new(),
-            // Avoid briefly holding two full-resolution images. A poorly
-            // compressible capture keeps its original bytes without swap.
-            limit: (snapshot.bytes.len() / 2).min(16 * 1024 * 1024),
-            cancelled,
-        };
-        let mut encoder = flate2::write::ZlibEncoder::new(output, flate2::Compression::fast());
-        // Check input as well as output, since a flat image may produce no
-        // compressed bytes for a long time. Interrupted would make write_all retry.
-        let packed = snapshot
-            .bytes
-            .chunks(SNAPSHOT_UPLOAD_BYTES)
-            .try_for_each(|chunk| {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Err(ErrorKind::BrokenPipe.into());
-                }
-                encoder.write_all(chunk)
-            })
-            .and_then(|()| encoder.finish());
         if cancelled.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        match packed {
-            Ok(SnapshotOutput { bytes, .. }) => {
-                snapshot.bytes = bytes;
-                snapshot.bytes.shrink_to_fit();
-                snapshot.compressed = true;
+        let stride = snapshot.width as usize * snapshot.encoding.bytes_per_pixel();
+        let block_size = snapshot.rows_per_block(stride) * stride;
+        let mut scratch = vec![0; block_size];
+        let mut compressor = Compress::new(Compression::fast(), true);
+        let mut write = 0;
+        let size = snapshot.bytes.len();
+        for start in (0..size).step_by(block_size) {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(None);
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::StorageFull | ErrorKind::OutOfMemory
-                ) => {}
-            Err(error) => return Err(error.to_string()),
+            let end = (start + block_size).min(size);
+            let len = end - start;
+            compressor.reset();
+            let status = compressor
+                .compress(
+                    &snapshot.bytes[start..end],
+                    &mut scratch[..len],
+                    FlushCompress::Finish,
+                )
+                .map_err(|error| error.to_string())?;
+            let packed = compressor.total_out() as usize;
+            // Only store compressed data when it actually saves space.
+            // Each block fits in its original slot, so compacting earlier
+            // blocks can never overwrite input that has yet to be processed.
+            let stored = if status == Status::StreamEnd && packed < len {
+                snapshot.bytes[write..write + packed].copy_from_slice(&scratch[..packed]);
+                packed
+            } else {
+                if write != start {
+                    snapshot.bytes.copy_within(start..end, write);
+                }
+                len
+            };
+            snapshot.blocks.push(stored);
+            write += stored;
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if write == size {
+            snapshot.blocks = Vec::new();
+        } else {
+            drop(compressor);
+            drop(scratch);
+            snapshot.bytes.truncate(write);
+            snapshot.bytes.shrink_to_fit();
         }
         Ok(Some(snapshot))
     }
@@ -363,7 +343,7 @@ impl Snapshot {
     ) -> Result<(), String> {
         let size = Image::byte_len(self.width, self.height, self.encoding)?;
         let convert = self.encoding == Encoding::Srgb8 && !color.is_identity();
-        if !self.compressed {
+        if self.blocks.is_empty() {
             if self.bytes.len() != size {
                 return Err("Invalid frozen desktop snapshot size".into());
             }
@@ -371,31 +351,48 @@ impl Snapshot {
                 return upload(0, &self.bytes);
             }
         }
-        let mut plain = self.bytes.as_slice();
-        let mut compressed;
-        let reader: &mut dyn Read = if self.compressed {
-            compressed = flate2::read::ZlibDecoder::new(plain);
-            &mut compressed
-        } else {
-            &mut plain
-        };
         let stride = self.width as usize * self.encoding.bytes_per_pixel();
-        let rows = (SNAPSHOT_UPLOAD_BYTES / stride)
-            .max(1)
-            .min(self.height as usize);
-        let mut buffer = vec![0; rows * stride];
+        let rows = self.rows_per_block(stride);
+        let mut buffer = vec![0; rows * stride + 1];
+        let mut decoder = flate2::Decompress::new(true);
+        let mut bytes = self.bytes.as_slice();
+        let mut blocks = self.blocks.iter();
         for first in (0..self.height as usize).step_by(rows) {
-            let count = rows.min(self.height as usize - first);
-            let chunk = &mut buffer[..count * stride];
-            reader
-                .read_exact(chunk)
-                .map_err(|error| error.to_string())?;
+            let len = rows.min(self.height as usize - first) * stride;
+            let stored = if self.blocks.is_empty() {
+                len
+            } else {
+                *blocks.next().ok_or("Missing frozen desktop block")?
+            };
+            let (data, remaining) = bytes
+                .split_at_checked(stored)
+                .ok_or("Invalid frozen desktop snapshot size")?;
+            bytes = remaining;
+            if stored == len {
+                if !convert {
+                    upload(first, data)?;
+                    continue;
+                }
+                buffer[..len].copy_from_slice(data);
+            } else {
+                decoder.reset(true);
+                let status = decoder
+                    .decompress(data, &mut buffer[..=len], flate2::FlushDecompress::Finish)
+                    .map_err(|error| error.to_string())?;
+                if status != flate2::Status::StreamEnd
+                    || decoder.total_in() != stored as u64
+                    || decoder.total_out() != len as u64
+                {
+                    return Err("Invalid frozen desktop snapshot size".into());
+                }
+            }
+            let chunk = &mut buffer[..len];
             if convert {
                 color.map_rgba8(chunk);
             }
             upload(first, chunk)?;
         }
-        if reader.read(&mut [0]).map_err(|error| error.to_string())? != 0 {
+        if !bytes.is_empty() || blocks.next().is_some() {
             return Err("Invalid frozen desktop snapshot size".into());
         }
         Ok(())
@@ -865,7 +862,7 @@ mod tests {
             bytes.copy_from_slice(pixel.as_flattened());
         }
         let snapshot = compress_snapshot(image)?;
-        assert!(snapshot.compressed);
+        assert!(!snapshot.blocks.is_empty());
         assert_eq!(snapshot.encoding, Encoding::LinearRgba16);
         assert!(snapshot.bytes.len() < SNAPSHOT_UPLOAD_BYTES);
         for _ in 0..2 {
@@ -902,7 +899,7 @@ mod tests {
         }
         let original = image.rgba.to_vec();
         let snapshot = compress_snapshot(image)?;
-        assert!(!snapshot.compressed);
+        assert!(snapshot.blocks.is_empty());
         assert_eq!(snapshot.bytes, original);
         Ok(())
     }
@@ -912,35 +909,34 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_compression_never_grows_past_its_output_budget() -> TestResult {
-        use std::io::Write;
-        let cancelled = AtomicBool::new(false);
-        let mut output = SnapshotOutput {
-            bytes: Vec::new(),
-            limit: 512,
-            cancelled: &cancelled,
-        };
-        output.write_all(&[7; 400])?;
-        output.write_all(&[8; 112])?;
-        assert!(output.write_all(&[9]).is_err());
-        assert_eq!(output.bytes.len(), 512);
-        assert!(output.bytes.capacity() <= 512);
+    fn mixed_snapshot_compacts_without_a_global_compression_limit() -> TestResult {
+        let mut image = Image::hdr_buffer(2048, 129)?;
+        let mut random = 1_u32;
+        // Two incompressible blocks and one compressible final row. The
+        // total compressed size remains above half of the original image.
+        for bytes in image.rgba[..2 * SNAPSHOT_UPLOAD_BYTES].as_chunks_mut::<4>().0 {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            *bytes = random.to_ne_bytes();
+        }
+        let original = image.rgba.to_vec();
+        let snapshot = compress_snapshot(image)?;
+        assert_eq!(snapshot.blocks.len(), 3);
+        assert_eq!(&snapshot.blocks[..2], &[SNAPSHOT_UPLOAD_BYTES; 2]);
+        assert!(snapshot.bytes.len() > original.len() / 2);
+        assert!(snapshot.bytes.len() < original.len());
+        snapshot.upload_rows(&ColorManager::default(), |first, rgba| {
+            let start = first * 2048 * 8;
+            assert_eq!(rgba, &original[start..start + rgba.len()]);
+            Ok(())
+        })?;
         Ok(())
     }
 
     #[test]
-    fn cancelled_snapshot_stops_writing_and_returns_no_frame() -> TestResult {
-        use std::io::Write;
-        let cancelled = AtomicBool::new(false);
-        let mut output = SnapshotOutput {
-            bytes: Vec::new(),
-            limit: 512,
-            cancelled: &cancelled,
-        };
-        output.write_all(&[7; 64])?;
-        cancelled.store(true, Ordering::Relaxed);
-        assert!(output.write_all(&[8; 64]).is_err());
-        assert_eq!(output.bytes, [7; 64]);
+    fn cancelled_snapshot_returns_no_frame() -> TestResult {
+        let cancelled = AtomicBool::new(true);
         assert!(Snapshot::compress(Image::hdr_buffer(1, 1)?, &cancelled)?.is_none());
         Ok(())
     }
@@ -952,12 +948,13 @@ mod tests {
             let mut encoder =
                 flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
             encoder.write_all(&[0; 17][..bytes])?;
+            let packed = encoder.finish()?;
             let snapshot = Snapshot {
                 width: 2,
                 height: 2,
                 encoding: Encoding::Srgb8,
-                compressed: true,
-                bytes: encoder.finish()?,
+                blocks: vec![packed.len()],
+                bytes: packed,
             };
             assert!(
                 snapshot
