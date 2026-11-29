@@ -2754,6 +2754,7 @@ enum RenderTarget<'a> {
 /// pointers or arbitrary memory for the renderer to access.
 enum RenderCommand<'a> {
     Clear([f32; 4]),
+    DrawBlend(SDL_BlendMode),
     ReplaceRect(&'a SDL_FRect, [f32; 4]),
     Clip(Option<&'a SDL_Rect>),
     Viewport(&'a SDL_Rect),
@@ -2820,6 +2821,7 @@ impl Renderer {
                     check(SDL_SetRenderDrawColorFloat(native, r, g, b, a))?;
                     check(SDL_RenderClear(native))
                 }
+                RenderCommand::DrawBlend(blend) => check(SDL_SetRenderDrawBlendMode(native, blend)),
                 RenderCommand::ReplaceRect(rect, [r, g, b, a]) => {
                     check(SDL_SetRenderDrawColorFloat(native, r, g, b, a))?;
                     check(SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_NONE))?;
@@ -3207,6 +3209,18 @@ impl Renderer {
             index_count,
         ))
     }
+    /// Solid software geometry whose vertices all have full opacity.
+    pub(crate) fn geometry_opaque(
+        &self,
+        vertices: &[SDL_Vertex],
+        indices: &[u32],
+    ) -> Result<(), String> {
+        self.run_command(RenderCommand::DrawBlend(SDL_BLENDMODE_NONE))?;
+        let result = self.geometry(GeometryTexture::Solid, vertices, indices);
+        let restore = self.run_command(RenderCommand::DrawBlend(SDL_BLENDMODE_BLEND));
+        result.and(restore)
+    }
+
     pub fn present(&self) -> Result<(), String> {
         self.run_command(RenderCommand::Present)
     }

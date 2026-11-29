@@ -880,10 +880,11 @@ impl InkTile {
             y: (y - self.region.y) as f32,
             ..destination
         });
-        self.ordinary
-            .as_ref()
-            .unwrap_or(&self.texture)
-            .draw(renderer, source.as_ref(), Some(&destination))
+        self.ordinary.as_ref().unwrap_or(&self.texture).draw(
+            renderer,
+            source.as_ref(),
+            Some(&destination),
+        )
     }
 }
 
@@ -1851,16 +1852,42 @@ fn submit(
     indices: &[u32],
     queued: &mut usize,
 ) -> Result<(), String> {
+    let opaque = texture.is_none()
+        && renderer.name == "software"
+        && vertices.iter().any(|vertex| vertex.color.a == 1.);
     for batch in indices.chunks(GEOMETRY_BATCH) {
         if *queued + batch.len() > GEOMETRY_BATCH {
             renderer.flush()?;
             *queued = 0;
         }
-        renderer.geometry(
-            texture.map_or(GeometryTexture::Solid, GeometryTexture::Ink),
-            vertices,
-            batch,
-        )?;
+        if opaque {
+            // SDL allocates a temporary surface for blended triangles even
+            // when every vertex is opaque. Keep triangle order and submit
+            // consecutive opaque runs with replacement instead.
+            let is_opaque = |triangle: &[u32; 3]| {
+                triangle
+                    .iter()
+                    .all(|&index| vertices[index as usize].color.a == 1.)
+            };
+            for run in batch
+                .as_chunks::<3>()
+                .0
+                .chunk_by(|a, b| is_opaque(a) == is_opaque(b))
+            {
+                let indices = run.as_flattened();
+                if is_opaque(&run[0]) {
+                    renderer.geometry_opaque(vertices, indices)?;
+                } else {
+                    renderer.geometry(GeometryTexture::Solid, vertices, indices)?;
+                }
+            }
+        } else {
+            renderer.geometry(
+                texture.map_or(GeometryTexture::Solid, GeometryTexture::Ink),
+                vertices,
+                batch,
+            )?;
+        }
         *queued += batch.len();
     }
     Ok(())
@@ -2079,6 +2106,47 @@ mod tests {
                     total.as_secs_f64() * 1000. / f64::from(FRAMES),
                     slowest.as_secs_f64() * 1000.,
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_triangle_runs_match_blended_software_geometry() -> TestResult {
+        let canvas = TestCanvas::new([180, 144])?;
+        let mut stroke = Stroke {
+            tool: Tool::Pen,
+            color: InkColor::default(),
+            width: 11.,
+            opacity: 1.,
+            pressure_curve: 1.,
+            pressure_enabled: false,
+            points: [[20.25, 30.75], [90.75, 80.5], [40.5, 70.25], [140.25, 120.5]]
+                .map(|[x, y]| Point::new(x, y, 1., [0.; 2]))
+                .to_vec(),
+        };
+        let mut vertices = Vec::new();
+        for opacity in [1., 0.5] {
+            stroke.opacity = opacity;
+            let mesh = geometry::mesh(&stroke, 0.8);
+            set_vertices(
+                &mesh,
+                &mut vertices,
+                [0.2, 0.6, 0.8],
+                opacity,
+                [1.; 2],
+                [0; 2],
+                false,
+            );
+            for background in [ORDINARY_BACKGROUND, [0.3, 0.1, 0.4, 0.7]] {
+                canvas.renderer.clear(background)?;
+                canvas
+                    .renderer
+                    .geometry(GeometryTexture::Solid, &vertices, &mesh.indices)?;
+                let expected = canvas.pixels()?;
+                canvas.renderer.clear(background)?;
+                submit(&canvas.renderer, None, &vertices, &mesh.indices, &mut 0)?;
+                assert_eq!(canvas.pixels()?, expected);
             }
         }
         Ok(())
