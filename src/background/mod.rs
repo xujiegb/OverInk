@@ -942,6 +942,31 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "4K HDR snapshot resource profiling workload"]
+    fn profile_snapshot_compaction() -> TestResult {
+        let mut image = Image::hdr_buffer(3840, 2160)?;
+        let size = image.rgba.len();
+        let mut random = 1_u32;
+        for bytes in image.rgba[..size / 2].as_chunks_mut::<4>().0 {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            *bytes = random.to_ne_bytes();
+        }
+        let start = Instant::now();
+        let snapshot = compress_snapshot(image)?;
+        println!(
+            "SNAPSHOT,{size},{},{},{:.3}",
+            snapshot.bytes.len(),
+            snapshot.bytes.capacity(),
+            start.elapsed().as_secs_f64() * 1000.,
+        );
+        assert!(snapshot.bytes.len() < size);
+        std::hint::black_box(snapshot);
+        Ok(())
+    }
+
+    #[test]
     fn cancelled_snapshot_returns_no_frame() -> TestResult {
         let cancelled = AtomicBool::new(true);
         assert!(Snapshot::compress(Image::hdr_buffer(1, 1)?, &cancelled)?.is_none());

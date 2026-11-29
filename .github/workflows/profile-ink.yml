@@ -85,6 +85,10 @@ jobs:
             --exact app::ink::tests::profile_software_ink --ignored --nocapture \
             | tee profile/timing.log
           cat profile/memory.txt
+          /usr/bin/time -v -o profile/snapshot-memory.txt "$OVERINK_PROFILE_BINARY" \
+            --exact background::tests::profile_snapshot_compaction --ignored --nocapture \
+            | tee profile/snapshot-timing.log
+          cat profile/snapshot-memory.txt
           python3 - <<'PY'
           import csv, html, pathlib
           folder = pathlib.Path("profile")
@@ -112,6 +116,46 @@ jobs:
                   svg.append(f'<text x="{x + 92}" y="{y + 25}" text-anchor="middle" font-size="16">{float(value):.3f}</text>')
           svg.append('</g></svg>')
           (folder / "heatmap.svg").write_text("\n".join(svg))
+          PY
+      - name: Sample peak process CPU and resident memory
+        run: |
+          python3 - <<'PY'
+          import csv, os, pathlib, subprocess, time
+
+          ticks = os.sysconf("SC_CLK_TCK")
+          page = os.sysconf("SC_PAGE_SIZE") // 1024
+          for name, test in [
+              ("ink", "app::ink::tests::profile_software_ink"),
+              ("snapshot", "background::tests::profile_snapshot_compaction"),
+          ]:
+              process = subprocess.Popen([
+                  os.environ["OVERINK_PROFILE_BINARY"], "--exact", test,
+                  "--ignored", "--nocapture",
+              ], stdout=subprocess.DEVNULL)
+              stat = pathlib.Path(f"/proc/{process.pid}/stat")
+              def sample():
+                  fields = stat.read_text().rsplit(")", 1)[1].split()
+                  return time.monotonic(), int(fields[11]) + int(fields[12]), int(fields[21]) * page
+
+              rows = []
+              try:
+                  start, previous, _ = sample()
+                  last = start
+                  while process.poll() is None:
+                      time.sleep(0.1)
+                      if process.poll() is not None:
+                          break
+                      now, cpu, rss = sample()
+                      rows.append((now - start, (cpu - previous) / ticks / (now - last) * 100, rss))
+                      last, previous = now, cpu
+              finally:
+                  result = process.wait()
+              if result:
+                  raise SystemExit(result)
+              with open(f"profile/{name}-resources.csv", "w") as f:
+                  csv.writer(f).writerows([["seconds", "cpu_percent_one_core", "rss_kib"], *rows])
+              if rows:
+                  print(f"{name}: peak sampled CPU {max(r[1] for r in rows):.1f}%, RSS {max(r[2] for r in rows)} KiB")
           PY
       - name: Sample CPU stacks and render flame graph
         # Timing data remains available even when a hosted kernel restricts perf.
