@@ -455,7 +455,7 @@ impl Screenshot {
     /// absent; its normal capture path still needs a visible canvas actor.
     pub fn portal_fallback_requested(&self) -> bool {
         #[cfg(target_os = "linux")]
-        if let Stage::Capturing(_, Job::Shell(job), _) = &self.stage {
+        if let Stage::Capturing(_, Job::Portal(job), _) = &self.stage {
             return job.portal_fallback_pending();
         }
         false
@@ -464,7 +464,7 @@ impl Screenshot {
     /// Called only after SDL has hidden the canvas and toolbar successfully.
     pub fn acknowledge_portal_fallback_hidden(&self) {
         #[cfg(target_os = "linux")]
-        if let Stage::Capturing(_, Job::Shell(job), _) = &self.stage {
+        if let Stage::Capturing(_, Job::Portal(job), _) = &self.stage {
             job.acknowledge_portal_fallback_hidden();
         }
     }
@@ -541,17 +541,12 @@ impl Screenshot {
 
     pub fn recover_mouse_drag(&mut self, released: bool) -> bool {
         if released
-            && matches!(
-                self.stage,
-                Stage::Selecting(Some(Drag {
-                    pointer: Pointer::Mouse(_),
-                    ..
-                }))
-            )
+            && let Stage::Selecting(Some(drag @ Drag {
+                pointer: Pointer::Mouse(_),
+                ..
+            })) = self.stage
         {
-            if let Stage::Selecting(Some(drag)) = self.stage {
-                capture_mouse(drag.pointer, false);
-            }
+            capture_mouse(drag.pointer, false);
             self.stage = Stage::Selecting(None);
             self.error = None;
             return true;
@@ -772,7 +767,7 @@ impl Screenshot {
         } else {
             default_folder(preferences)
         };
-        let suggested = folder.map(|folder| folder.join(format!("{}.png", file_stem())));
+        let suggested = folder.map(|folder| folder.join(format!("{}.png", screenshot_file_stem())));
         let location = self.replace.as_deref().or(suggested.as_deref());
         self.save_dialog |= dialog.open(dialog::DialogKind::ScreenshotFile, location);
     }
@@ -885,10 +880,6 @@ pub enum Destination {
     Replace(PathBuf),
 }
 
-fn file_stem() -> String {
-    crate::sdl::screenshot_file_stem()
-}
-
 struct CancellableWriter<'a, W> {
     writer: W,
     cancelled: &'a AtomicU8,
@@ -998,7 +989,7 @@ fn write_screenshot(
     // file, including each retry. An in-flight filesystem call may still finish.
     match destination {
         Destination::Folder(folder) => {
-            let stem = file_stem();
+            let stem = screenshot_file_stem();
             for suffix in 0.. {
                 let name = if suffix == 0 {
                     format!("{stem}.png")

@@ -15,19 +15,19 @@ use std::{
 };
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
-type PortalResult<T> = Result<Option<T>, String>;
+type PortalResult = Result<Option<Image>, String>;
 
 /// Owned full-screen Portal image conversion, transferred to the capture worker.
 #[cfg(target_os = "linux")]
 pub(crate) type ScreenshotFallback = Box<dyn FnOnce(Image) -> Result<Image, String> + Send>;
 
-pub struct SystemJob<T = Image> {
-    receiver: mpsc::Receiver<PortalResult<T>>,
+pub struct SystemJob {
+    receiver: mpsc::Receiver<PortalResult>,
     cancel: async_channel::Sender<()>,
     #[cfg(target_os = "linux")]
     portal_visibility: Option<Arc<AtomicU8>>,
 }
-impl SystemJob<Image> {
+impl SystemJob {
     pub fn screenshot(
         require_screen_target: bool,
         prepare: impl FnOnce(Image) -> Result<Image, String> + Send + 'static,
@@ -48,7 +48,7 @@ impl SystemJob<Image> {
             if cancelled.is_closed() {
                 return Ok(None);
             }
-            let values = zbus::block_on(request("Screenshot", require_screen_target, cancelled))
+            let values = zbus::block_on(request(require_screen_target, cancelled))
                 .map_err(|error| format!("Screen capture: {error}"))?;
             let Some(mut values) = values else {
                 return Ok(None);
@@ -165,7 +165,7 @@ impl SystemJob<Image> {
                     // Portal v2 has no explicit full-screen target. Accept
                     // only an image matching the known single-display desktop.
                     // Never fall back to the incomplete X11 framebuffer.
-                    let values = zbus::block_on(request("Screenshot", false, cancelled)).map_err(
+                    let values = zbus::block_on(request(false, cancelled)).map_err(
                         |error| {
                             format!(
                                 "GNOME Overlay is unavailable; screenshot portal failed: {error}. Enable OverInk Overlay (revision 6) in GNOME Wayland."
@@ -240,11 +240,10 @@ impl SystemJob<Image> {
         job.portal_visibility = Some(portal_visibility);
         Ok(job)
     }
-}
-impl<T: Send + 'static> SystemJob<T> {
+
     fn spawn(
         thread_name: &str,
-        request: impl FnOnce(&async_channel::Receiver<()>) -> PortalResult<T> + Send + 'static,
+        request: impl FnOnce(&async_channel::Receiver<()>) -> PortalResult + Send + 'static,
     ) -> Result<Self, String> {
         let (sender, receiver) = mpsc::channel();
         let (cancel, cancelled) = async_channel::bounded(1);
@@ -261,15 +260,14 @@ impl<T: Send + 'static> SystemJob<T> {
             portal_visibility: None,
         })
     }
-    pub fn poll(&self) -> Option<PortalResult<T>> {
+    pub fn poll(&self) -> Option<PortalResult> {
         match self.receiver.try_recv() {
             Ok(value) => Some(value),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(_) => Some(Err("Screenshot portal disconnected".into())),
         }
     }
-}
-impl<T> SystemJob<T> {
+
     #[cfg(target_os = "linux")]
     pub fn portal_fallback_pending(&self) -> bool {
         self.portal_visibility
@@ -288,7 +286,7 @@ impl<T> SystemJob<T> {
         self.cancel.close();
     }
 }
-impl<T> Drop for SystemJob<T> {
+impl Drop for SystemJob {
     fn drop(&mut self) {
         self.cancel();
     }
@@ -327,7 +325,6 @@ pub(crate) fn local_file(uri: &str) -> Result<PathBuf, String> {
 }
 
 async fn request(
-    method: &str,
     require_screen_target: bool,
     cancelled: &async_channel::Receiver<()>,
 ) -> Result<Option<HashMap<String, OwnedVariant>>, Box<dyn std::error::Error + Send + Sync>> {
@@ -369,18 +366,16 @@ async fn request(
         return Ok(None);
     }
     let mut options = HashMap::from([("handle_token", Variant::from(token))]);
-    if method == "Screenshot" {
-        if version >= 2 {
-            options.insert("interactive", Variant::from(false));
-        }
-        if version >= 3
-            && let Ok(targets) = screenshot.get_property::<u32>("AvailableTargets").await
-            && targets & 1 != 0
-        {
-            options.insert("target", Variant::from(1_u32));
-        } else if require_screen_target {
-            return Err("The portal cannot request the entire desktop explicitly".into());
-        }
+    if version >= 2 {
+        options.insert("interactive", Variant::from(false));
+    }
+    if version >= 3
+        && let Ok(targets) = screenshot.get_property::<u32>("AvailableTargets").await
+        && targets & 1 != 0
+    {
+        options.insert("target", Variant::from(1_u32));
+    } else if require_screen_target {
+        return Err("The portal cannot request the entire desktop explicitly".into());
     }
     // The portal's method invocation and the actual UI request are distinct
     // asynchronous operations. React to Cancel even before the method returns
@@ -388,7 +383,7 @@ async fn request(
     // delivered, then close the (pre-subscribed) request again to cover the
     // race where the backend exports the Request after the first Close.
     let arguments = ("", options);
-    let mut invoking = Box::pin(screenshot.call::<_, _, OwnedObjectPath>(method, &arguments));
+    let mut invoking = Box::pin(screenshot.call::<_, _, OwnedObjectPath>("Screenshot", &arguments));
     let handle = future::or(async { Some(invoking.as_mut().await) }, async {
         let _ = cancelled.recv().await;
         None
@@ -396,7 +391,7 @@ async fn request(
     .await;
     let Some(handle) = handle else {
         let _ = request.call_noreply("Close", &()).await;
-        // The standard portal Screenshot/PickColor method replies with an
+        // The standard portal Screenshot method replies with an
         // object path immediately; do not detach a future that might still
         // create a live chooser after the application has cancelled.
         let _ = invoking.await;
@@ -433,7 +428,7 @@ async fn request(
         return Ok(None);
     }
     if code != 0 {
-        return Err("Screen capture or color selection was denied or failed".into());
+        return Err("Screen capture was denied or failed".into());
     }
     Ok(Some(values))
 }
@@ -449,7 +444,7 @@ mod tests {
         let (_sender, receiver) = mpsc::channel();
         let (cancel, _cancelled) = async_channel::bounded(1);
         let state = Arc::new(AtomicU8::new(0));
-        let job = SystemJob::<Image> {
+        let job = SystemJob {
             receiver,
             cancel,
             portal_visibility: Some(Arc::clone(&state)),
@@ -485,7 +480,7 @@ mod tests {
         fn version(&self) -> u32 {
             2
         }
-        async fn pick_color(
+        async fn screenshot(
             &self,
             _parent: &str,
             options: HashMap<String, OwnedVariant>,
@@ -515,13 +510,9 @@ mod tests {
                 return OwnedObjectPath::try_from(path)
                     .map_err(|error| zbus::fdo::Error::Failed(error.to_string()));
             }
-            let color = OwnedVariant::try_from(zbus::Structure::from((
-                18. / 255.,
-                171. / 255.,
-                239. / 255.,
-            )))
-            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
-            let values = HashMap::from([("color", color)]);
+            let uri = OwnedVariant::try_from(Variant::from("file:///tmp/mock.png"))
+                .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
+            let values = HashMap::from([("uri", uri)]);
             // Intentionally respond before the method reply to exercise the subscription race.
             connection
                 .emit_signal(
@@ -557,12 +548,11 @@ mod tests {
                 .await
         })?;
         let timeout = Duration::from_secs(5);
-        // Keep exercising PickColor's early-response D-Bus ordering as a
-        // protocol regression, without retaining a production native color
-        // picker that can bypass our cancellable canvas-based selection.
+        // Exercise the production Screenshot request, including an early
+        // response and cancellation, without loading a real desktop image.
         let mock_job = || {
-            SystemJob::<Image>::spawn("overink-mock-portal", |cancelled| {
-                let values = zbus::block_on(request("PickColor", false, cancelled))
+            SystemJob::spawn("overink-mock-portal", |cancelled| {
+                let values = zbus::block_on(request(false, cancelled))
                     .map_err(|error| error.to_string())?;
                 values.map(|_| Image::buffer(1, 1)).transpose()
             })

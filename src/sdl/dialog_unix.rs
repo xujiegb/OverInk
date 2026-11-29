@@ -278,7 +278,7 @@ fn external(
 }
 
 /// Parse XDG user directories as data; never source the shell file.
-pub(super) fn downloads() -> Option<PathBuf> {
+pub(crate) fn downloads() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     if !home.is_absolute() {
         return None;

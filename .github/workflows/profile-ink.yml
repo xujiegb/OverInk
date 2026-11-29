@@ -9,6 +9,14 @@ on:
       - 'src/app/canvas/**'
       - 'src/geometry.rs'
       - 'src/sdl.rs'
+      - 'src/sdl/**'
+      - 'src/picker/**'
+      - 'src/background/**'
+      - 'src/app/screenshot.rs'
+      - 'src/gui.rs'
+      - 'src/keyboard/**'
+      - 'src/toolbar/**'
+      - 'src/appearance/**'
       - 'src/icc*.rs'
       - 'src/language/**'
       - 'src/appearance.rs'
@@ -64,9 +72,11 @@ jobs:
       - name: Verify rendering and core regressions
         run: |
           set -euo pipefail
-          for module in app::ink geometry icc icc_native language appearance frame_rate touch; do
+          for module in app::ink app::screenshot background::screenshot picker picker::portal sdl::dialog sdl::dialog_unix gui keyboard::unix_ime geometry icc icc_native language appearance frame_rate touch; do
             "$OVERINK_PROFILE_BINARY" "$module::tests::"
           done
+          dbus-run-session -- "$OVERINK_PROFILE_BINARY" --exact picker::portal::tests::portal_response_before_method_reply_and_cancellation --ignored
+          dbus-run-session -- "$OVERINK_PROFILE_BINARY" --exact appearance::portal::tests::portal_response_falls_back_to_legacy_settings_read --ignored
       - name: Measure frame times and memory
         run: |
           set -euo pipefail

@@ -134,11 +134,11 @@ fn try_fcitx5() -> Result<bool, String> {
         .filter(|name| !name.is_empty())
         .and_then(|name| {
             let profile = fcitx_profile_path().and_then(|path| fs::read_to_string(path).ok())?;
-            Some((name.to_owned(), profile))
+            Some((name, profile))
         });
 
     if let Some((group, profile)) = configured {
-        let methods = configured_fcitx_methods(&profile, &group);
+        let methods = configured_fcitx_methods(&profile, group);
         if methods.len() >= 2 {
             let next = next_method(&current, &methods).map_err(str::to_owned)?;
             checked_command("fcitx5-remote", &["-s", next])?;

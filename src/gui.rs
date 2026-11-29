@@ -206,9 +206,6 @@ impl Gui {
     // egui consumes the final hover position per UI frame. SDL can queue
     // hundreds of motion samples between paints; preserve clicks, wheel and
     // touch events, but replace an adjacent stale mouse position in place.
-    fn can_merge_mouse_position(&self) -> bool {
-        self.last_mouse_motion && matches!(self.raw.events.last(), Some(Event::PointerMoved(_)))
-    }
 
     /// Text annotation hit tests consume each hover boundary independently.
     /// Do not coalesce a pending menu-enter with a subsequent menu-leave
@@ -218,7 +215,7 @@ impl Gui {
     }
 
     fn queue_mouse_position(&mut self, pos: egui::Pos2) {
-        if self.can_merge_mouse_position()
+        if self.last_mouse_motion
             && let Some(Event::PointerMoved(last)) = self.raw.events.last_mut()
         {
             *last = pos;

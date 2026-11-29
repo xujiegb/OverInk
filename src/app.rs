@@ -3052,7 +3052,7 @@ fn run_inner(options: Options) -> Result<(), String> {
                         monitor.counts.toolbar_swap_time += start.elapsed();
                     }
                 }
-                tooltips.update(&toolbar, &gui, app.language, &toolbar_color);
+                tooltips.update(&toolbar, &gui, &toolbar_color);
             }
             if !follow_controller {
                 toolbar.sync_and_pump_events();

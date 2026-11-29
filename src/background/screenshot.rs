@@ -14,12 +14,10 @@ pub fn hdr_supported() -> bool {
 }
 
 pub enum Job {
-    #[cfg(target_os = "linux")]
-    Shell(crate::picker::portal::SystemJob<Image>),
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     Native(super::system::Job<Image>),
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    Portal(crate::picker::portal::SystemJob<Image>),
+    Portal(crate::picker::portal::SystemJob),
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     X11(Option<Image>),
 }
@@ -118,13 +116,7 @@ impl Job {
                         });
                         mapping.map(|(mapped, sizes)| {
                             Box::new(move |image: Image| {
-                                if !sizes.contains(&[image.width, image.height]) {
-                                    return Err(
-                                        "The portal screenshot dimensions do not match the desktop"
-                                            .into(),
-                                    );
-                                }
-                                mapped.apply(image)
+                                mapped.apply_portal(image, sizes)
                             })
                                 as crate::picker::portal::ScreenshotFallback
                         })
@@ -134,7 +126,7 @@ impl Job {
                 return crate::picker::portal::SystemJob::shell_area(
                     window, region, size, fallback,
                 )
-                .map(Self::Shell);
+                .map(Self::Portal);
             }
             if _hdr {
                 return Err("HDR capture is unavailable on this display backend".into());
@@ -231,8 +223,6 @@ impl Job {
 
     pub fn poll(&mut self) -> Option<Result<Option<Image>, String>> {
         match self {
-            #[cfg(target_os = "linux")]
-            Self::Shell(job) => job.poll(),
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             Self::Native(job) => job.poll(),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
