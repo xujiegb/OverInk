@@ -30,6 +30,33 @@ impl Encoding {
             Self::LinearRgba16 => 8,
         }
     }
+
+    fn predict<const INVERSE: bool>(self, bytes: &mut [u8]) {
+        match self {
+            Self::Srgb8 => pixel_delta::<4, INVERSE>(bytes),
+            Self::LinearRgba16 => pixel_delta::<8, INVERSE>(bytes),
+        }
+    }
+}
+
+// Bytewise subtraction is reversible for every FP16 bit pattern, including
+// negative values, NaNs and extended highlights. Each block starts at zero.
+fn pixel_delta<const N: usize, const INVERSE: bool>(bytes: &mut [u8]) {
+    let mut previous = [0_u8; N];
+    for pixel in bytes.as_chunks_mut::<N>().0 {
+        if INVERSE {
+            for (value, last) in pixel.iter_mut().zip(&mut previous) {
+                *value = value.wrapping_add(*last);
+                *last = *value;
+            }
+        } else {
+            for (value, last) in pixel.iter_mut().zip(&mut previous) {
+                let current = *value;
+                *value = current.wrapping_sub(*last);
+                *last = current;
+            }
+        }
+    }
 }
 
 pub struct Image {
@@ -298,6 +325,9 @@ impl Snapshot {
             }
             let end = (start + block_size).min(size);
             let len = end - start;
+            snapshot
+                .encoding
+                .predict::<false>(&mut snapshot.bytes[start..end]);
             compressor.reset();
             let status = compressor
                 .compress(
@@ -314,6 +344,10 @@ impl Snapshot {
                 snapshot.bytes[write..write + packed].copy_from_slice(&scratch[..packed]);
                 packed
             } else {
+                // Restore the original bytes when Deflate does not save space.
+                snapshot
+                    .encoding
+                    .predict::<true>(&mut snapshot.bytes[start..end]);
                 if write != start {
                     snapshot.bytes.copy_within(start..end, write);
                 }
@@ -388,6 +422,7 @@ impl Snapshot {
                 {
                     return Err("Invalid frozen desktop snapshot size".into());
                 }
+                self.encoding.predict::<true>(&mut buffer[..len]);
             }
             let chunk = &mut buffer[..len];
             if convert {
@@ -963,6 +998,86 @@ mod tests {
         );
         assert!(snapshot.bytes.len() < size);
         std::hint::black_box(snapshot);
+        Ok(())
+    }
+
+    #[test]
+    fn predicted_snapshots_preserve_every_byte() -> TestResult {
+        for encoding in [Encoding::Srgb8, Encoding::LinearRgba16] {
+            let bpp = encoding.bytes_per_pixel();
+            let mut image = Image::allocate(511, 513, encoding)?;
+            for (index, pixel) in image.rgba.chunks_exact_mut(bpp).enumerate() {
+                for (lane, value) in pixel.iter_mut().enumerate() {
+                    *value = (index / (lane + 1)) as u8;
+                }
+            }
+            let original = image.rgba.to_vec();
+            let snapshot = compress_snapshot(image)?;
+            assert!(!snapshot.blocks.is_empty());
+            snapshot.upload_rows(&ColorManager::default(), |first, data| {
+                let start = first * 511 * bpp;
+                assert_eq!(data, &original[start..start + data.len()]);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Compare raw Deflate and pixel predictor on identical synthetic pixels"]
+    fn profile_snapshot_predictor() -> TestResult {
+        use flate2::{Compress, Compression, FlushCompress, Status};
+        for encoding in [Encoding::Srgb8, Encoding::LinearRgba16] {
+            let bpp = encoding.bytes_per_pixel();
+            let mut original = vec![0; SNAPSHOT_UPLOAD_BYTES];
+            let mut input = vec![0; original.len()];
+            let mut output = vec![0; original.len()];
+            let mut compressor = Compress::new(Compression::fast(), true);
+            for scene in ["ui", "gradient", "noise"] {
+                let mut random = 1_u32;
+                for (i, pixel) in original.chunks_exact_mut(bpp).enumerate() {
+                    random ^= random << 13;
+                    random ^= random >> 17;
+                    random ^= random << 5;
+                    let x = i % 512;
+                    let y = i / 512;
+                    for (lane, value) in pixel.iter_mut().enumerate() {
+                        *value = match scene {
+                            "ui" => (x / 64 + y / 32 + lane * 32) as u8,
+                            "gradient" => (x / (lane + 1) + y + lane * 32) as u8,
+                            _ => random.to_ne_bytes()[lane % 4],
+                        };
+                    }
+                }
+                for predict in [false, true] {
+                    let mut elapsed = Duration::ZERO;
+                    let mut stored = 0;
+                    for _ in 0..16 {
+                        input.copy_from_slice(&original);
+                        let started = Instant::now();
+                        if predict {
+                            encoding.predict::<false>(&mut input);
+                        }
+                        compressor.reset();
+                        let status =
+                            compressor.compress(&input, &mut output, FlushCompress::Finish)?;
+                        stored = if status == Status::StreamEnd {
+                            (compressor.total_out() as usize).min(input.len())
+                        } else {
+                            input.len()
+                        };
+                        if predict && stored == input.len() {
+                            encoding.predict::<true>(&mut input);
+                        }
+                        elapsed += started.elapsed();
+                    }
+                    println!(
+                        "PREDICTOR,{encoding:?},{scene},{predict},{stored},{:.3}",
+                        elapsed.as_secs_f64() * 1000. / 16.,
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

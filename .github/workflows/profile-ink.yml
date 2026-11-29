@@ -89,6 +89,8 @@ jobs:
             --exact background::tests::profile_snapshot_compaction --ignored --nocapture \
             | tee profile/snapshot-timing.log
           cat profile/snapshot-memory.txt
+          "$OVERINK_PROFILE_BINARY" --exact background::tests::profile_snapshot_predictor \
+            --ignored --nocapture | tee profile/snapshot-predictor.log
           python3 - <<'PY'
           import csv, html, pathlib
           folder = pathlib.Path("profile")
