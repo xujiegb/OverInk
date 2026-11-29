@@ -40,7 +40,7 @@ pub struct Image {
     encoding: Encoding,
 }
 impl Image {
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
     pub fn buffer(width: u32, height: u32) -> Result<Self, String> {
         Self::allocate(width, height, Encoding::Srgb8)
     }
@@ -59,12 +59,12 @@ impl Image {
         Ok(size)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", test))]
     pub(crate) fn rgba8_len(width: u32, height: u32) -> Result<usize, String> {
         Self::byte_len(width, height, Encoding::Srgb8)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", test))]
     pub(crate) fn from_rgba8(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, String> {
         if Self::rgba8_len(width, height)? != rgba.len() {
             return Err("Invalid capture pixel buffer size".into());
@@ -77,6 +77,7 @@ impl Image {
         })
     }
 
+    #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
     fn allocate(width: u32, height: u32, encoding: Encoding) -> Result<Self, String> {
         let size = Self::byte_len(width, height, encoding)?;
         let mut rgba = Vec::new();

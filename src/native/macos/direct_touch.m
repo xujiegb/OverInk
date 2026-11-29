@@ -9,19 +9,44 @@
 
 #include <SDL3/SDL.h>
 
-static NSWindow *OverInkCocoaWindow(SDL_Window *window) {
-    if (window == NULL) {
-        return nil;
+CGContextRef overink_macos_create_rgba8_bitmap(size_t width, size_t height) CF_RETURNS_RETAINED;
+
+CGContextRef overink_macos_create_rgba8_bitmap(size_t width, size_t height) {
+    const size_t max_bytes = 256 * 1024 * 1024;
+    if (width == 0 || width > max_bytes / 4 || height == 0 || height > max_bytes / (width * 4)) {
+        return NULL;
     }
-    return (__bridge NSWindow *)SDL_GetPointerProperty(
-        SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+    __auto_type space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (space == NULL) {
+        return NULL;
+    }
+    // Core Graphics owns the pixel allocation. The caller owns the context.
+    __auto_type context = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    return context;
 }
 
-bool overink_macos_configure_metal(uint32_t window_id, intptr_t tag, bool extended) {
-    if (![NSThread isMainThread] || tag == 0) {
+static NSWindow *OverInkCocoaWindowWithProperties(SDL_PropertiesID properties) {
+    return (__bridge NSWindow *)SDL_GetPointerProperty(
+        properties, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+}
+
+static NSWindow *OverInkCocoaWindow(SDL_Window *window) {
+    return window != NULL ? OverInkCocoaWindowWithProperties(SDL_GetWindowProperties(window)) : nil;
+}
+
+static id OverInkCocoaMetalView(SDL_WindowID window_id) {
+    SDL_PropertiesID properties = SDL_GetWindowProperties(SDL_GetWindowFromID(window_id));
+    NSInteger tag = SDL_GetNumberProperty(properties, SDL_PROP_WINDOW_COCOA_METAL_VIEW_TAG_NUMBER, 0);
+    return tag != 0 ? [OverInkCocoaWindowWithProperties(properties).contentView viewWithTag:tag] : nil;
+}
+
+bool overink_macos_configure_metal(uint32_t window_id, bool extended) {
+    if (![NSThread isMainThread]) {
         return false;
     }
-    id layer = [OverInkCocoaWindow(SDL_GetWindowFromID(window_id)).contentView viewWithTag:tag].layer;
+    id layer = [OverInkCocoaMetalView(window_id) layer];
     if (![layer isKindOfClass:CAMetalLayer.class]) {
         return false;
     }
@@ -32,10 +57,9 @@ bool overink_macos_configure_metal(uint32_t window_id, intptr_t tag, bool extend
     return true;
 }
 
-void overink_macos_remove_metal_view(uint32_t window_id, intptr_t tag) {
+void overink_macos_remove_metal_view(uint32_t window_id) {
     if ([NSThread isMainThread]) {
-        [[OverInkCocoaWindow(SDL_GetWindowFromID(window_id)).contentView viewWithTag:tag]
-            removeFromSuperview];
+        [OverInkCocoaMetalView(window_id) removeFromSuperview];
     }
 }
 

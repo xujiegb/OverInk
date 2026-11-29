@@ -957,27 +957,14 @@ fn software_pen_blits(
     }) {
         return None;
     }
-    let mut mesh = Mesh::default();
     for stroke in strokes {
         for range in geometry::mesh_ranges(
             stroke.points.len(),
             STROKE_BLOCK_SEGMENTS,
             None::<fn(usize) -> usize>,
         ) {
-            mesh.update(stroke, &stroke.points, range, frame.aa, false);
-            let mut vertices = mesh.vertices.iter();
-            let first = vertices.next()?.xy;
-            let mut bounds = Bounds {
-                min: first,
-                max: first,
-            };
-            for vertex in vertices {
-                for axis in 0..2 {
-                    bounds.min[axis] = bounds.min[axis].min(vertex.xy[axis]);
-                    bounds.max[axis] = bounds.max[axis].max(vertex.xy[axis]);
-                }
-            }
-            // The mesh already includes the fringe. Leave one device pixel
+            let bounds = geometry::pen_ribbon_bounds(stroke, range, frame.aa)?;
+            // The ribbon bounds already include the fringe. Leave one device pixel
             // for SDL's integer vertex conversion and floating-point rounding.
             if let Some(area) = rounded_pixel_bounds(bounds, frame.pixels, frame.scale, 1.) {
                 coverage.include(area);
@@ -2131,6 +2118,46 @@ mod tests {
             println!(
                 "APPEND_PROFILE,{mode},{samples},{:.3}",
                 total.as_secs_f64() * 1_000_000. / samples as f64
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "software renderer coverage planning benchmark"]
+    fn profile_software_pen_plan() -> TestResult {
+        const PLANS: u32 = 160;
+        for size in [[1920, 1080], [3840, 2160]] {
+            let canvas = TestCanvas::new(size)?;
+            let mut app = app();
+            app.history
+                .append(profiled_pen_strokes(size[0] as f32 / 1920.));
+            let frame = canvas.frame();
+            let mut ink = Ink::default();
+            canvas.history(&mut ink, &mut app)?;
+            let plan = ink.plan.as_ref().ok_or("Missing software coverage plan")?;
+            let coverage = ink
+                .bounds
+                .get(&app.history)
+                .and_then(|bounds| dirty_rect(&frame, bounds))
+                .ok_or("Missing software ink bounds")?;
+            let started = Instant::now();
+            for _ in 0..PLANS {
+                let blits = software_pen_blits(
+                    &frame,
+                    &app.history,
+                    plan.key.region,
+                    coverage,
+                    &plan.tiles,
+                )
+                .ok_or("No software pen blits")?;
+                std::hint::black_box(blits);
+            }
+            println!(
+                "PLAN_PROFILE,{},{},{PLANS},{:.6}",
+                size[0],
+                size[1],
+                started.elapsed().as_secs_f64() * 1000. / f64::from(PLANS)
             );
         }
         Ok(())

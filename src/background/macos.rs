@@ -14,7 +14,7 @@ use objc2::{
 };
 use objc2_core_foundation::{CFString, CGPoint, CGRect as NativeRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGImage,
+    CGBitmapContextCreateImage, CGColorSpace, CGContext, CGDataProvider, CGImage,
     kCGColorSpaceExtendedLinearSRGB, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{NSArray, NSError};
@@ -440,45 +440,59 @@ fn copy_screenshot(
 }
 
 fn copy_sdr_screenshot(image: &CGImage) -> Result<Image, String> {
-    // SAFETY: The correctly sized RGB bitmap buffer remains valid and
-    // exclusively owned until the bitmap context is dropped.
-    unsafe {
-        let width =
-            u32::try_from(CGImage::width(Some(image))).map_err(|_| "Capture is too large")?;
-        let height =
-            u32::try_from(CGImage::height(Some(image))).map_err(|_| "Capture is too large")?;
-        let mut snapshot = Image::buffer(width, height)?;
-        let stride = usize::try_from(width)
-            .ok()
-            .and_then(|width| width.checked_mul(4))
-            .ok_or("Invalid SDR screenshot row width")?;
-        let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB))
-            .ok_or("Cannot create an sRGB screenshot color space")?;
-        // kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big is RGBA8.
-        let buffer = snapshot.rgba.as_mut_ptr().cast();
-        let context = CGBitmapContextCreate(
-            buffer,
-            width as usize,
-            height as usize,
-            8,
-            stride,
-            Some(&space),
-            0x4001,
-        )
-        .ok_or("Cannot create the SDR screenshot bitmap")?;
-        // The bitmap context stores top-to-bottom RGBA rows. The Core
-        // Graphics user-space convention already maps the image into them.
-        // Flipping the CTM here would invert the output scanlines.
-        CGContext::draw_image(
-            Some(&context),
-            NativeRect::new(
-                CGPoint::new(0., 0.),
-                CGSize::new(width as f64, height as f64),
-            ),
-            Some(image),
-        );
-        Ok(snapshot)
+    const BITMAP_BAND_BYTES: usize = 8 * 1024 * 1024;
+    copy_sdr_in_bands(image, BITMAP_BAND_BYTES)
+}
+
+fn copy_sdr_in_bands(image: &CGImage, band_bytes: usize) -> Result<Image, String> {
+    let width = u32::try_from(CGImage::width(Some(image))).map_err(|_| "Capture is too large")?;
+    let height = u32::try_from(CGImage::height(Some(image))).map_err(|_| "Capture is too large")?;
+    let size = Image::rgba8_len(width, height)?;
+    let stride = size / height as usize;
+    let band_rows = (band_bytes / stride).max(1);
+    if height as usize <= band_rows {
+        return Image::from_rgba8(width, height, draw_sdr_band(image, width, height)?);
     }
+
+    // Bound temporary native storage while assembling large screenshots.
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(size)
+        .map_err(|error| error.to_string())?;
+    for top in (0..height).step_by(band_rows) {
+        // The multi-band branch guarantees band_rows is smaller than height.
+        let rows = (band_rows as u32).min(height - top);
+        let rect = NativeRect::new(
+            CGPoint::new(0., f64::from(top)),
+            CGSize::new(f64::from(width), f64::from(rows)),
+        );
+        let band = CGImage::with_image_in_rect(Some(image), rect)
+            .ok_or("Cannot crop the SDR screenshot band")?;
+        rgba.extend(draw_sdr_band(&band, width, rows)?);
+    }
+    Image::from_rgba8(width, height, rgba)
+}
+
+fn draw_sdr_band(image: &CGImage, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let context =
+        crate::native::macos::overink_macos_create_rgba8_bitmap(width as usize, height as usize)
+            .ok_or("Cannot create the SDR screenshot bitmap")?;
+    let rect = NativeRect::new(
+        CGPoint::new(0., 0.),
+        CGSize::new(f64::from(width), f64::from(height)),
+    );
+    CGContext::clear_rect(Some(&context), rect);
+    // Core Graphics maps the image to top-to-bottom RGBA storage already.
+    CGContext::draw_image(Some(&context), rect, Some(image));
+    let bitmap = CGBitmapContextCreateImage(Some(&context))
+        .ok_or("Cannot create the SDR screenshot image")?;
+    drop(context);
+    let provider =
+        CGImage::data_provider(Some(&bitmap)).ok_or("The SDR screenshot has no pixel data")?;
+    let data = CGDataProvider::data(Some(&provider)).ok_or("Cannot read the SDR screenshot")?;
+    if data.len() != Image::rgba8_len(width, height)? {
+        return Err("Invalid SDR screenshot band size".into());
+    }
+    Ok(data.to_vec())
 }
 
 fn sdr_capture(bounds: [i32; 4], cancelled: &AtomicBool) -> CaptureResult {
@@ -522,11 +536,12 @@ mod tests {
         use objc2_app_kit::NSBitmapImageRep;
         use objc2_foundation::NSData;
 
-        // Make a two-row source independently of the bitmap conversion.
-        let pixels = [255, 0, 0, 255, 0, 0, 255, 255_u8];
+        // The translucent middle row also checks premultiplication.
+        let pixels = [255, 0, 0, 255, 255, 0, 0, 128, 0, 0, 255, 255_u8];
+        let expected = [255, 0, 0, 255, 128, 0, 0, 128, 0, 0, 255, 255];
         let mut png = Vec::new();
         PngEncoder::new(&mut png)
-            .write_image(&pixels, 1, 2, image::ExtendedColorType::Rgba8)
+            .write_image(&pixels, 1, 3, image::ExtendedColorType::Rgba8)
             .map_err(|error| error.to_string())?;
         autoreleasepool(|_| {
             let data = NSData::with_bytes(&png);
@@ -534,9 +549,10 @@ mod tests {
                 NSBitmapImageRep::imageRepWithData(&data).ok_or("Cannot decode the test bitmap")?;
             let source = bitmap.CGImage().ok_or("Cannot create the test CGImage")?;
             let actual = copy_sdr_screenshot(&source)?;
+            assert_eq!(copy_sdr_in_bands(&source, 8)?.rgba, expected);
             assert_eq!(
-                actual.rgba, pixels,
-                "SDR screenshot must not flip vertically"
+                actual.rgba, expected,
+                "SDR screenshot must preserve scanline order and premultiplication"
             );
             Ok(())
         })

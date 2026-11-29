@@ -445,12 +445,6 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                     WindowNumberQuery::DisplayId => {
                         SDL_GetDisplayForWindow(window.raw.as_ptr()).0 as i64
                     }
-                    #[cfg(target_os = "macos")]
-                    WindowNumberQuery::CocoaMetalViewTag => SDL_GetNumberProperty(
-                        SDL_GetWindowProperties(window.raw.as_ptr()),
-                        SDL_PROP_WINDOW_COCOA_METAL_VIEW_TAG_NUMBER,
-                        0,
-                    ),
                     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     WindowNumberQuery::X11Window => SDL_GetNumberProperty(
                         SDL_GetWindowProperties(window.raw.as_ptr()),
@@ -1351,8 +1345,6 @@ enum WindowBooleanQuery<'a> {
 /// Numeric SDL property reads must use one of these known keys.
 enum WindowNumberQuery {
     DisplayId,
-    #[cfg(target_os = "macos")]
-    CocoaMetalViewTag,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     X11Window,
 }
@@ -2084,15 +2076,6 @@ impl Window {
     #[cfg(target_os = "windows")]
     pub fn win32_hwnd(&self) -> Option<NativeWindowHandle<'_>> {
         self.native_pointer_property(NativeWindowProperty::Win32Hwnd)
-    }
-
-    /// Read the Cocoa Metal view tag without exposing the SDL property handle.
-    #[cfg(target_os = "macos")]
-    pub fn cocoa_metal_view_tag(&self) -> Option<isize> {
-        let tag = self.query_number(WindowNumberQuery::CocoaMetalViewTag);
-        (tag != 0)
-            .then_some(tag)
-            .and_then(|tag| tag.try_into().ok())
     }
 
     /// Borrow the Wayland wl_surface from SDL for the lifetime of this window.
