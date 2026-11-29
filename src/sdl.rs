@@ -92,12 +92,6 @@ enum SdlNativeAction<'a> {
     TextureModulation(&'a OwnedTexture, [f32; 3], f32),
     TextureUpload(&'a OwnedTexture, Option<&'a SDL_Rect>, &'a [u8], i32),
     RendererColorProperty(&'a Renderer, RendererPropertyQuery),
-    RenderOwnedTexture(
-        &'a Renderer,
-        OwnedTextureRef<'a>,
-        Option<&'a SDL_FRect>,
-        Option<&'a SDL_FRect>,
-    ),
     ClipboardRead,
     ReadError,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -339,19 +333,6 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                     (false, 1.)
                 };
                 SdlNativeResult::ColorProperty(values)
-            }
-            SdlNativeAction::RenderOwnedTexture(renderer, texture, source, destination) => {
-                let success = if let Some(raw) = renderer.raw {
-                    SDL_RenderTexture(
-                        raw.as_ptr(),
-                        texture.raw().as_ptr(),
-                        source.map_or(ptr::null(), |rect| rect),
-                        destination.map_or(ptr::null(), |rect| rect),
-                    )
-                } else {
-                    false
-                };
-                SdlNativeResult::Success(success)
             }
             SdlNativeAction::ClipboardRead => {
                 // SDL owns the returned allocation until the RAII guard drops.
@@ -2337,7 +2318,7 @@ impl OwnedTexture {
         unsafe {
             let raw = SDL_CreateTexture(renderer.as_ptr(), format, access, width, height);
             let texture = Self(NonNull::new(raw).ok_or_else(error)?);
-            texture.set_blend(blend)?;
+            check(SDL_SetTextureBlendMode(raw, blend))?;
             check(SDL_SetTextureScaleMode(raw, scale))?;
             Ok(texture)
         }
@@ -2444,7 +2425,7 @@ impl InkTexture {
         source: Option<&SDL_FRect>,
         destination: Option<&SDL_FRect>,
     ) -> Result<(), String> {
-        renderer.draw_owned_texture(OwnedTextureRef::Ink(self), source, destination)
+        renderer.run_command(RenderCommand::DrawTexture(&self.raw, source, destination))
     }
 }
 
@@ -2522,7 +2503,7 @@ impl SnapshotTexture {
             ))?;
             let raw = SDL_CreateTextureWithProperties(renderer.as_ptr(), props.id());
             let texture = OwnedTexture(NonNull::new(raw).ok_or_else(error)?);
-            texture.set_blend(SDL_BLENDMODE_NONE)?;
+            check(SDL_SetTextureBlendMode(raw, SDL_BLENDMODE_NONE))?;
             check(SDL_SetTextureScaleMode(raw, SDL_SCALEMODE_LINEAR))?;
             Ok(Self {
                 raw: texture,
@@ -2565,7 +2546,7 @@ impl SnapshotTexture {
 
     pub fn draw(&self, renderer: &Renderer, destination: &SDL_FRect) -> Result<(), String> {
         let draw = || {
-            renderer.draw_owned_texture(OwnedTextureRef::Snapshot(self), None, Some(destination))
+            renderer.run_command(RenderCommand::DrawTexture(&self.raw, None, Some(destination)))
         };
         if !self.linear {
             return draw();
@@ -2714,21 +2695,6 @@ impl GeometryTexture<'_> {
     }
 }
 
-/// A borrow of a live, adapter-owned texture, not an arbitrary SDL handle.
-enum OwnedTextureRef<'a> {
-    Ink(&'a InkTexture),
-    Snapshot(&'a SnapshotTexture),
-}
-
-impl OwnedTextureRef<'_> {
-    fn raw(&self) -> NonNull<SDL_Texture> {
-        match self {
-            Self::Ink(texture) => texture.raw.0,
-            Self::Snapshot(texture) => texture.raw.0,
-        }
-    }
-}
-
 /// Query only the renderer color-space information that callers need.
 enum RendererPropertyQuery {
     HdrState,
@@ -2756,6 +2722,7 @@ enum RenderCommand<'a> {
     SetColorScale(f32),
     ReadTarget(&'a mut Option<NonNull<SDL_Texture>>),
     SetTarget(RenderTarget<'a>),
+    DrawTexture(&'a OwnedTexture, Option<&'a SDL_FRect>, Option<&'a SDL_FRect>),
     Geometry(GeometryTexture<'a>, &'a [SDL_Vertex], &'a [u32], i32, i32),
     Flush,
     Present,
@@ -2773,28 +2740,6 @@ impl Renderer {
     /// HDR uses both fields from the same property handle.
     fn query_color_property(&self, query: RendererPropertyQuery) -> (bool, f32) {
         sdl_native(SdlNativeAction::RendererColorProperty(self, query)).color_property()
-    }
-
-    /// Render an adapter-owned texture. The enum keeps the native pointer
-    /// tied to an active Rust borrow, including across color-scale callbacks.
-    fn draw_owned_texture(
-        &self,
-        texture: OwnedTextureRef<'_>,
-        source: Option<&SDL_FRect>,
-        destination: Option<&SDL_FRect>,
-    ) -> Result<(), String> {
-        if self.raw.is_none() {
-            return Err("Renderer has been destroyed".into());
-        }
-        check(
-            sdl_native(SdlNativeAction::RenderOwnedTexture(
-                self,
-                texture,
-                source,
-                destination,
-            ))
-            .succeeded(),
-        )
     }
 
     /// The only FFI dispatch for ordinary clear, clip, scale, flush and
@@ -2848,6 +2793,14 @@ impl Renderer {
                         }
                     };
                     check(SDL_SetRenderTarget(native, raw))
+                }
+                RenderCommand::DrawTexture(texture, source, destination) => {
+                    check(SDL_RenderTexture(
+                        native,
+                        texture.0.as_ptr(),
+                        source.map_or(ptr::null(), |rect| rect),
+                        destination.map_or(ptr::null(), |rect| rect),
+                    ))
                 }
                 RenderCommand::Geometry(texture, vertices, indices, vertex_count, index_count) => {
                     check(SDL_RenderGeometry(
