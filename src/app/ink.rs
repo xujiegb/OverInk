@@ -34,6 +34,8 @@ pub(super) const MAX_EXTENDED_INK_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
 // Cheap documents should not reserve a large render target for a few strokes.
 // Small SDR targets still benefit from incremental painting immediately.
 const MAX_EAGER_SDR_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ORDINARY_CACHE_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_COMPOSITION_BYTES: usize = 32 * 1024 * 1024;
 const CACHE_STROKES: usize = 64;
 const CACHE_POINTS: usize = 8192;
 const SOFTWARE_REPLAY_POINTS: usize = 16_384;
@@ -215,6 +217,7 @@ struct LayerRevision {
 struct InkTile {
     texture: Texture,
     ordinary: Option<Texture>,
+    ordinary_unavailable: bool,
     region: SDL_Rect,
     fresh: bool,
 }
@@ -334,7 +337,7 @@ pub(super) struct Ink {
     live: LiveRibbon,
     activity: ReplayActivity,
     bounds: InkBounds,
-    window_rgb8: Option<bool>,
+    window_output: Option<SoftwareOutput>,
 }
 
 impl Ink {
@@ -345,7 +348,7 @@ impl Ink {
         self.activity = ReplayActivity::default();
         self.bounds = InkBounds::default();
         self.painter.software_replay = None;
-        self.window_rgb8 = None;
+        self.window_output = None;
     }
 
     pub fn release_idle_layer(&mut self, now: Instant) -> Option<Instant> {
@@ -377,6 +380,10 @@ impl Ink {
 
     pub(super) fn cached_bytes(&self) -> usize {
         self.layer.as_ref().map_or(0, CommittedLayer::bytes)
+    }
+
+    pub(super) fn base_cached_bytes(&self) -> usize {
+        self.layer.as_ref().map_or(0, CommittedLayer::base_bytes)
     }
 
     pub(super) fn clear_color(app: &App) -> [f32; 4] {
@@ -684,15 +691,21 @@ impl Ink {
             return self.painter.history(frame, app, 0, None, 1.);
         }
         self.painter.software_replay = None;
-        // Only disjoint SDR tiles on byte-precision targets can use copies.
-        let copy = software
-            && frame.base != InkBase::Other
-            && (frame.clip.is_some()
-                || *self
-                    .window_rgb8
-                    .get_or_insert_with(|| renderer.software_output_is_rgb8()));
-        let ordinary = copy && frame.base == InkBase::Ordinary;
-        let blend = if copy && frame.base == InkBase::Transparent {
+        // A black background contributes no RGB. RGBX targets can copy
+        // premultiplied pixels directly even in ordinary drawing mode.
+        let output = if !software || frame.base == InkBase::Other {
+            SoftwareOutput::Other
+        } else if frame.clip.is_some() {
+            SoftwareOutput::Rgba
+        } else {
+            *self
+                .window_output
+                .get_or_insert_with(|| renderer.software_output())
+        };
+        let ordinary = output == SoftwareOutput::Rgba && frame.base == InkBase::Ordinary;
+        let blend = if output == SoftwareOutput::Rgb
+            || output == SoftwareOutput::Rgba && frame.base == InkBase::Transparent
+        {
             SDL_BLENDMODE_NONE
         } else {
             SDL_BLENDMODE_BLEND_PREMULTIPLIED
@@ -718,6 +731,7 @@ impl Ink {
         if layer.ordinary != ordinary {
             for tile in &mut layer.tiles {
                 tile.ordinary = None;
+                tile.ordinary_unavailable = false;
             }
             layer.ordinary = ordinary;
         }
@@ -750,7 +764,8 @@ impl Ink {
         layer.count = count;
         layer.append = append;
         layer.erase = erase;
-        if rebuild || layout_changed || damage.is_some() || first < count {
+        let updating = rebuild || layout_changed || damage.is_some() || first < count;
+        if updating {
             let mut changed = damage;
             if !rebuild && first < count {
                 let bounds = app.history.stroke_bounds();
@@ -788,9 +803,9 @@ impl Ink {
                             white,
                         )
                     })?;
-                    if let Some(texture) = &tile.ordinary {
-                        tile.composite_ordinary(renderer, texture)?;
-                    }
+                    // Reuse the canonical texture while editing. Do not
+                    // reblend the whole tile for every small dirty rectangle.
+                    tile.ordinary = None;
                     tile.fresh = false;
                     Ok(())
                 });
@@ -816,6 +831,28 @@ impl Ink {
         } else {
             full
         };
+        // Keep the existing local-composition eligibility and cap the
+        // optional copies independently. Large RGBA tiles fall back to blending.
+        let mut ordinary_budget = 0;
+        if ordinary {
+            let base = layer.base_bytes();
+            let composition = layer_bytes(frame.pixels, format).saturating_add(base);
+            let limit = if composition <= MAX_COMPOSITION_BYTES {
+                MAX_ORDINARY_CACHE_BYTES.min(MAX_COMPOSITION_BYTES - composition)
+            } else {
+                MAX_ORDINARY_CACHE_BYTES
+            };
+            let mut used = layer.bytes() - base;
+            if used > limit {
+                for tile in &mut layer.tiles {
+                    tile.ordinary = None;
+                }
+                used = 0;
+            }
+            if !updating && !app.has_contacts() && app.input.pending_erasures.is_empty() {
+                ordinary_budget = limit - used;
+            }
+        }
         let white_scale = revision_white_scale(layer);
         renderer.with_pixel_scale_and_clip(frame.scale, frame.clip.as_ref(), || {
             renderer.with_color_scale(white_scale, || {
@@ -831,8 +868,8 @@ impl Ink {
                         area.map(|area| (tile, area))
                     })
                     .try_for_each(|(tile, area)| {
-                        if ordinary {
-                            tile.prepare_ordinary(renderer)?;
+                        if ordinary_budget != 0 {
+                            tile.prepare_ordinary(renderer, &mut ordinary_budget)?;
                         }
                         tile.draw(renderer, area)
                     })
@@ -852,17 +889,23 @@ impl InkTile {
         })
     }
 
-    fn prepare_ordinary(&mut self, renderer: &Renderer) -> Result<(), String> {
-        if self.ordinary.is_none()
-            && let Ok(texture) = Texture::new(
-                renderer,
-                self.texture.dimensions(),
-                SDL_TEXTUREACCESS_TARGET,
-                SDL_BLENDMODE_NONE,
-            )
-        {
-            self.composite_ordinary(renderer, &texture)?;
-            self.ordinary = Some(texture);
+    fn prepare_ordinary(&mut self, renderer: &Renderer, budget: &mut usize) -> Result<(), String> {
+        let bytes = layer_bytes(self.texture.dimensions(), SDL_PIXELFORMAT_RGBA32);
+        if self.ordinary.is_some() || self.ordinary_unavailable || bytes > *budget {
+            return Ok(());
+        }
+        match Texture::new(
+            renderer,
+            self.texture.dimensions(),
+            SDL_TEXTUREACCESS_TARGET,
+            SDL_BLENDMODE_NONE,
+        ) {
+            Ok(texture) => {
+                self.composite_ordinary(renderer, &texture)?;
+                self.ordinary = Some(texture);
+                *budget -= bytes;
+            }
+            Err(_) => self.ordinary_unavailable = true,
         }
         Ok(())
     }
@@ -909,6 +952,7 @@ impl CommittedLayer {
                 Ok(InkTile {
                     texture,
                     ordinary: None,
+                    ordinary_unavailable: false,
                     region,
                     fresh: true,
                 })
@@ -917,14 +961,21 @@ impl CommittedLayer {
         Ok(())
     }
 
-    fn bytes(&self) -> usize {
+    fn base_bytes(&self) -> usize {
         self.tiles
             .iter()
-            .map(|tile| {
-                layer_bytes([tile.region.w, tile.region.h], self.format)
-                    * (1 + usize::from(tile.ordinary.is_some()))
-            })
+            .map(|tile| layer_bytes([tile.region.w, tile.region.h], self.format))
             .sum()
+    }
+
+    fn bytes(&self) -> usize {
+        self.base_bytes()
+            + self
+                .tiles
+                .iter()
+                .filter(|tile| tile.ordinary.is_some())
+                .map(|tile| layer_bytes([tile.region.w, tile.region.h], self.format))
+                .sum::<usize>()
     }
 }
 
@@ -1852,35 +1903,18 @@ fn submit(
     indices: &[u32],
     queued: &mut usize,
 ) -> Result<(), String> {
+    // Never split antialiased ribbons into many tiny SDL submissions.
+    // Only a wholly opaque, untextured mesh can skip source-over.
     let opaque = texture.is_none()
         && renderer.name == "software"
-        && vertices.iter().any(|vertex| vertex.color.a == 1.);
+        && vertices.iter().all(|vertex| vertex.color.a == 1.);
     for batch in indices.chunks(GEOMETRY_BATCH) {
         if *queued + batch.len() > GEOMETRY_BATCH {
             renderer.flush()?;
             *queued = 0;
         }
         if opaque {
-            // SDL allocates a temporary surface for blended triangles even
-            // when every vertex is opaque. Keep triangle order and submit
-            // consecutive opaque runs with replacement instead.
-            let is_opaque = |triangle: &[u32; 3]| {
-                triangle
-                    .iter()
-                    .all(|&index| vertices[index as usize].color.a == 1.)
-            };
-            for run in batch
-                .as_chunks::<3>()
-                .0
-                .chunk_by(|a, b| is_opaque(a) == is_opaque(b))
-            {
-                let indices = run.as_flattened();
-                if is_opaque(&run[0]) {
-                    renderer.geometry_opaque(vertices, indices)?;
-                } else {
-                    renderer.geometry(GeometryTexture::Solid, vertices, indices)?;
-                }
-            }
+            renderer.geometry_opaque(vertices, batch)?;
         } else {
             renderer.geometry(
                 texture.map_or(GeometryTexture::Solid, GeometryTexture::Ink),
@@ -2069,7 +2103,8 @@ mod tests {
                 let mut ink = Ink::default();
                 let mut total = Duration::ZERO;
                 let mut slowest = Duration::ZERO;
-                for i in 0..=FRAMES {
+                // Warm both the canonical layer and bounded idle copies.
+                for i in 0..FRAMES + 2 {
                     let started = Instant::now();
                     canvas.renderer.clear(background)?;
                     ink.painter.queued = 0;
@@ -2086,12 +2121,12 @@ mod tests {
                         _ => ink.paint_laser(
                             &frame,
                             &app,
-                            now + Duration::from_millis(u64::from(i) * 8),
+                            now + Duration::from_millis(u64::from(i.saturating_sub(1)) * 8),
                         )?,
                     }
                     canvas.renderer.present()?;
-                    // Exclude the first frame (resource and index warmup).
-                    if i != 0 {
+                    // Exclude the two resource and index warmup frames.
+                    if i >= 2 {
                         let elapsed = started.elapsed();
                         total += elapsed;
                         slowest = slowest.max(elapsed);
@@ -2112,7 +2147,7 @@ mod tests {
     }
 
     #[test]
-    fn opaque_triangle_runs_match_blended_software_geometry() -> TestResult {
+    fn opaque_mesh_matches_blended_software_geometry() -> TestResult {
         let canvas = TestCanvas::new([180, 144])?;
         let mut stroke = Stroke {
             tool: Tool::Pen,
@@ -2131,9 +2166,9 @@ mod tests {
             .to_vec(),
         };
         let mut vertices = Vec::new();
-        for opacity in [1., 0.5] {
+        for (opacity, aa) in [(1., 0.), (1., 0.8), (0.5, 0.8)] {
             stroke.opacity = opacity;
-            let mesh = geometry::mesh(&stroke, 0.8);
+            let mesh = geometry::mesh(&stroke, aa);
             set_vertices(
                 &mesh,
                 &mut vertices,
@@ -2488,6 +2523,7 @@ mod tests {
                     InkTile {
                         texture,
                         ordinary: None,
+                        ordinary_unavailable: false,
                         region,
                         fresh: false,
                     }
@@ -2591,15 +2627,16 @@ mod tests {
                 SDL_BLENDMODE_BLEND_PREMULTIPLIED
             };
             assert_eq!(ink.layer.as_ref().map(|layer| layer.blend), Some(blend));
+            assert!(canvas.pixels()? == expected, "Cached pixels over {clear:?}");
+            canvas.renderer.clear(clear)?;
+            ink.committed(&copy, &mut app)?;
+            assert_eq!(canvas.pixels()?, expected);
             let layer = ink.layer.as_ref().ok_or("Missing ink cache")?;
             assert_eq!(
                 layer.tiles.iter().any(|tile| tile.ordinary.is_some()),
                 copy.base == InkBase::Ordinary
             );
-            assert!(canvas.pixels()? == expected, "Cached pixels over {clear:?}");
-            canvas.renderer.clear(clear)?;
-            ink.committed(&copy, &mut app)?;
-            assert_eq!(canvas.pixels()?, expected);
+            assert!(layer.bytes() - layer.base_bytes() <= MAX_ORDINARY_CACHE_BYTES);
         }
         Ok(())
     }
@@ -2697,6 +2734,7 @@ mod tests {
                 InkTile {
                     texture,
                     ordinary: None,
+                    ordinary_unavailable: false,
                     region,
                     fresh: false,
                 }

@@ -280,12 +280,13 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 SdlNativeResult::Done
             }
             SdlNativeAction::DestroyWindow(id, window) => {
-                if SDL_GetWindowFromID(id) == window.as_ptr() {
+                let native = window.as_ptr();
+                if SDL_GetWindowFromID(id) == native {
                     #[cfg(target_os = "macos")]
                     if crate::native::macos::overink_macos_destroy_overlay(id.0) {
                         return SdlNativeResult::Done;
                     }
-                    SDL_DestroyWindow(window.as_ptr());
+                    SDL_DestroyWindow(native);
                 }
                 SdlNativeResult::Done
             }
@@ -427,19 +428,18 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 )))
             }
             SdlNativeAction::WindowNumber(window, query) => {
+                let native = window.raw.as_ptr();
                 let value = match query {
-                    WindowNumberQuery::DisplayId => {
-                        SDL_GetDisplayForWindow(window.raw.as_ptr()).0 as i64
-                    }
+                    WindowNumberQuery::DisplayId => SDL_GetDisplayForWindow(native).0 as i64,
                     #[cfg(target_os = "macos")]
                     WindowNumberQuery::CocoaMetalViewTag => SDL_GetNumberProperty(
-                        SDL_GetWindowProperties(window.raw.as_ptr()),
+                        SDL_GetWindowProperties(native),
                         SDL_PROP_WINDOW_COCOA_METAL_VIEW_TAG_NUMBER,
                         0,
                     ),
                     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     WindowNumberQuery::X11Window => SDL_GetNumberProperty(
-                        SDL_GetWindowProperties(window.raw.as_ptr()),
+                        SDL_GetWindowProperties(native),
                         SDL_PROP_WINDOW_X11_WINDOW_NUMBER,
                         0,
                     ),
@@ -447,18 +447,15 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 SdlNativeResult::Number(value)
             }
             SdlNativeAction::WindowFloat(window, query) => {
+                let native = window.raw.as_ptr();
                 let value = match query {
                     WindowFloatQuery::SdrWhiteLevel => SDL_GetFloatProperty(
-                        SDL_GetWindowProperties(window.raw.as_ptr()),
+                        SDL_GetWindowProperties(native),
                         SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT,
                         1.,
                     ),
-                    WindowFloatQuery::DisplayScale => {
-                        SDL_GetWindowDisplayScale(window.raw.as_ptr())
-                    }
-                    WindowFloatQuery::PixelDensity => {
-                        SDL_GetWindowPixelDensity(window.raw.as_ptr())
-                    }
+                    WindowFloatQuery::DisplayScale => SDL_GetWindowDisplayScale(native),
+                    WindowFloatQuery::PixelDensity => SDL_GetWindowPixelDensity(native),
                 };
                 SdlNativeResult::Float(value)
             }
@@ -1701,8 +1698,9 @@ impl Window {
                     let id = SDL_WindowID(id);
                     let raw = Self::lookup_created(id)?;
                     // SDL infers the flag from Cocoa's nonactivating panel style.
-                    SDL_SetWindowBordered(raw.as_ptr(), false);
-                    SDL_SetWindowTitle(raw.as_ptr(), title.as_ptr());
+                    let native = raw.as_ptr();
+                    SDL_SetWindowBordered(native, false);
+                    SDL_SetWindowTitle(native, title.as_ptr());
                     return Ok(Self {
                         raw,
                         id,
@@ -2768,6 +2766,13 @@ enum RenderCommand<'a> {
     Present,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SoftwareOutput {
+    Other,
+    Rgb,
+    Rgba,
+}
+
 pub struct Renderer {
     // Only the SDL adapter may create, use or destroy this native handle.
     // Callers draw through checked, borrowed APIs rather than raw pointers.
@@ -3009,27 +3014,24 @@ impl Renderer {
 
     /// Probe one pixel on the software target to verify its channel precision.
     /// The display mode's pixel format can differ from the window's surface.
-    pub fn software_output_is_rgb8(&self) -> bool {
+    pub(crate) fn software_output(&self) -> SoftwareOutput {
         let pixel = SDL_Rect {
             x: 0,
             y: 0,
             w: 1,
             h: 1,
         };
-        self.read_surface(Some(&pixel)).is_ok_and(|surface| {
-            let format: SDL_PixelFormat = surface.pixel_format().into();
-            matches!(
-                format,
-                SDL_PIXELFORMAT_XRGB8888
-                    | SDL_PIXELFORMAT_RGBX8888
-                    | SDL_PIXELFORMAT_XBGR8888
-                    | SDL_PIXELFORMAT_BGRX8888
-                    | SDL_PIXELFORMAT_ARGB8888
-                    | SDL_PIXELFORMAT_RGBA8888
-                    | SDL_PIXELFORMAT_ABGR8888
-                    | SDL_PIXELFORMAT_BGRA8888
-            )
-        })
+        self.read_surface(Some(&pixel))
+            .map_or(SoftwareOutput::Other, |surface| {
+                let format: SDL_PixelFormat = surface.pixel_format().into();
+                match format {
+                    SDL_PIXELFORMAT_XRGB8888 | SDL_PIXELFORMAT_RGBX8888
+                    | SDL_PIXELFORMAT_XBGR8888 | SDL_PIXELFORMAT_BGRX8888 => SoftwareOutput::Rgb,
+                    SDL_PIXELFORMAT_ARGB8888 | SDL_PIXELFORMAT_RGBA8888
+                    | SDL_PIXELFORMAT_ABGR8888 | SDL_PIXELFORMAT_BGRA8888 => SoftwareOutput::Rgba,
+                    _ => SoftwareOutput::Other,
+                }
+            })
     }
 
     pub fn hdr(&self) -> (bool, f32) {
