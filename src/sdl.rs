@@ -47,8 +47,14 @@ pub struct NativeWindowHandle<'a> {
 impl NativeWindowHandle<'_> {
     /// Keep the non-null identity and the SDL window borrow tied together
     /// across all supported native backends.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn as_non_null(&self) -> NonNull<c_void> {
         self.raw
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn as_hwnd(&self) -> windows::Win32::Foundation::HWND {
+        windows::Win32::Foundation::HWND(self.raw.as_ptr())
     }
 }
 
@@ -61,21 +67,6 @@ enum NativeWindowProperty {
     WaylandSurface,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     WaylandDisplay,
-}
-
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
-impl NativeWindowProperty {
-    fn key(&self) -> Option<NonNull<std::ffi::c_char>> {
-        let key = match self {
-            #[cfg(target_os = "windows")]
-            Self::Win32Hwnd => SDL_PROP_WINDOW_WIN32_HWND_POINTER,
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            Self::WaylandSurface => SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER,
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            Self::WaylandDisplay => SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
-        };
-        NonNull::new(key.cast_mut())
-    }
 }
 
 /// A native buffer returned by an SDL API that explicitly transfers
@@ -93,13 +84,11 @@ enum SdlNativeAction<'a> {
     RegisterUserEvent,
     FreeAllocation(NonNull<c_void>),
     CreateProperties,
-    DestroyProperties(SDL_PropertiesID),
-    DestroySurface(NonNull<SDL_Surface>),
     DestroyTexture(NonNull<SDL_Texture>),
     DestroyRenderer(NonNull<SDL_Renderer>),
     DestroyWindow(SDL_WindowID, NonNull<SDL_Window>),
     LookupWindow(SDL_WindowID),
-    SaveBmp(&'a OwnedSurface, &'a CStr),
+    SaveBmp(&'a sdl3::surface::SurfaceRef, &'a CStr),
     TextureModulation(&'a OwnedTexture, [f32; 3], f32),
     TextureUpload(&'a OwnedTexture, Option<&'a SDL_Rect>, &'a [u8], i32),
     RendererColorProperty(&'a Renderer, RendererPropertyQuery),
@@ -123,8 +112,7 @@ enum SdlNativeAction<'a> {
     IndirectTouch(SDL_TouchID),
     CaptureMouse(bool),
     MouseButtonsReleased,
-    PollEvent(&'a mut SDL_Event),
-    WaitEvent(i32),
+    ReceiveEvent(&'a mut SDL_Event, i32),
     PushEvent(&'a mut SDL_Event),
     #[cfg(target_os = "linux")]
     FlushQuitEvent,
@@ -251,7 +239,7 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
     // SAFETY: Destruction variants are created only by unique Rust owners.
     // Device, event-poll and video operations are checked at the
     // owning main-thread wrappers. SDL_PushEvent copies the locally built
-    // user event, and SDL_WaitEventTimeout receives no output buffer.
+    // user event. Event reception borrows initialized storage on the SDL thread.
     // Getter outputs are initialized local scalars. SDL_free only receives
     // allocations created by SDL and kept in RAII guards.
     unsafe {
@@ -282,14 +270,6 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             SdlNativeAction::CreateProperties => {
                 SdlNativeResult::Properties(SDL_CreateProperties())
             }
-            SdlNativeAction::DestroyProperties(id) => {
-                SDL_DestroyProperties(id);
-                SdlNativeResult::Done
-            }
-            SdlNativeAction::DestroySurface(surface) => {
-                SDL_DestroySurface(surface.as_ptr());
-                SdlNativeResult::Done
-            }
             SdlNativeAction::DestroyTexture(texture) => {
                 SDL_DestroyTexture(texture.as_ptr());
                 SdlNativeResult::Done
@@ -299,7 +279,7 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 SdlNativeResult::Done
             }
             SdlNativeAction::DestroyWindow(id, window) => {
-                if SDL_GetWindowFromID(id) == window.as_ptr() {
+                if NonNull::new(SDL_GetWindowFromID(id)) == Some(window) {
                     #[cfg(target_os = "macos")]
                     if crate::native::macos::overink_macos_destroy_overlay(id.0) {
                         return SdlNativeResult::Done;
@@ -312,7 +292,7 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 SdlNativeResult::Window(NonNull::new(SDL_GetWindowFromID(id)))
             }
             SdlNativeAction::SaveBmp(surface, name) => {
-                SdlNativeResult::Success(SDL_SaveBMP(surface.as_non_null().as_ptr(), name.as_ptr()))
+                SdlNativeResult::Success(SDL_SaveBMP(surface.raw(), name.as_ptr()))
             }
             SdlNativeAction::TextureModulation(texture, rgb, alpha) => {
                 let raw = texture.as_non_null().as_ptr();
@@ -413,7 +393,8 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 {
                     let bytes = if size > 0 && size <= 16 * 1024 * 1024 {
                         Some(
-                            std::slice::from_raw_parts(profile.0.as_ptr().cast::<u8>(), size)
+                            NonNull::slice_from_raw_parts(profile.0.cast::<u8>(), size)
+                                .as_ref()
                                 .to_vec(),
                         )
                     } else {
@@ -428,28 +409,25 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             }
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
             SdlNativeAction::WindowPointer(window, property) => {
-                let raw = if let Some(key) = property.key() {
-                    NonNull::new(SDL_GetPointerProperty(
-                        SDL_GetWindowProperties(window.raw.as_ptr()),
-                        key.as_ptr(),
-                        ptr::null_mut(),
-                    ))
-                } else {
-                    None
+                let key = match property {
+                    #[cfg(target_os = "windows")]
+                    NativeWindowProperty::Win32Hwnd => SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                    NativeWindowProperty::WaylandSurface => SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER,
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                    NativeWindowProperty::WaylandDisplay => SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
                 };
-                SdlNativeResult::NativePointer(raw)
+                SdlNativeResult::NativePointer(NonNull::new(SDL_GetPointerProperty(
+                    SDL_GetWindowProperties(window.raw.as_ptr()),
+                    key,
+                    ptr::null_mut(),
+                )))
             }
             SdlNativeAction::WindowNumber(window, query) => {
                 let value = match query {
                     WindowNumberQuery::DisplayId => {
                         SDL_GetDisplayForWindow(window.raw.as_ptr()).0 as i64
                     }
-                    #[cfg(target_os = "macos")]
-                    WindowNumberQuery::CocoaMetalViewTag => SDL_GetNumberProperty(
-                        SDL_GetWindowProperties(window.raw.as_ptr()),
-                        SDL_PROP_WINDOW_COCOA_METAL_VIEW_TAG_NUMBER,
-                        0,
-                    ),
                     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     WindowNumberQuery::X11Window => SDL_GetNumberProperty(
                         SDL_GetWindowProperties(window.raw.as_ptr()),
@@ -504,9 +482,8 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 let buttons = SDL_GetMouseState(&mut x, &mut y);
                 SdlNativeResult::Success(buttons.0 == 0)
             }
-            SdlNativeAction::PollEvent(event) => SdlNativeResult::Success(SDL_PollEvent(event)),
-            SdlNativeAction::WaitEvent(timeout) => {
-                SdlNativeResult::Success(SDL_WaitEventTimeout(ptr::null_mut(), timeout))
+            SdlNativeAction::ReceiveEvent(event, timeout_ms) => {
+                SdlNativeResult::Success(SDL_WaitEventTimeout(event, timeout_ms))
             }
             SdlNativeAction::PushEvent(event) => SdlNativeResult::Success(SDL_PushEvent(event)),
             #[cfg(target_os = "linux")]
@@ -636,6 +613,24 @@ impl Runtime {
         );
         SDL_VIDEO_READY.store(true, std::sync::atomic::Ordering::Release);
         Ok(Self { video })
+    }
+
+    /// Wait for the first event and drain the rest of SDL's current batch.
+    pub fn events(&self, timeout: std::time::Duration) -> impl Iterator<Item = SdlEvent> {
+        let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+        let mut first = Some(self.receive_event(timeout_ms));
+        std::iter::from_fn(move || first.take().unwrap_or_else(|| self.receive_event(0))).fuse()
+    }
+
+    fn receive_event(&self, timeout_ms: i32) -> Option<SdlEvent> {
+        // Runtime is created on the SDL main thread and its video subsystem
+        // keeps this receiver and the event batch tied to that thread.
+        let mut event = SdlEvent::default();
+        if !sdl_native(SdlNativeAction::ReceiveEvent(&mut event.raw, timeout_ms)).succeeded() {
+            return None;
+        }
+        event.text = event.copy_received_text();
+        Some(event)
     }
 }
 
@@ -849,7 +844,7 @@ pub fn preferred_locales() -> Vec<(String, String)> {
         };
         // SDL allocated the returned pointer array, and the count is now
         // bounded before any pointer arithmetic or slice construction.
-        let entries = std::slice::from_raw_parts(locales.0.as_ptr(), count);
+        let entries = NonNull::slice_from_raw_parts(locales.0, count).as_ref();
         let name = |ptr: Option<NonNull<std::ffi::c_char>>| {
             if let Some(ptr) = ptr {
                 CStr::from_ptr(ptr.as_ptr())
@@ -930,7 +925,7 @@ pub fn display_info() -> Result<Vec<DisplayInfo>, String> {
             .ok_or_else(|| "SDL returned an invalid display count".to_owned())?;
         // Keep the owned SDL allocation alive while iterating a bounded
         // borrowed slice; Rust performs subsequent indexing safely.
-        let displays = std::slice::from_raw_parts(list.0.as_ptr(), count);
+        let displays = NonNull::slice_from_raw_parts(list.0, count).as_ref();
         displays
             .iter()
             .copied()
@@ -998,7 +993,7 @@ pub fn clipboard_text() -> Option<String> {
     sdl_native(SdlNativeAction::ClipboardRead).text()
 }
 
-/// Owns the text from the native queue before another poll can release it.
+/// Owns the text from the native queue before SDL can release it.
 /// Only this module can construct an event with a native SDL payload.
 #[derive(Default)]
 pub struct SdlEvent {
@@ -1092,7 +1087,7 @@ impl SdlEvent {
         event
     }
 
-    fn copy_polled_text(&mut self) -> Option<String> {
+    fn copy_received_text(&mut self) -> Option<String> {
         let (pointer, null_is_empty) = match self.raw.event_type() {
             SDL_EVENT_TEXT_INPUT => {
                 let input = tagged_event!(&self.raw, text, SDL_EVENT_TEXT_INPUT)?;
@@ -1115,9 +1110,8 @@ impl SdlEvent {
         if pointer.is_null() {
             return null_is_empty.then(String::new);
         }
-        // SAFETY: This is called only on a freshly polled SDL packet. SDL
-        // keeps the terminated text alive until the next poll. The copy
-        // completes on the polling thread before callers can use the event.
+        // SAFETY: A freshly received SDL packet holds terminated text.
+        // The copy completes before SDL dequeues another event.
         Some(
             unsafe { CStr::from_ptr(pointer) }
                 .to_string_lossy()
@@ -1285,15 +1279,6 @@ pub fn screenshot_file_stem() -> String {
     sdl_native(SdlNativeAction::ScreenshotTimestamp).screenshot_timestamp()
 }
 
-/// Take the next queued SDL event on the SDL-owning thread.
-pub fn poll_event(event: &mut SdlEvent) -> bool {
-    if !is_main_thread() || !sdl_native(SdlNativeAction::PollEvent(&mut event.raw)).succeeded() {
-        return false;
-    }
-    event.text = event.copy_polled_text();
-    true
-}
-
 /// Remove the leftover SDL quit event when dismissing a temporary guide.
 #[cfg(target_os = "linux")]
 pub fn flush_quit_event() {
@@ -1328,13 +1313,6 @@ pub fn mouse_buttons_released() -> bool {
     is_main_thread() && sdl_native(SdlNativeAction::MouseButtonsReleased).succeeded()
 }
 
-/// Wait without dequeuing the SDL event, preserving the polling loop's order.
-pub fn wait_for_event(timeout_ms: i32) {
-    if is_main_thread() {
-        let _ = sdl_native(SdlNativeAction::WaitEvent(timeout_ms));
-    }
-}
-
 /// Boolean window queries return owned scalars rather than native flags.
 enum WindowBooleanQuery<'a> {
     TextInputActive,
@@ -1350,8 +1328,6 @@ enum WindowBooleanQuery<'a> {
 /// Numeric SDL property reads must use one of these known keys.
 enum WindowNumberQuery {
     DisplayId,
-    #[cfg(target_os = "macos")]
-    CocoaMetalViewTag,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     X11Window,
 }
@@ -1471,13 +1447,14 @@ impl Window {
         // SAFETY: Window owns the live SDL window on the SDL thread.
         // Each branch reads only scalar flags or boolean SDL properties.
         unsafe {
+            let native = self.raw.as_ptr();
             match query {
                 WindowBooleanQuery::Size(in_pixels, output) => {
                     let (mut width, mut height) = (0, 0);
                     let success = if in_pixels {
-                        SDL_GetWindowSizeInPixels(self.raw.as_ptr(), &mut width, &mut height)
+                        SDL_GetWindowSizeInPixels(native, &mut width, &mut height)
                     } else {
-                        SDL_GetWindowSize(self.raw.as_ptr(), &mut width, &mut height)
+                        SDL_GetWindowSize(native, &mut width, &mut height)
                     };
                     if success {
                         *output = [width, height];
@@ -1486,7 +1463,7 @@ impl Window {
                 }
                 WindowBooleanQuery::Position(output) => {
                     let (mut x, mut y) = (0, 0);
-                    let success = SDL_GetWindowPosition(self.raw.as_ptr(), &mut x, &mut y);
+                    let success = SDL_GetWindowPosition(native, &mut x, &mut y);
                     if success {
                         *output = [x, y, 0, 0];
                     }
@@ -1496,7 +1473,7 @@ impl Window {
                 WindowBooleanQuery::Borders(output) => {
                     let (mut top, mut left, mut bottom, mut right) = (0, 0, 0, 0);
                     let success = SDL_GetWindowBordersSize(
-                        self.raw.as_ptr(),
+                        native,
                         &mut top,
                         &mut left,
                         &mut bottom,
@@ -1505,21 +1482,21 @@ impl Window {
                     *output = [top, left, bottom, right];
                     success
                 }
-                WindowBooleanQuery::TextInputActive => SDL_TextInputActive(self.raw.as_ptr()),
+                WindowBooleanQuery::TextInputActive => SDL_TextInputActive(native),
                 WindowBooleanQuery::Flag(flag) => {
                     let flags = self.owner.as_ref().map_or_else(
-                        || SDL_GetWindowFlags(self.raw.as_ptr()),
+                        || SDL_GetWindowFlags(native),
                         sdl3::video::Window::window_flags,
                     );
                     flags & flag != 0
                 }
                 WindowBooleanQuery::HdrEnabled => {
                     SDL_GetBooleanProperty(
-                        SDL_GetWindowProperties(self.raw.as_ptr()),
+                        SDL_GetWindowProperties(native),
                         SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN,
                         false,
                     ) || {
-                        let display = SDL_GetDisplayForWindow(self.raw.as_ptr());
+                        let display = SDL_GetDisplayForWindow(native);
                         display.0 != 0
                             && SDL_GetBooleanProperty(
                                 SDL_GetDisplayProperties(display),
@@ -1544,19 +1521,18 @@ impl Window {
         // select the operations listed above and supply initialized Rust
         // scalars or a borrowed SDL_Rect, never an arbitrary native pointer.
         unsafe {
+            let native = self.raw.as_ptr();
             match command {
-                WindowCommand::InputArea(area) => {
-                    check(SDL_SetTextInputArea(self.raw.as_ptr(), area, 0))
-                }
+                WindowCommand::InputArea(area) => check(SDL_SetTextInputArea(native, area, 0)),
                 WindowCommand::SyncInput(enabled) => {
-                    if enabled != SDL_TextInputActive(self.raw.as_ptr()) {
+                    if enabled != SDL_TextInputActive(native) {
                         if enabled {
                             // Mouse/pen editor activation must not summon an OSK.
                             // The explicit touch/button request below opts in.
                             sdl3::hint::set("SDL_ENABLE_SCREEN_KEYBOARD", "0");
-                            check(SDL_StartTextInput(self.raw.as_ptr()))
+                            check(SDL_StartTextInput(native))
                         } else {
-                            check(SDL_StopTextInput(self.raw.as_ptr()))
+                            check(SDL_StopTextInput(native))
                         }
                     } else {
                         Ok(())
@@ -1568,50 +1544,48 @@ impl Window {
                     // just this editor's input method, then restore the normal
                     // non-OSK policy for subsequent mouse/pen editor activation.
                     check(sdl3::hint::set("SDL_ENABLE_SCREEN_KEYBOARD", "1"))?;
-                    if SDL_TextInputActive(self.raw.as_ptr()) {
-                        let _ = SDL_StopTextInput(self.raw.as_ptr());
+                    if SDL_TextInputActive(native) {
+                        let _ = SDL_StopTextInput(native);
                     }
-                    let result = check(SDL_StartTextInput(self.raw.as_ptr()));
+                    let result = check(SDL_StartTextInput(native));
                     sdl3::hint::set("SDL_ENABLE_SCREEN_KEYBOARD", "0");
                     result
                 }
                 WindowCommand::ClearComposition => {
-                    SDL_ClearComposition(self.raw.as_ptr());
+                    SDL_ClearComposition(native);
                     Ok(())
                 }
                 WindowCommand::SyncAndPumpEvents => {
-                    SDL_SyncWindow(self.raw.as_ptr());
+                    SDL_SyncWindow(native);
                     SDL_PumpEvents();
                     Ok(())
                 }
                 WindowCommand::SetSize([width, height]) => {
-                    check(SDL_SetWindowSize(self.raw.as_ptr(), width, height))
+                    check(SDL_SetWindowSize(native, width, height))
                 }
-                WindowCommand::SetPosition([x, y]) => {
-                    check(SDL_SetWindowPosition(self.raw.as_ptr(), x, y))
-                }
+                WindowCommand::SetPosition([x, y]) => check(SDL_SetWindowPosition(native, x, y)),
                 WindowCommand::SyncWindow(clear_error) => {
                     if clear_error {
                         SDL_ClearError();
                     }
-                    check(SDL_SyncWindow(self.raw.as_ptr()))
+                    check(SDL_SyncWindow(native))
                 }
-                WindowCommand::Maximize => check(SDL_MaximizeWindow(self.raw.as_ptr())),
+                WindowCommand::Maximize => check(SDL_MaximizeWindow(native)),
                 WindowCommand::CenterOnDisplay(id) => {
                     let center = SDL_WINDOWPOS_CENTERED_DISPLAY(SDL_DisplayID(id));
-                    check(SDL_SetWindowPosition(self.raw.as_ptr(), center, center))
+                    check(SDL_SetWindowPosition(native, center, center))
                 }
                 WindowCommand::SetGeometry { x, y, w, h } => {
-                    check(SDL_SetWindowSize(self.raw.as_ptr(), w, h))?;
-                    check(SDL_SetWindowPosition(self.raw.as_ptr(), x, y))
+                    check(SDL_SetWindowSize(native, w, h))?;
+                    check(SDL_SetWindowPosition(native, x, y))
                 }
                 WindowCommand::AlwaysOnTop(enabled) => {
-                    let _ = SDL_SetWindowAlwaysOnTop(self.raw.as_ptr(), enabled);
+                    let _ = SDL_SetWindowAlwaysOnTop(native, enabled);
                     Ok(())
                 }
                 WindowCommand::RaiseIfCurrent { keyboard } => {
                     let window = SDL_GetWindowFromID(self.id);
-                    if !window.is_null() && window == self.raw.as_ptr() {
+                    if !window.is_null() && window == native {
                         #[cfg(target_os = "macos")]
                         if crate::native::macos::overink_macos_raise_overlay(self.id.0, keyboard) {
                             return Ok(());
@@ -1628,9 +1602,9 @@ impl Window {
                 WindowCommand::Show(show) => {
                     SDL_ClearError();
                     check(if show {
-                        SDL_ShowWindow(self.raw.as_ptr())
+                        SDL_ShowWindow(native)
                     } else {
-                        SDL_HideWindow(self.raw.as_ptr())
+                        SDL_HideWindow(native)
                     })?;
                     #[cfg(target_os = "macos")]
                     if show {
@@ -1640,14 +1614,14 @@ impl Window {
                 }
                 WindowCommand::SetParent(parent) => {
                     let raw = parent.map_or(ptr::null_mut(), |window| window.raw.as_ptr());
-                    if SDL_GetWindowParent(self.raw.as_ptr()) == raw {
+                    if SDL_GetWindowParent(native) == raw {
                         return Ok(());
                     }
-                    check(SDL_SetWindowParent(self.raw.as_ptr(), raw))
+                    check(SDL_SetWindowParent(native, raw))
                 }
                 #[cfg(not(target_os = "windows"))]
                 WindowCommand::Shape(mask) => check(SDL_SetWindowShape(
-                    self.raw.as_ptr(),
+                    native,
                     mask.map_or_else(ptr::null_mut, sdl3::surface::SurfaceRef::raw),
                 )),
             }
@@ -1878,15 +1852,15 @@ impl Window {
                     | SDL_WINDOW_HIGH_PIXEL_DENSITY
                     | SDL_WINDOW_NOT_FOCUSABLE,
             );
-            let raw = NonNull::new(raw).ok_or_else(error)?;
-            let id = SDL_GetWindowID(raw.as_ptr());
+            let window = NonNull::new(raw).ok_or_else(error)?;
+            let id = SDL_GetWindowID(raw);
             if id.0 == 0 {
                 let message = error();
-                SDL_DestroyWindow(raw.as_ptr());
+                SDL_DestroyWindow(raw);
                 return Err(format!("SDL did not assign a window ID: {message}"));
             }
             Ok(Self {
-                raw,
+                raw: window,
                 id,
                 owner: None,
             })
@@ -2083,15 +2057,6 @@ impl Window {
     #[cfg(target_os = "windows")]
     pub fn win32_hwnd(&self) -> Option<NativeWindowHandle<'_>> {
         self.native_pointer_property(NativeWindowProperty::Win32Hwnd)
-    }
-
-    /// Read the Cocoa Metal view tag without exposing the SDL property handle.
-    #[cfg(target_os = "macos")]
-    pub fn cocoa_metal_view_tag(&self) -> Option<isize> {
-        let tag = self.query_number(WindowNumberQuery::CocoaMetalViewTag);
-        (tag != 0)
-            .then_some(tag)
-            .and_then(|tag| tag.try_into().ok())
     }
 
     /// Borrow the Wayland wl_surface from SDL for the lifetime of this window.
@@ -2345,7 +2310,10 @@ fn paint_toolbar_mask(
 
 /// SDL properties have unique caller ownership and must be destroyed even
 /// when renderer or texture construction returns early or unwinds.
-struct OwnedProperties(SDL_PropertiesID);
+struct OwnedProperties {
+    id: SDL_PropertiesID,
+    owner: sdl3::properties::Properties,
+}
 
 impl OwnedProperties {
     fn new() -> Result<Self, String> {
@@ -2354,60 +2322,17 @@ impl OwnedProperties {
         let id = sdl_native(SdlNativeAction::CreateProperties)
             .properties()
             .ok_or_else(error)?;
-        (id.0 != 0).then(|| Self(id)).ok_or_else(error)
+        if id.0 == 0 {
+            return Err(error());
+        }
+        Ok(Self {
+            id,
+            owner: sdl3::properties::Properties::from_ll(id),
+        })
     }
 
     fn id(&self) -> SDL_PropertiesID {
-        self.0
-    }
-}
-
-impl Drop for OwnedProperties {
-    fn drop(&mut self) {
-        let _ = sdl_native(SdlNativeAction::DestroyProperties(self.0));
-    }
-}
-
-/// Release a uniquely owned SDL surface via the native resource dispatcher.
-fn destroy_owned_surface(raw: NonNull<SDL_Surface>) {
-    let _ = sdl_native(SdlNativeAction::DestroySurface(raw));
-}
-
-/// Temporary SDL surface whose native allocation is released even when an
-/// operation returns early or unwinds.
-struct OwnedSurface(NonNull<SDL_Surface>);
-
-impl OwnedSurface {
-    /// Read back an SDL-owned surface and copy its dimensions and format.
-    fn readback(
-        renderer: &Renderer,
-        region: Option<&SDL_Rect>,
-    ) -> Result<(Self, [i32; 2], SDL_PixelFormat), String> {
-        let renderer = renderer.raw.ok_or("Renderer has been destroyed")?;
-        // SAFETY: The live renderer and optional rectangle are borrowed
-        // through the call. SDL transfers ownership of a new surface.
-        unsafe {
-            let raw =
-                SDL_RenderReadPixels(renderer.as_ptr(), region.map_or(ptr::null(), |rect| rect));
-            let surface = Self(NonNull::new(raw).ok_or_else(error)?);
-            let details = surface.as_non_null().as_ref();
-            let dimensions = [details.w, details.h];
-            let format = details.format;
-            if dimensions[0] <= 0 || dimensions[1] <= 0 {
-                return Err("SDL returned invalid surface dimensions".into());
-            }
-            Ok((surface, dimensions, format))
-        }
-    }
-
-    fn as_non_null(&self) -> NonNull<SDL_Surface> {
-        self.0
-    }
-}
-
-impl Drop for OwnedSurface {
-    fn drop(&mut self) {
-        destroy_owned_surface(self.0);
+        self.id
     }
 }
 
@@ -2436,23 +2361,10 @@ impl OwnedTexture {
         // the SDL thread. The NonNull guard releases it if configuration
         // fails, and only one OwnedTexture takes ownership on success.
         unsafe {
-            let raw = NonNull::new(SDL_CreateTexture(
-                renderer.as_ptr(),
-                format,
-                access,
-                width,
-                height,
-            ))
-            .ok_or_else(error)?;
-            let texture = Self(raw);
-            check(SDL_SetTextureBlendMode(
-                texture.as_non_null().as_ptr(),
-                blend,
-            ))?;
-            check(SDL_SetTextureScaleMode(
-                texture.as_non_null().as_ptr(),
-                scale,
-            ))?;
+            let raw = SDL_CreateTexture(renderer.as_ptr(), format, access, width, height);
+            let texture = Self(NonNull::new(raw).ok_or_else(error)?);
+            check(SDL_SetTextureBlendMode(raw, blend))?;
+            check(SDL_SetTextureScaleMode(raw, scale))?;
             Ok(texture)
         }
     }
@@ -2628,14 +2540,8 @@ impl SnapshotTexture {
             ))?;
             let raw = SDL_CreateTextureWithProperties(renderer.as_ptr(), props.id());
             let texture = OwnedTexture(NonNull::new(raw).ok_or_else(error)?);
-            check(SDL_SetTextureBlendMode(
-                texture.as_non_null().as_ptr(),
-                SDL_BLENDMODE_NONE,
-            ))?;
-            check(SDL_SetTextureScaleMode(
-                texture.as_non_null().as_ptr(),
-                SDL_SCALEMODE_LINEAR,
-            ))?;
+            check(SDL_SetTextureBlendMode(raw, SDL_BLENDMODE_NONE))?;
+            check(SDL_SetTextureScaleMode(raw, SDL_SCALEMODE_LINEAR))?;
             Ok(Self {
                 raw: texture,
                 size,
@@ -2919,40 +2825,33 @@ impl Renderer {
         // Each command passes only initialized scalars or a borrowed SDL_Rect
         // whose lifetime covers the synchronous native call.
         unsafe {
+            let native = renderer.as_ptr();
             match command {
                 RenderCommand::Clear([r, g, b, a]) => {
-                    check(SDL_SetRenderDrawColorFloat(renderer.as_ptr(), r, g, b, a))?;
-                    check(SDL_RenderClear(renderer.as_ptr()))
+                    check(SDL_SetRenderDrawColorFloat(native, r, g, b, a))?;
+                    check(SDL_RenderClear(native))
                 }
                 RenderCommand::ReplaceRect(rect, [r, g, b, a]) => {
-                    check(SDL_SetRenderDrawColorFloat(renderer.as_ptr(), r, g, b, a))?;
-                    check(SDL_SetRenderDrawBlendMode(
-                        renderer.as_ptr(),
-                        SDL_BLENDMODE_NONE,
-                    ))?;
-                    let draw = check(SDL_RenderFillRect(renderer.as_ptr(), rect));
-                    let restore = check(SDL_SetRenderDrawBlendMode(
-                        renderer.as_ptr(),
-                        SDL_BLENDMODE_BLEND,
-                    ));
+                    check(SDL_SetRenderDrawColorFloat(native, r, g, b, a))?;
+                    check(SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_NONE))?;
+                    let draw = check(SDL_RenderFillRect(native, rect));
+                    let restore = check(SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_BLEND));
                     draw.and(restore)
                 }
                 RenderCommand::Clip(clip) => check(SDL_SetRenderClipRect(
-                    renderer.as_ptr(),
+                    native,
                     clip.map_or(ptr::null(), |rect| rect),
                 )),
-                RenderCommand::Viewport(viewport) => {
-                    check(SDL_SetRenderViewport(renderer.as_ptr(), viewport))
-                }
-                RenderCommand::Scale([x, y]) => check(SDL_SetRenderScale(renderer.as_ptr(), x, y)),
+                RenderCommand::Viewport(viewport) => check(SDL_SetRenderViewport(native, viewport)),
+                RenderCommand::Scale([x, y]) => check(SDL_SetRenderScale(native, x, y)),
                 RenderCommand::GetColorScale(previous) => {
-                    check(SDL_GetRenderColorScale(renderer.as_ptr(), previous))
+                    check(SDL_GetRenderColorScale(native, previous))
                 }
                 RenderCommand::SetColorScale(scale) => {
-                    check(SDL_SetRenderColorScale(renderer.as_ptr(), scale))
+                    check(SDL_SetRenderColorScale(native, scale))
                 }
                 RenderCommand::ReadTarget(previous) => {
-                    *previous = NonNull::new(SDL_GetRenderTarget(renderer.as_ptr()));
+                    *previous = NonNull::new(SDL_GetRenderTarget(native));
                     Ok(())
                 }
                 RenderCommand::SetTarget(target) => {
@@ -2962,11 +2861,11 @@ impl Renderer {
                             previous.map_or(ptr::null_mut(), NonNull::as_ptr)
                         }
                     };
-                    check(SDL_SetRenderTarget(renderer.as_ptr(), raw))
+                    check(SDL_SetRenderTarget(native, raw))
                 }
                 RenderCommand::Geometry(texture, vertices, indices, vertex_count, index_count) => {
                     check(SDL_RenderGeometry(
-                        renderer.as_ptr(),
+                        native,
                         texture.raw().map_or(ptr::null_mut(), NonNull::as_ptr),
                         vertices.as_ptr(),
                         vertex_count,
@@ -2974,8 +2873,8 @@ impl Renderer {
                         index_count,
                     ))
                 }
-                RenderCommand::Flush => check(SDL_FlushRenderer(renderer.as_ptr())),
-                RenderCommand::Present => check(SDL_RenderPresent(renderer.as_ptr())),
+                RenderCommand::Flush => check(SDL_FlushRenderer(native)),
+                RenderCommand::Present => check(SDL_RenderPresent(native)),
             }
         }
     }
@@ -2995,13 +2894,20 @@ impl Renderer {
         Self::create(window, force_sdr, None)
     }
     pub fn software(window: &Window) -> Result<Self, String> {
-        Self::create(window, true, Some(c"software"))
+        Self::create(window, true, Some("software"))
     }
-    fn create(window: &Window, force_sdr: bool, driver: Option<&CStr>) -> Result<Self, String> {
-        // SAFETY: SDL owns the live Window and copies borrowed CStr data.
-        // New renderer handles are checked and subsequently owned by Renderer.
+    fn create(window: &Window, force_sdr: bool, driver: Option<&str>) -> Result<Self, String> {
+        use sdl3::properties::{Properties, Setter};
+        let props = OwnedProperties::new()?;
+        if let Some(driver) = driver {
+            props
+                .owner
+                .set("SDL.renderer.create.name", driver)
+                .map_err(|error| error.to_string())?;
+        }
+        // SAFETY: The window is live and the properties remain owned through
+        // renderer creation. The resulting renderer handle is checked.
         unsafe {
-            let props = OwnedProperties::new()?;
             if !SDL_SetPointerProperty(
                 props.id(),
                 SDL_PROP_RENDERER_CREATE_WINDOW_POINTER,
@@ -3009,13 +2915,6 @@ impl Renderer {
             ) {
                 let message = error();
                 return Err(message);
-            }
-            if let Some(driver) = driver {
-                SDL_SetStringProperty(
-                    props.id(),
-                    SDL_PROP_RENDERER_CREATE_NAME_STRING,
-                    driver.as_ptr(),
-                );
             }
             let mut raw = None;
             // Windows uses D3D11's legacy blit swap chain for transparent
@@ -3052,23 +2951,21 @@ impl Renderer {
                 return Err(message);
             };
             drop(props);
-            let p = SDL_GetRendererProperties(raw.as_ptr());
+            let native = raw.as_ptr();
+            let p = SDL_GetRendererProperties(native);
             let extended = SDL_GetNumberProperty(p, SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER, 0)
                 == SDL_COLORSPACE_SRGB_LINEAR.0 as i64;
-            let name = SDL_GetRendererName(raw.as_ptr());
-            let name = if name.is_null() {
-                "unknown".into()
-            } else {
-                CStr::from_ptr(name).to_string_lossy().into_owned()
-            };
+            let name = Properties::const_from_ll(p)
+                .get_string("SDL.renderer.name", "unknown")
+                .unwrap_or_else(|_| "unknown".into());
             #[cfg(target_os = "macos")]
             if name == "metal" {
                 crate::native::macos::configure_metal(window, extended);
             }
-            SDL_SetRenderDrawBlendMode(raw.as_ptr(), SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_BLEND);
             // One shared frame clock paces both windows. Two blocking presents
             // would halve the requested rate on some desktop drivers.
-            SDL_SetRenderVSync(raw.as_ptr(), 0);
+            SDL_SetRenderVSync(native, 0);
             Ok(Self {
                 raw: Some(raw),
                 extended,
@@ -3087,14 +2984,35 @@ impl Renderer {
         *self = Self::new(window, !extended)?;
         Ok(())
     }
+    fn read_surface(
+        &self,
+        region: Option<&SDL_Rect>,
+    ) -> Result<sdl3::surface::Surface<'static>, String> {
+        let renderer = self.raw.ok_or("Renderer has been destroyed")?;
+        // SAFETY: The live renderer and optional rectangle are borrowed for
+        // the call. SDL transfers each non-null surface to the Rust owner.
+        let surface = unsafe {
+            let raw =
+                SDL_RenderReadPixels(renderer.as_ptr(), region.map_or(ptr::null(), |rect| rect));
+            if raw.is_null() {
+                return Err(error());
+            }
+            sdl3::surface::Surface::from_ll(raw)
+        };
+        let (width, height) = surface.size();
+        if (width as i32) <= 0 || (height as i32) <= 0 {
+            return Err("SDL returned invalid surface dimensions".into());
+        }
+        Ok(surface)
+    }
+
     /// Write a renderer snapshot to BMP for headless smoke tests.
-    /// The returned surface is always destroyed, including on write failures.
     pub fn save_bmp(&self, path: &std::path::Path) -> Result<(), String> {
-        let (surface, ..) = OwnedSurface::readback(self, None)?;
+        let surface = self.read_surface(None)?;
         let name = CString::new(without_nuls(&path.to_string_lossy()).as_ref())
             .map_err(|error| error.to_string())?;
-        // The owned surface and filename remain borrowed for the duration of
-        // SDL's synchronous save. The native dispatcher keeps the FFI private.
+        // SDL_SaveBMP reports close errors. The Rust IOStream owner panics
+        // on a failed close, so use the native write with borrowed inputs.
         check(sdl_native(SdlNativeAction::SaveBmp(&surface, &name)).succeeded())
     }
 
@@ -3107,7 +3025,8 @@ impl Renderer {
             w: 1,
             h: 1,
         };
-        OwnedSurface::readback(self, Some(&pixel)).is_ok_and(|(_, _, format)| {
+        self.read_surface(Some(&pixel)).is_ok_and(|surface| {
+            let format: SDL_PixelFormat = surface.pixel_format().into();
             matches!(
                 format,
                 SDL_PIXELFORMAT_XRGB8888
@@ -3658,7 +3577,7 @@ mod tests {
     fn null_text_event_semantics_remain_distinct() -> Result<(), &'static str> {
         let mut event = SdlEvent::default();
         event.raw.r#type = SDL_EVENT_TEXT_EDITING.0;
-        event.text = event.copy_polled_text();
+        event.text = event.copy_received_text();
         let edit = text_editing_data(&event, SDL_WindowID(0))
             .ok_or("SDL text editing event should have a payload")?;
         assert!(edit.text.is_empty());
@@ -3666,7 +3585,7 @@ mod tests {
         assert_eq!(edit.length, 0);
 
         event.raw.r#type = SDL_EVENT_TEXT_INPUT.0;
-        event.text = event.copy_polled_text();
+        event.text = event.copy_received_text();
         assert!(text_input_data(&event, SDL_WindowID(0)).is_none());
         assert!(text_editing_data(&event, SDL_WindowID(0)).is_none());
         Ok(())

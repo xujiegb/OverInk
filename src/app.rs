@@ -1439,14 +1439,6 @@ fn mouse_released() -> bool {
     crate::sdl::mouse_buttons_released()
 }
 
-fn wait_for_events(timeout: Duration) {
-    if !timeout.is_zero() {
-        // Wait without removing the event from SDL's queue.
-        let milliseconds = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
-        crate::sdl::wait_for_event(milliseconds as i32);
-    }
-}
-
 // Optional, five-second counters for locating event storms and idle redraws
 // without adding a profiler dependency or logging on every frame.
 #[derive(Default)]
@@ -1816,6 +1808,7 @@ fn run_inner(options: Options) -> Result<(), String> {
     with_autorelease_pool(|| toolbar.raise());
     if options.smoke {
         app.history = History::default();
+        with_autorelease_pool(|| smoke_event_batch(&runtime))?;
         with_autorelease_pool(|| smoke_text_history(&mut app, &mut canvases[0]))?;
         with_autorelease_pool(|| smoke_events(&mut app, canvases[0].window.id))?;
     }
@@ -1844,8 +1837,10 @@ fn run_inner(options: Options) -> Result<(), String> {
     let mut text_focus = text::ToolbarTextFocus::default();
     let mut text_pick = None;
     let mut performance = std::env::var_os("OVERINK_PROFILE").map(|_| PerformanceMonitor::new());
+    let mut event_delay = Duration::ZERO;
     while running {
         with_autorelease_pool(|| -> Result<(), String> {
+            let events = runtime.events(std::mem::take(&mut event_delay));
             let iteration_started = Instant::now();
             let mut saw_passive_mouse_motion = false;
             let mut only_mouse_motion = true;
@@ -1862,8 +1857,7 @@ fn run_inner(options: Options) -> Result<(), String> {
             let mut overlay_order_lost = false;
             // Keep the rest of this event batch modal even if Escape ends the screenshot.
             let screenshot_owns_input = app.screenshot.active();
-            let mut event = SdlEvent::default();
-            while poll_event(&mut event) {
+            for event in events {
                 let ty = event_type(&event);
                 #[cfg(target_os = "windows")]
                 if overlay_order
@@ -2373,13 +2367,12 @@ fn run_inner(options: Options) -> Result<(), String> {
                 && let Some(delay) = deadline.checked_duration_since(Instant::now())
                 && !delay.is_zero()
             {
-                // Do not sleep through input. SDL leaves the events queued;
-                // clicks, typing and pen/touch bypass this deadline.
+                // Clicks, typing and pen/touch can wake the next frame early.
                 if let Some(monitor) = &mut performance {
                     monitor.counts.event_waits += 1;
                     monitor.report();
                 }
-                wait_for_events(delay);
+                event_delay = delay;
                 return Ok(());
             }
             next_hover_frame = None;
@@ -2723,7 +2716,7 @@ fn run_inner(options: Options) -> Result<(), String> {
             )?;
             app.screenshot.acknowledge_portal_fallback_hidden();
             if hide {
-                wait_for_events(Duration::from_millis(8));
+                event_delay = Duration::from_millis(8);
                 return Ok(());
             }
 
@@ -2966,7 +2959,7 @@ fn run_inner(options: Options) -> Result<(), String> {
                 gui.paint(&toolbar_render, &toolbar, &toolbar_color, output)?;
             }
             if hide {
-                wait_for_events(Duration::from_millis(8));
+                event_delay = Duration::from_millis(8);
                 return Ok(());
             }
             if app.input.text.editing() && !app.picking && !restore_text_focus {
@@ -3437,7 +3430,7 @@ fn run_inner(options: Options) -> Result<(), String> {
                 if let Some(monitor) = &mut performance {
                     monitor.counts.event_waits += 1;
                 }
-                wait_for_events(timeout);
+                event_delay = timeout;
             }
             if let Some(monitor) = &mut performance {
                 monitor.report();
@@ -3447,6 +3440,25 @@ fn run_inner(options: Options) -> Result<(), String> {
     }
     if !options.smoke {
         app.finish_session()?;
+    }
+    Ok(())
+}
+
+fn smoke_event_batch(runtime: &Runtime) -> Result<(), String> {
+    let first = register_user_event();
+    let second = register_user_event();
+    if first == second || !push_user_event(first) || !push_user_event(second) {
+        return Err("Could not queue SDL event batch smoke samples".into());
+    }
+    let mut received = runtime
+        .events(Duration::from_millis(50))
+        .map(|event| event_type(&event).0)
+        .filter(|&ty| ty == first || ty == second);
+    if received.next() != Some(first)
+        || received.next() != Some(second)
+        || received.next().is_some()
+    {
+        return Err("SDL event batch lost or reordered a queued event".into());
     }
     Ok(())
 }

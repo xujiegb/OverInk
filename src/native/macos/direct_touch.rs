@@ -3,9 +3,16 @@
 //! The Objective-C side owns NSTouch/NSView and its recognizer. No Cocoa
 //! object or raw pointer escapes into the application or SDL event model.
 use crate::sdl::Window;
+use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::CGContext;
 use std::{marker::PhantomData, rc::Rc};
 
 unsafe extern "C" {
+    // The bridge transfers an owned Core Graphics context, including its buffer.
+    pub(crate) safe fn overink_macos_create_rgba8_bitmap(
+        width: usize,
+        height: usize,
+    ) -> Option<CFRetained<CGContext>>;
     pub(crate) safe fn overink_macos_create_overlay(
         width: i32,
         height: i32,
@@ -15,12 +22,8 @@ unsafe extern "C" {
     ) -> u32;
     pub(crate) safe fn overink_macos_raise_overlay(window_id: u32, keyboard: bool) -> bool;
     pub(crate) safe fn overink_macos_order_toolbar(canvas_id: u32, toolbar_id: u32);
-    pub(super) safe fn overink_macos_configure_metal(
-        window_id: u32,
-        tag: isize,
-        extended: bool,
-    ) -> bool;
-    pub(super) safe fn overink_macos_remove_metal_view(window_id: u32, tag: isize);
+    pub(super) safe fn overink_macos_configure_metal(window_id: u32, extended: bool) -> bool;
+    pub(super) safe fn overink_macos_remove_metal_view(window_id: u32);
     pub(crate) safe fn overink_macos_set_passthrough(
         window_id: u32,
         pass: bool,
@@ -107,7 +110,7 @@ mod tests {
                 overink_macos_raise_overlay(u32::MAX, false),
                 overink_macos_destroy_overlay(u32::MAX),
                 overink_macos_set_passthrough(u32::MAX, true, true),
-                overink_macos_configure_metal(u32::MAX, 1, false),
+                overink_macos_configure_metal(u32::MAX, false),
             )
         })
         .join()

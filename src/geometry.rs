@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! One pressure ribbon per stroke. No series of overlapping translucent stamps.
-use crate::model::{Point, PointSpan, Stroke, Tool};
+use crate::model::{Bounds, Point, PointSpan, Stroke, Tool};
 use std::ops::RangeInclusive;
 #[derive(Clone, Copy, Debug)]
 pub struct Vertex {
@@ -44,6 +44,62 @@ fn fan(m: &mut Mesh, p: Point, r: f32, arc: [f32; 2], n: u32, aa: f32, alpha: f3
         }
     }
 }
+fn ribbon_sections(
+    p: &[Point],
+    range: RangeInclusive<usize>,
+) -> impl Iterator<Item = (usize, Point, [f32; 2], f32)> + '_ {
+    let first = *range.start();
+    let direction = |a: Point, b: Point| {
+        let length = a.dist(b).max(1e-6);
+        [(b.x - a.x) / length, (b.y - a.y) / length]
+    };
+    let mut d0 = direction(p[first.saturating_sub(1)], p[first]);
+    range.map(move |i| {
+        let q = p[i];
+        let d1 = direction(q, p[(i + 1).min(p.len() - 1)]);
+        let (normal, factor) = if i == 0 {
+            ([-d1[1], d1[0]], 1.)
+        } else if i == p.len() - 1 {
+            ([-d0[1], d0[0]], 1.)
+        } else {
+            let n = [-d0[1] - d1[1], d0[0] + d1[0]];
+            let l = n[0].hypot(n[1]);
+            if l < 1e-5 {
+                ([-d1[1], d1[0]], 1.)
+            } else {
+                let n = [n[0] / l, n[1] / l];
+                let dot = (n[0] * -d1[1] + n[1] * d1[0]).abs().max(0.5);
+                (n, 1. / dot)
+            }
+        };
+        d0 = d1;
+        (i, q, normal, factor)
+    })
+}
+
+/// Bounds for the same pen ribbon used by the software renderer. End caps
+/// fit inside squares, so measuring bounds needs no fan vertices or indices.
+pub(crate) fn pen_ribbon_bounds(
+    stroke: &Stroke,
+    range: RangeInclusive<usize>,
+    aa: f32,
+) -> Option<Bounds> {
+    ribbon_sections(&stroke.points, range)
+        .map(|(i, point, normal, factor)| {
+            let radius = stroke.radius(point) * factor + aa;
+            let [dx, dy] = if i == 0 || i + 1 == stroke.points.len() {
+                [radius; 2]
+            } else {
+                normal.map(|component| (component * radius).abs())
+            };
+            Bounds {
+                min: [point.x - dx, point.y - dy],
+                max: [point.x + dx, point.y + dy],
+            }
+        })
+        .reduce(Bounds::union)
+}
+
 fn ribbon(m: &mut Mesh, p: &[Point], range: RangeInclusive<usize>, stroke: &Stroke, aa: f32) {
     let coverage = |p: Point| {
         if stroke.tool == Tool::Laser {
@@ -70,30 +126,7 @@ fn ribbon(m: &mut Mesh, p: &[Point], range: RangeInclusive<usize>, stroke: &Stro
     let base = m.vertices.len() as u32;
     let stride = if aa > 0. { 4 } else { 2 };
     let (first, last) = (*range.start(), *range.end());
-    let direction = |a: Point, b: Point| {
-        let length = a.dist(b).max(1e-6);
-        [(b.x - a.x) / length, (b.y - a.y) / length]
-    };
-    let mut d0 = direction(p[first.saturating_sub(1)], p[first]);
-    for i in range {
-        let q = p[i];
-        let d1 = direction(q, p[(i + 1).min(p.len() - 1)]);
-        let (normal, factor) = if i == 0 {
-            ([-d1[1], d1[0]], 1.)
-        } else if i == p.len() - 1 {
-            ([-d0[1], d0[0]], 1.)
-        } else {
-            let n = [-d0[1] - d1[1], d0[0] + d1[0]];
-            let l = n[0].hypot(n[1]);
-            if l < 1e-5 {
-                ([-d1[1], d1[0]], 1.)
-            } else {
-                let n = [n[0] / l, n[1] / l];
-                let dot = (n[0] * -d1[1] + n[1] * d1[0]).abs().max(0.5);
-                (n, 1. / dot)
-            }
-        };
-        d0 = d1;
+    for (i, q, normal, factor) in ribbon_sections(p, range) {
         let r = stroke.radius(q) * factor;
         let alpha = coverage(q);
         let lanes = [(r + aa, 0.), (r, alpha), (-r, alpha), (-r - aa, 0.)];
