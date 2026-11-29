@@ -3194,7 +3194,10 @@ impl Renderer {
         indices: &[u32],
     ) -> Result<(), String> {
         if vertices.is_empty() || indices.is_empty() {
-            return self.raw.map(|_| ()).ok_or("Renderer has been destroyed".into());
+            return self
+                .raw
+                .map(|_| ())
+                .ok_or_else(|| "Renderer has been destroyed".into());
         }
         let vertex_count =
             i32::try_from(vertices.len()).map_err(|_| "SDL geometry vertex count exceeds i32")?;
