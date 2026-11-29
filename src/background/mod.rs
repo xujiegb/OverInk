@@ -264,7 +264,7 @@ struct Snapshot {
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 struct SnapshotOutput<'a> {
     bytes: Vec<u8>,
-    raw_len: usize,
+    limit: usize,
     cancelled: &'a AtomicBool,
 }
 
@@ -282,12 +282,11 @@ impl std::io::Write for SnapshotOutput<'_> {
             .bytes
             .len()
             .checked_add(chunk.len())
-            .filter(|&len| len < self.raw_len)
+            .filter(|&len| len <= self.limit)
             .ok_or_else(|| Error::from(ErrorKind::StorageFull))?;
         let capacity = self.bytes.capacity();
         if needed > capacity {
-            // Keep geometric growth below the size of the original image.
-            let capacity = capacity.saturating_mul(2).max(needed).min(self.raw_len - 1);
+            let capacity = capacity.saturating_mul(2).max(needed).min(self.limit);
             self.bytes
                 .try_reserve_exact(capacity - self.bytes.len())
                 .map_err(|_| Error::from(ErrorKind::OutOfMemory))?;
@@ -320,7 +319,9 @@ impl Snapshot {
         let mut snapshot = Self::from(image);
         let output = SnapshotOutput {
             bytes: Vec::new(),
-            raw_len: snapshot.bytes.len(),
+            // Avoid briefly holding two full-resolution images. A poorly
+            // compressible capture keeps its original bytes without swap.
+            limit: (snapshot.bytes.len() / 2).min(16 * 1024 * 1024),
             cancelled,
         };
         let mut encoder = flate2::write::ZlibEncoder::new(output, flate2::Compression::fast());
@@ -911,12 +912,29 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_compression_never_grows_past_its_output_budget() -> TestResult {
+        use std::io::Write;
+        let cancelled = AtomicBool::new(false);
+        let mut output = SnapshotOutput {
+            bytes: Vec::new(),
+            limit: 512,
+            cancelled: &cancelled,
+        };
+        output.write_all(&[7; 400])?;
+        output.write_all(&[8; 112])?;
+        assert!(output.write_all(&[9]).is_err());
+        assert_eq!(output.bytes.len(), 512);
+        assert!(output.bytes.capacity() <= 512);
+        Ok(())
+    }
+
+    #[test]
     fn cancelled_snapshot_stops_writing_and_returns_no_frame() -> TestResult {
         use std::io::Write;
         let cancelled = AtomicBool::new(false);
         let mut output = SnapshotOutput {
             bytes: Vec::new(),
-            raw_len: 1024,
+            limit: 512,
             cancelled: &cancelled,
         };
         output.write_all(&[7; 64])?;

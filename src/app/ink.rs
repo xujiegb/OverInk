@@ -1910,6 +1910,7 @@ mod tests {
                 let mut ink = Ink::default();
                 let mut total = Duration::ZERO;
                 let mut slowest = Duration::ZERO;
+                let mut first_frame = Duration::ZERO;
                 // Warm the index and the committed texture.
                 for i in 0..FRAMES + 2 {
                     let started = Instant::now();
@@ -1932,9 +1933,12 @@ mod tests {
                         )?,
                     }
                     canvas.renderer.present()?;
+                    let elapsed = started.elapsed();
+                    if i == 0 {
+                        first_frame = elapsed;
+                    }
                     // Exclude the two resource and index warmup frames.
                     if i >= 2 {
-                        let elapsed = started.elapsed();
                         total += elapsed;
                         slowest = slowest.max(elapsed);
                     } else if matches!(scenario, "cached" | "ordinary_blend" | "ordinary")
@@ -1944,9 +1948,10 @@ mod tests {
                     }
                 }
                 println!(
-                    "PROFILE,{width},{height},{scenario},{FRAMES},{:.3},{:.3}",
+                    "PROFILE,{width},{height},{scenario},{FRAMES},{:.3},{:.3},{:.3}",
                     total.as_secs_f64() * 1000. / f64::from(FRAMES),
                     slowest.as_secs_f64() * 1000.,
+                    first_frame.as_secs_f64() * 1000.,
                 );
             }
         }
