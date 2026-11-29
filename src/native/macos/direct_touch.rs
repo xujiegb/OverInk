@@ -2,7 +2,7 @@
 //!
 //! The Objective-C side owns NSTouch/NSView and its recognizer. No Cocoa
 //! object or raw pointer escapes into the application or SDL event model.
-use crate::sdl::{self, Window};
+use crate::sdl::Window;
 use std::{marker::PhantomData, rc::Rc};
 
 unsafe extern "C" {
@@ -88,19 +88,6 @@ impl Drop for PencilModeMonitor {
     fn drop(&mut self) {
         overink_macos_uninstall_pencil();
     }
-}
-
-/// Called synchronously by the AppKit gesture *action*, not by a worker.
-/// The ABI contains only initialized scalars; SDL validates all samples.
-#[unsafe(no_mangle)]
-pub extern "C" fn overink_macos_touch_event(
-    window_id: u32,
-    finger_id: u64,
-    phase: u32,
-    x: f32,
-    y: f32,
-) {
-    let _ = sdl::push_macos_direct_touch(window_id, finger_id, phase, x, y);
 }
 
 #[cfg(test)]

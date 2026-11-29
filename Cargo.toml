@@ -38,10 +38,8 @@ strip = "debuginfo"
 [profile.dev]
 debug = 1
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
-libloading = "0.9"
-
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+libloading = "0.9"
 async-channel = "2"
 futures-lite = "2"
 x11rb = { version = "0.14.0", default-features = false, features = ["randr", "shape"] }
