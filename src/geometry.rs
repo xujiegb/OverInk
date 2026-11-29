@@ -22,9 +22,11 @@ fn tri(m: &mut Mesh, a: u32, b: u32, c: u32) {
     m.indices.extend([a, b, c])
 }
 fn fan(m: &mut Mesh, p: Point, r: f32, arc: [f32; 2], n: u32, aa: f32, alpha: f32) {
+    let stride = if aa > 0. { 2 } else { 1 };
+    m.vertices.reserve(1 + ((n + 1) * stride) as usize);
+    m.indices.reserve((n * (stride * 6 - 3)) as usize);
     let center = add(m, [p.x, p.y], alpha);
     let base = m.vertices.len() as u32;
-    let stride = if aa > 0. { 2 } else { 1 };
     for i in 0..=n {
         let angle = arc[0] + i as f32 / n as f32 * arc[1];
         let (sin, cos) = angle.sin_cos();
@@ -70,6 +72,15 @@ fn ribbon(m: &mut Mesh, p: &[Point], range: RangeInclusive<usize>, stroke: &Stro
     let base = m.vertices.len() as u32;
     let stride = if aa > 0. { 4 } else { 2 };
     let (first, last) = (*range.start(), *range.end());
+    let segments = last - first;
+    let caps = usize::from(first == 0) + usize::from(last + 1 == p.len());
+    let cap_stride = if aa > 0. { 2 } else { 1 };
+    // Reserve the complete ribbon and its end caps together instead of
+    // growing the two buffers repeatedly during mesh construction.
+    m.vertices
+        .reserve((segments + 1) * stride as usize + caps * (1 + 17 * cap_stride));
+    m.indices
+        .reserve(segments * (stride as usize - 1) * 6 + caps * 16 * (cap_stride * 6 - 3));
     let direction = |a: Point, b: Point| {
         let length = a.dist(b).max(1e-6);
         [(b.x - a.x) / length, (b.y - a.y) / length]
