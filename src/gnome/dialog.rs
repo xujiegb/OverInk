@@ -19,7 +19,7 @@ pub(super) fn run(
     let runtime = Runtime::new(false, true, false).or_else(|wayland| {
         Runtime::new(true, false, false).map_err(|x11| format!("{wayland} · {x11}"))
     })?;
-    let window = Window::new(&runtime, "OverInk — GNOME Wayland", WIDTH, HEIGHT, false)?;
+    let window = Window::normal(&runtime, "OverInk — GNOME Wayland", [WIDTH, HEIGHT])?;
     // SDL's X11 window coordinates are pixels, while egui uses points.
     let units = crate::gui::window_units(&window);
     if units > 1. && driver() == "x11" {
@@ -37,7 +37,7 @@ pub(super) fn run(
     window.show(true)?;
     window.raise();
     let decision = 'dialog: loop {
-        let mut event = SDL_Event::default();
+        let mut event = SdlEvent::default();
         while poll_event(&mut event) {
             match event_type(&event) {
                 SDL_EVENT_WINDOW_CLOSE_REQUESTED => {

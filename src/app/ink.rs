@@ -15,7 +15,7 @@ use crate::{
     sdl::*,
 };
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -602,7 +602,7 @@ impl Ink {
             self.invalidate_layer();
             return Ok(());
         };
-        let region = cache_region(frame.pixels, coverage);
+        let region = aligned_region(frame.pixels, coverage, CACHE_ALIGNMENT);
         let size = [region.w, region.h];
         let target = (size, format);
         let key = LayerPlanKey {
@@ -619,7 +619,7 @@ impl Ink {
         let plan = match &mut self.plan {
             Some(plan) if plan.key == key => plan,
             slot => {
-                let mut tiles = occupied_tiles(frame, &app.history, region);
+                let mut tiles = occupied_tiles(frame, &app.history, region, software);
                 if software {
                     let bands = ink_bands(frame, &app.history, region);
                     if !bands.is_empty()
@@ -974,15 +974,53 @@ fn visit_ink_regions(
     true
 }
 
-fn occupied_tiles(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec<SDL_Rect> {
+fn occupied_tiles(
+    frame: &Frame<'_>,
+    history: &History,
+    region: SDL_Rect,
+    software: bool,
+) -> Vec<SDL_Rect> {
     if rect_area(region) <= i64::from(INK_TILE_EDGE).pow(2) {
         return vec![region];
     }
-    let mut occupied = BTreeSet::new();
+    let mut occupied = BTreeMap::<_, SDL_Rect>::new();
     let fits = visit_ink_regions(frame, history, |rect| {
-        for row in rect.y / INK_TILE_EDGE..=(rect.y + rect.h - 1) / INK_TILE_EDGE {
-            for column in rect.x / INK_TILE_EDGE..=(rect.x + rect.w - 1) / INK_TILE_EDGE {
-                occupied.insert((row, column));
+        // Keep the hardware grid stable. Software blending pays for the
+        // transparent area too, so align just the part of each cell with ink.
+        let coverage = if software {
+            aligned_region(frame.pixels, rect, INK_BAND_HEIGHT)
+        } else {
+            rect
+        };
+        let Some(coverage) = pixel_intersection(region, coverage) else {
+            return true;
+        };
+        for row in coverage.y / INK_TILE_EDGE..=(coverage.y + coverage.h - 1) / INK_TILE_EDGE {
+            for column in coverage.x / INK_TILE_EDGE..=(coverage.x + coverage.w - 1) / INK_TILE_EDGE
+            {
+                let cell = SDL_Rect {
+                    x: column * INK_TILE_EDGE,
+                    y: row * INK_TILE_EDGE,
+                    w: INK_TILE_EDGE,
+                    h: INK_TILE_EDGE,
+                };
+                let bounds = if software { coverage } else { region };
+                let Some(tile) = pixel_intersection(bounds, cell) else {
+                    continue;
+                };
+                occupied
+                    .entry((row, column))
+                    .and_modify(|prior| {
+                        let x = prior.x.min(tile.x);
+                        let y = prior.y.min(tile.y);
+                        *prior = SDL_Rect {
+                            x,
+                            y,
+                            w: (prior.x + prior.w).max(tile.x + tile.w) - x,
+                            h: (prior.y + prior.h).max(tile.y + tile.h) - y,
+                        };
+                    })
+                    .or_insert(tile);
                 if occupied.len() > MAX_INK_TILES {
                     return false;
                 }
@@ -993,22 +1031,7 @@ fn occupied_tiles(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec
     if !fits {
         return vec![region];
     }
-    let tiles: Vec<_> = occupied
-        .into_iter()
-        .map(|(row, column)| {
-            let x = column * INK_TILE_EDGE;
-            let y = row * INK_TILE_EDGE;
-            let left = x.max(region.x);
-            let top = y.max(region.y);
-            SDL_Rect {
-                x: left,
-                y: top,
-                w: (x + INK_TILE_EDGE).min(region.x + region.w) - left,
-                h: (y + INK_TILE_EDGE).min(region.y + region.h) - top,
-            }
-        })
-        .filter(|tile| tile.w > 0 && tile.h > 0)
-        .collect();
+    let tiles: Vec<_> = occupied.into_values().collect();
     let tiled_pixels = tiles.iter().copied().map(rect_area).sum::<i64>();
     if tiles.is_empty() || tiled_pixels * 4 >= rect_area(region) * 3 {
         vec![region]
@@ -1021,13 +1044,12 @@ fn document_needs_layer(app: &App) -> bool {
     app.history.strokes().len() >= CACHE_STROKES || app.history.point_count() >= CACHE_POINTS
 }
 
-fn cache_region(surface: [i32; 2], pixels: SDL_Rect) -> SDL_Rect {
-    let left = pixels.x / CACHE_ALIGNMENT * CACHE_ALIGNMENT;
-    let top = pixels.y / CACHE_ALIGNMENT * CACHE_ALIGNMENT;
+fn aligned_region(surface: [i32; 2], pixels: SDL_Rect, alignment: i32) -> SDL_Rect {
+    let left = pixels.x / alignment * alignment;
+    let top = pixels.y / alignment * alignment;
     let align_end = |end: i32, limit: i32| {
-        ((i64::from(end) + i64::from(CACHE_ALIGNMENT) - 1) / i64::from(CACHE_ALIGNMENT)
-            * i64::from(CACHE_ALIGNMENT))
-        .min(i64::from(limit)) as i32
+        ((i64::from(end) + i64::from(alignment) - 1) / i64::from(alignment) * i64::from(alignment))
+            .min(i64::from(limit)) as i32
     };
     SDL_Rect {
         x: left,
@@ -1815,6 +1837,96 @@ mod tests {
                 })
                 .collect(),
         })
+    }
+
+    fn sparse_columns() -> impl Iterator<Item = Stroke> {
+        (0..24).flat_map(|row| {
+            [32., 1792.].into_iter().map(move |left| Stroke {
+                tool: Tool::Pen,
+                color: InkColor::from_rgb8([80, 160, 240]),
+                width: 4.,
+                opacity: 0.8,
+                pressure_curve: 1.,
+                pressure_enabled: true,
+                points: (0..180)
+                    .map(|i| {
+                        Point::new(
+                            left + i as f32 * 0.5,
+                            12. + row as f32 * 72. + (i as f32 / 8.).sin() * 3.,
+                            (i % 100) as f32 / 100.,
+                            [0.; 2],
+                        )
+                    })
+                    .collect(),
+            })
+        })
+    }
+
+    #[test]
+    fn sparse_column_cache_skips_the_empty_middle_and_preserves_pixels() -> TestResult {
+        let canvas = TestCanvas::new([1920, 1800])?;
+        let mut app = app();
+        app.history.append(sparse_columns());
+        let frame = canvas.frame();
+        let mut ink = Ink::default();
+        canvas.history(&mut ink, &mut app)?;
+        let plan = ink
+            .plan
+            .as_ref()
+            .ok_or("Missing sparse-column cache plan")?;
+        assert!(plan.tiles.len() > 1);
+        assert!(
+            plan.tiles
+                .iter()
+                .all(|tile| tile.x + tile.w <= 160 || tile.x >= 1760)
+        );
+        let cached = canvas.pixels()?;
+
+        canvas.renderer.clear([0.; 4])?;
+        let region = plan.key.region;
+        let texture = Texture::new(
+            &canvas.renderer,
+            [region.w, region.h],
+            SDL_TEXTUREACCESS_TARGET,
+            SDL_BLENDMODE_BLEND_PREMULTIPLIED,
+        )?;
+        canvas.renderer.with_target(&texture, || {
+            StrokePainter::default().repaint_layer(&frame, &app, region, None, None, 1.)
+        })?;
+        InkTile {
+            texture,
+            region,
+            fresh: false,
+        }
+        .draw(&canvas.renderer, region)?;
+        assert!(
+            cached == canvas.pixels()?,
+            "Sparse columns differ from one full texture"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "software renderer sparse-column profiling workload"]
+    fn profile_software_sparse_columns() -> TestResult {
+        const FRAMES: u32 = 120;
+        let canvas = TestCanvas::new([1920, 1800])?;
+        let mut app = app();
+        app.history.append(sparse_columns());
+        let mut ink = Ink::default();
+        canvas.history(&mut ink, &mut app)?;
+        canvas.renderer.present()?;
+        let started = Instant::now();
+        for _ in 0..FRAMES {
+            canvas.history(&mut ink, &mut app)?;
+            canvas.renderer.present()?;
+        }
+        println!(
+            "SPARSE_PROFILE,{FRAMES},{:.3},{}",
+            started.elapsed().as_secs_f64() * 1000. / f64::from(FRAMES),
+            ink.cached_bytes()
+        );
+        Ok(())
     }
 
     #[test]

@@ -515,7 +515,7 @@ impl Canvas {
         }
     }
 
-    pub fn text_event(&mut self, app: &mut App, event: &SDL_Event) -> bool {
+    pub fn text_event(&mut self, app: &mut App, event: &SdlEvent) -> bool {
         let ty = event_type(event);
         let editing = app.input.text.editing();
         if !editing
@@ -563,7 +563,7 @@ impl Canvas {
             .is_some_and(|gui| !gui.raw.events.is_empty())
     }
 
-    pub fn screenshot_event(&mut self, event: &SDL_Event) -> bool {
+    pub fn screenshot_event(&mut self, event: &SdlEvent) -> bool {
         let gui = self.text.get_or_insert_with(Gui::new);
         // Adjacent mouse motions can replace the final egui event without
         // increasing the queue length. A new screenshot hover still requires
@@ -1244,7 +1244,7 @@ fn reconcile_windows(
                 .iter()
                 .any(|canvas| canvas.output == Some(display.id))
             {
-                let window = Window::new(runtime, "OverInk - canvas", 1100, 720, true)?;
+                let window = Window::canvas(runtime, true)?;
                 added.push(Canvas::new(window, Some(display), options)?);
             }
         }

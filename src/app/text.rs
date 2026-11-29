@@ -7,7 +7,7 @@ use crate::{
     fonts::{LayoutRuns, TextFonts},
     gui::Gui,
     model::{History, MAX_TEXT_BOXES, MAX_TEXT_CHARS, TextBox, Tool},
-    sdl::{SDL_Event, SDL_WindowID},
+    sdl::{SDL_WindowID, SdlEvent},
     toolbar,
 };
 use egui::{
@@ -422,7 +422,7 @@ impl App {
     pub(super) fn text_event(
         &mut self,
         gui: &mut Gui,
-        event: &SDL_Event,
+        event: &SdlEvent,
         window: SDL_WindowID,
         size: [f32; 2],
     ) -> bool {
@@ -907,9 +907,14 @@ impl App {
 
     fn text_context_action(&mut self, action: TextContextAction) -> bool {
         use crate::sdl::{clipboard_text, set_clipboard_text};
-        if action == TextContextAction::Paste && clipboard_text().is_none() {
-            return false;
-        }
+        let clipboard = if action == TextContextAction::Paste {
+            let Some(text) = clipboard_text() else {
+                return false;
+            };
+            text
+        } else {
+            String::new()
+        };
         if self.input.text.draft.is_none() {
             let Some(index) = self.input.text.selected else {
                 return false;
@@ -964,9 +969,6 @@ impl App {
                 }
             }
             TextContextAction::Paste => {
-                let Some(clipboard) = clipboard_text() else {
-                    return false;
-                };
                 let caret = selected.as_ref().map_or(
                     draft
                         .cursor
@@ -2003,7 +2005,6 @@ mod tests {
         gui::Gui,
         sdl::*,
     };
-    use std::ffi::CString;
 
     const SIZE: [f32; 2] = [800., 600.];
 
@@ -2072,32 +2073,11 @@ mod tests {
     }
 
     fn ime_at(gui: &mut Gui, event_type: SDL_EventType, value: &str, timestamp: u64) {
-        let Ok(value) = CString::new(value) else {
-            panic!("IME test strings must not contain NUL bytes");
-        };
         let id = SDL_WindowID(1);
         let event = if event_type == SDL_EVENT_TEXT_EDITING {
-            SDL_Event {
-                edit: SDL_TextEditingEvent {
-                    r#type: event_type,
-                    timestamp,
-                    windowID: id,
-                    text: value.as_ptr(),
-                    start: 0,
-                    length: 0,
-                    ..Default::default()
-                },
-            }
+            SdlEvent::text_editing(id, timestamp, value)
         } else {
-            SDL_Event {
-                text: SDL_TextInputEvent {
-                    r#type: event_type,
-                    timestamp,
-                    windowID: id,
-                    text: value.as_ptr(),
-                    ..Default::default()
-                },
-            }
+            SdlEvent::text_input(id, timestamp, value)
         };
         gui.event(&event, id, SIZE);
     }
@@ -2109,16 +2089,14 @@ mod tests {
     fn key_down_at(gui: &mut Gui, key: SDL_Keycode, timestamp: u64) {
         let id = SDL_WindowID(1);
         gui.event(
-            &SDL_Event {
-                key: SDL_KeyboardEvent {
-                    r#type: SDL_EVENT_KEY_DOWN,
-                    timestamp,
-                    windowID: id,
-                    key,
-                    down: true,
-                    ..Default::default()
-                },
-            },
+            &SdlEvent::from(SDL_KeyboardEvent {
+                r#type: SDL_EVENT_KEY_DOWN,
+                timestamp,
+                windowID: id,
+                key,
+                down: true,
+                ..Default::default()
+            }),
             id,
             SIZE,
         );
@@ -2285,13 +2263,11 @@ mod tests {
         let mut gui = Gui::new();
         gui.ctx.set_fonts(app.text_fonts.definitions());
         let window = SDL_WindowID(1);
-        let focus_lost = SDL_Event {
-            window: SDL_WindowEvent {
-                r#type: SDL_EVENT_WINDOW_FOCUS_LOST,
-                windowID: window,
-                ..Default::default()
-            },
-        };
+        let focus_lost = SdlEvent::from(SDL_WindowEvent {
+            r#type: SDL_EVENT_WINDOW_FOCUS_LOST,
+            windowID: window,
+            ..Default::default()
+        });
         app.text_event(&mut gui, &focus_lost, window, SIZE);
         assert!(!gui.raw.events.is_empty());
         app.change_history(HistoryAction::Clear);
@@ -2300,17 +2276,15 @@ mod tests {
             (SDL_EVENT_MOUSE_BUTTON_DOWN, true),
             (SDL_EVENT_MOUSE_BUTTON_UP, false),
         ] {
-            let event = SDL_Event {
-                button: SDL_MouseButtonEvent {
-                    r#type: ty,
-                    windowID: window,
-                    button: SDL_BUTTON_LEFT as u8,
-                    down,
-                    x: 200.,
-                    y: 155.,
-                    ..Default::default()
-                },
-            };
+            let event = SdlEvent::from(SDL_MouseButtonEvent {
+                r#type: ty,
+                windowID: window,
+                button: SDL_BUTTON_LEFT as u8,
+                down,
+                x: 200.,
+                y: 155.,
+                ..Default::default()
+            });
             app.text_event(&mut gui, &event, window, SIZE);
         }
         render(&mut app, &mut gui);
@@ -2341,14 +2315,12 @@ mod tests {
         assert!(app.input.text.editing());
         assert!(app.history.can_redo());
 
-        let delete = SDL_Event {
-            key: SDL_KeyboardEvent {
-                r#type: SDL_EVENT_KEY_DOWN,
-                key: SDLK_DELETE,
-                down: true,
-                ..Default::default()
-            },
-        };
+        let delete = SdlEvent::from(SDL_KeyboardEvent {
+            r#type: SDL_EVENT_KEY_DOWN,
+            key: SDLK_DELETE,
+            down: true,
+            ..Default::default()
+        });
         app.keyboard(&delete, false);
         assert!(app.input.text.editing());
         assert_eq!(app.history.text_boxes(), &[original]);
@@ -2614,8 +2586,8 @@ mod tests {
         let mut gui = Gui::new();
         gui.ctx.set_fonts(app.text_fonts.definitions());
         let window_id = SDL_WindowID(1);
-        let finger = |ty: SDL_EventType, x, y| SDL_Event {
-            tfinger: SDL_TouchFingerEvent {
+        let finger = |ty: SDL_EventType, x, y| {
+            SdlEvent::from(SDL_TouchFingerEvent {
                 r#type: ty,
                 windowID: if ty == SDL_EVENT_FINGER_CANCELED {
                     SDL_WindowID(0)
@@ -2627,7 +2599,7 @@ mod tests {
                 x,
                 y,
                 ..Default::default()
-            },
+            })
         };
         let event = |gui: &mut Gui, app: &mut App, ty, x, y| {
             app.text_event(gui, &finger(ty, x, y), window_id, SIZE)
@@ -2799,8 +2771,8 @@ mod tests {
         assert!(app.history.set_text_box(None, item).is_some());
         let window = SDL_WindowID(1);
         let mut gui = Gui::new();
-        let finger = |kind| SDL_Event {
-            tfinger: SDL_TouchFingerEvent {
+        let finger = |kind| {
+            SdlEvent::from(SDL_TouchFingerEvent {
                 r#type: kind,
                 windowID: window,
                 touchID: SDL_TouchID(7),
@@ -2808,10 +2780,10 @@ mod tests {
                 x: 0.3,
                 y: 0.3,
                 ..Default::default()
-            },
+            })
         };
-        let simulated_mouse = |kind, down| SDL_Event {
-            button: SDL_MouseButtonEvent {
+        let simulated_mouse = |kind, down| {
+            SdlEvent::from(SDL_MouseButtonEvent {
                 r#type: kind,
                 windowID: window,
                 which: SDL_TOUCH_MOUSEID,
@@ -2820,7 +2792,7 @@ mod tests {
                 x: 240.,
                 y: 180.,
                 ..Default::default()
-            },
+            })
         };
 
         for tap in 0..2 {
@@ -2865,51 +2837,45 @@ mod tests {
             let mut gui = Gui::new();
             for down in [true, false] {
                 let event = match device {
-                    "mouse" => SDL_Event {
-                        button: SDL_MouseButtonEvent {
-                            r#type: if down {
-                                SDL_EVENT_MOUSE_BUTTON_DOWN
-                            } else {
-                                SDL_EVENT_MOUSE_BUTTON_UP
-                            },
-                            windowID: window,
-                            which: SDL_MouseID(1),
-                            button: SDL_BUTTON_LEFT as u8,
-                            down,
-                            x: point.x,
-                            y: point.y,
-                            ..Default::default()
+                    "mouse" => SdlEvent::from(SDL_MouseButtonEvent {
+                        r#type: if down {
+                            SDL_EVENT_MOUSE_BUTTON_DOWN
+                        } else {
+                            SDL_EVENT_MOUSE_BUTTON_UP
                         },
-                    },
-                    "pen" => SDL_Event {
-                        ptouch: SDL_PenTouchEvent {
-                            r#type: if down {
-                                SDL_EVENT_PEN_DOWN
-                            } else {
-                                SDL_EVENT_PEN_UP
-                            },
-                            windowID: window,
-                            down,
-                            x: point.x,
-                            y: point.y,
-                            ..Default::default()
+                        windowID: window,
+                        which: SDL_MouseID(1),
+                        button: SDL_BUTTON_LEFT as u8,
+                        down,
+                        x: point.x,
+                        y: point.y,
+                        ..Default::default()
+                    }),
+                    "pen" => SdlEvent::from(SDL_PenTouchEvent {
+                        r#type: if down {
+                            SDL_EVENT_PEN_DOWN
+                        } else {
+                            SDL_EVENT_PEN_UP
                         },
-                    },
-                    _ => SDL_Event {
-                        tfinger: SDL_TouchFingerEvent {
-                            r#type: if down {
-                                SDL_EVENT_FINGER_DOWN
-                            } else {
-                                SDL_EVENT_FINGER_UP
-                            },
-                            windowID: window,
-                            touchID: SDL_TouchID(45),
-                            fingerID: SDL_FingerID(9),
-                            x: point.x / SIZE[0],
-                            y: point.y / SIZE[1],
-                            ..Default::default()
+                        windowID: window,
+                        down,
+                        x: point.x,
+                        y: point.y,
+                        ..Default::default()
+                    }),
+                    _ => SdlEvent::from(SDL_TouchFingerEvent {
+                        r#type: if down {
+                            SDL_EVENT_FINGER_DOWN
+                        } else {
+                            SDL_EVENT_FINGER_UP
                         },
-                    },
+                        windowID: window,
+                        touchID: SDL_TouchID(45),
+                        fingerID: SDL_FingerID(9),
+                        x: point.x / SIZE[0],
+                        y: point.y / SIZE[1],
+                        ..Default::default()
+                    }),
                 };
                 app.text_event(&mut gui, &event, window, SIZE);
                 assert_eq!(app.input.text.take_keyboard_request(), !down, "{device}");
@@ -3045,28 +3011,24 @@ mod tests {
         );
         app.input.text.hovered_control = Some(area);
         let window = SDL_WindowID(1);
-        let motion = SDL_Event {
-            motion: SDL_MouseMotionEvent {
-                r#type: SDL_EVENT_MOUSE_MOTION,
-                windowID: window,
-                x: area.center().x,
-                y: area.center().y,
-                ..Default::default()
-            },
-        };
+        let motion = SdlEvent::from(SDL_MouseMotionEvent {
+            r#type: SDL_EVENT_MOUSE_MOTION,
+            windowID: window,
+            x: area.center().x,
+            y: area.center().y,
+            ..Default::default()
+        });
         assert!(!app.text_event(&mut gui, &motion, window, SIZE));
         assert!(gui.raw.events.is_empty());
-        let pressed = SDL_Event {
-            button: SDL_MouseButtonEvent {
-                r#type: SDL_EVENT_MOUSE_BUTTON_DOWN,
-                windowID: window,
-                button: SDL_BUTTON_LEFT as u8,
-                x: area.center().x,
-                y: area.center().y,
-                down: true,
-                ..Default::default()
-            },
-        };
+        let pressed = SdlEvent::from(SDL_MouseButtonEvent {
+            r#type: SDL_EVENT_MOUSE_BUTTON_DOWN,
+            windowID: window,
+            button: SDL_BUTTON_LEFT as u8,
+            x: area.center().x,
+            y: area.center().y,
+            down: true,
+            ..Default::default()
+        });
         assert!(app.text_event(&mut gui, &pressed, window, SIZE));
     }
 
@@ -3082,14 +3044,14 @@ mod tests {
             panic!("expected annotation menu actions");
         };
         let window = SDL_WindowID(1);
-        let motion = |p: Pos2| SDL_Event {
-            motion: SDL_MouseMotionEvent {
+        let motion = |p: Pos2| {
+            SdlEvent::from(SDL_MouseMotionEvent {
                 r#type: SDL_EVENT_MOUSE_MOTION,
                 windowID: window,
                 x: p.x,
                 y: p.y,
                 ..Default::default()
-            },
+            })
         };
         assert!(!app.text_event(&mut gui, &motion(Pos2::ZERO), window, SIZE));
         assert!(gui.raw.events.is_empty());
@@ -3334,14 +3296,14 @@ mod tests {
             .displayed_rect()
             .ok_or("missing keyboard bounds")?;
         let window = SDL_WindowID(1);
-        let event = |p: Pos2| SDL_Event {
-            motion: SDL_MouseMotionEvent {
+        let event = |p: Pos2| {
+            SdlEvent::from(SDL_MouseMotionEvent {
                 r#type: SDL_EVENT_MOUSE_MOTION,
                 windowID: window,
                 x: p.x,
                 y: p.y,
                 ..Default::default()
-            },
+            })
         };
         assert!(app.text_event(&mut gui, &event(keyboard.center()), window, SIZE));
         render(&mut app, &mut gui);
@@ -3364,14 +3326,14 @@ mod tests {
         let mut gui = Gui::new();
         gui.ctx.set_fonts(app.text_fonts.definitions());
         let window = SDL_WindowID(1);
-        let motion = |x| SDL_Event {
-            motion: SDL_MouseMotionEvent {
+        let motion = |x| {
+            SdlEvent::from(SDL_MouseMotionEvent {
                 r#type: SDL_EVENT_MOUSE_MOTION,
                 windowID: window,
                 x,
                 y: 400.,
                 ..Default::default()
-            },
+            })
         };
         assert!(app.text_event(&mut gui, &motion(200.), window, SIZE));
         assert!(app.text_event(&mut gui, &motion(300.), window, SIZE));
@@ -3390,27 +3352,23 @@ mod tests {
         let mut gui = Gui::new();
         let window = SDL_WindowID(1);
         for which in [SDL_PEN_MOUSEID, SDL_TOUCH_MOUSEID] {
-            let event = SDL_Event {
-                motion: SDL_MouseMotionEvent {
-                    r#type: SDL_EVENT_MOUSE_MOTION,
-                    windowID: window,
-                    which,
-                    ..Default::default()
-                },
-            };
+            let event = SdlEvent::from(SDL_MouseMotionEvent {
+                r#type: SDL_EVENT_MOUSE_MOTION,
+                windowID: window,
+                which,
+                ..Default::default()
+            });
             assert!(!app.text_event(&mut gui, &event, window, SIZE));
         }
         for x in [200., 240.] {
-            let event = SDL_Event {
-                motion: SDL_MouseMotionEvent {
-                    r#type: SDL_EVENT_MOUSE_MOTION,
-                    windowID: window,
-                    state: SDL_BUTTON_LMASK,
-                    x,
-                    y: 400.,
-                    ..Default::default()
-                },
-            };
+            let event = SdlEvent::from(SDL_MouseMotionEvent {
+                r#type: SDL_EVENT_MOUSE_MOTION,
+                windowID: window,
+                state: SDL_BUTTON_LMASK,
+                x,
+                y: 400.,
+                ..Default::default()
+            });
             assert!(app.text_event(&mut gui, &event, window, SIZE));
         }
         assert_eq!(gui.raw.events.len(), 2);
@@ -3535,19 +3493,17 @@ mod tests {
         assert!(app.text_pointer(&button(true), SIZE));
         assert!(app.text_pointer(&Event::PointerMoved(pos + Vec2::splat(20.)), SIZE));
         app.keyboard(
-            &SDL_Event {
-                key: SDL_KeyboardEvent {
-                    r#type: SDL_EVENT_KEY_DOWN,
-                    key: SDLK_Z,
-                    r#mod: if cfg!(target_os = "macos") {
-                        SDL_KMOD_GUI
-                    } else {
-                        SDL_KMOD_CTRL
-                    },
-                    down: true,
-                    ..Default::default()
+            &SdlEvent::from(SDL_KeyboardEvent {
+                r#type: SDL_EVENT_KEY_DOWN,
+                key: SDLK_Z,
+                r#mod: if cfg!(target_os = "macos") {
+                    SDL_KMOD_GUI
+                } else {
+                    SDL_KMOD_CTRL
                 },
-            },
+                down: true,
+                ..Default::default()
+            }),
             false,
         );
         assert!(app.input.text.selected.is_none());
