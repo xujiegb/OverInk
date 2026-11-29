@@ -123,7 +123,11 @@ impl ColorManager {
             }
             let mapped = &mut rgb[..count];
             transform.map_rgb_batch(mapped);
-            for (pixel, rgb) in pixels.iter_mut().filter(|pixel| selected(pixel)).zip(mapped) {
+            for (pixel, rgb) in pixels
+                .iter_mut()
+                .filter(|pixel| selected(pixel))
+                .zip(mapped)
+            {
                 for i in 0..3 {
                     pixel[i] = (rgb[i].clamp(0., 1.) * 255.).round() as u8;
                 }
