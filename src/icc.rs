@@ -13,9 +13,7 @@ use std::hash::{Hash, Hasher};
 
 /// Convert embedded-profile RGBA8 images without exposing native CMS handles.
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
-pub(crate) fn convert_rgba8_to_srgb(pixels: &mut [u8], profile: &[u8]) {
-    crate::icc_native::convert_rgba8_to_srgb(pixels, profile);
-}
+pub(crate) use crate::icc_native::convert_rgba8_to_srgb;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DisplayColor {

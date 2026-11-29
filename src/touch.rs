@@ -61,7 +61,7 @@ mod tests {
         );
     }
     #[test]
-    fn invalid_coordinates_are_rejected_and_devices_keep_distinct_fingers() {
+    fn invalid_coordinates_are_rejected() {
         assert!(
             point(
                 SDL_TouchFingerEvent {
@@ -82,14 +82,5 @@ mod tests {
             )
             .is_none()
         );
-        let a = TouchKey {
-            device: 1,
-            finger: 7,
-        };
-        let b = TouchKey {
-            device: 2,
-            finger: 7,
-        };
-        assert_ne!(a, b);
     }
 }

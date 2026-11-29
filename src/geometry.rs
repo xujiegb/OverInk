@@ -116,9 +116,7 @@ fn ribbon(m: &mut Mesh, p: &[Point], range: RangeInclusive<usize>, stroke: &Stro
     }
     let a = p[0];
     let b = p[1];
-    let Some(&end) = p.last() else {
-        return;
-    };
+    let end = p[p.len() - 1];
     let prev = p[p.len() - 2];
     if first == 0 {
         fan(

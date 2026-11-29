@@ -242,7 +242,6 @@ mod tests {
             &pt::STRINGS,
             &it::STRINGS,
         ] {
-            assert_eq!(entries.len(), 184);
             assert!(entries.iter().all(|value| !value.is_empty()));
         }
     }

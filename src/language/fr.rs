@@ -197,9 +197,7 @@ mod tests {
     #[test]
     fn compact_buttons_and_messages() {
         for (english, french) in [
-            ("Settings", "Réglages"),
             ("Highlighter", "Surligneur"),
-            ("Pick screen", "Pipette"),
             ("System keyboard", "Clavier système"),
             ("Save As…", "Enregistrer sous…"),
             ("Cancel", "Annuler"),

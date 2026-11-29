@@ -30,6 +30,7 @@ mod picker;
 #[path = "picker/desktop.rs"]
 mod picker_desktop;
 mod sdl;
+mod settings_io;
 mod toolbar;
 mod touch;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
