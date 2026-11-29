@@ -364,6 +364,9 @@ impl Snapshot {
             } else {
                 *blocks.next().ok_or("Missing frozen desktop block")?
             };
+            if stored == 0 || stored > len {
+                return Err("Invalid frozen desktop snapshot size".into());
+            }
             let (data, remaining) = bytes
                 .split_at_checked(stored)
                 .ok_or("Invalid frozen desktop snapshot size")?;
@@ -910,11 +913,14 @@ mod tests {
 
     #[test]
     fn mixed_snapshot_compacts_without_a_global_compression_limit() -> TestResult {
-        let mut image = Image::hdr_buffer(2048, 129)?;
+        let mut image = Image::hdr_buffer(2048, 193)?;
         let mut random = 1_u32;
-        // Two incompressible blocks and one compressible final row. The
-        // total compressed size remains above half of the original image.
-        for bytes in image.rgba[..2 * SNAPSHOT_UPLOAD_BYTES].as_chunks_mut::<4>().0 {
+        // Compact a compressible first block, then move two raw blocks
+        // forward over the freed space. The total remains above half size.
+        for bytes in image.rgba[SNAPSHOT_UPLOAD_BYTES..3 * SNAPSHOT_UPLOAD_BYTES]
+            .as_chunks_mut::<4>()
+            .0
+        {
             random ^= random << 13;
             random ^= random >> 17;
             random ^= random << 5;
@@ -922,8 +928,9 @@ mod tests {
         }
         let original = image.rgba.to_vec();
         let snapshot = compress_snapshot(image)?;
-        assert_eq!(snapshot.blocks.len(), 3);
-        assert_eq!(&snapshot.blocks[..2], &[SNAPSHOT_UPLOAD_BYTES; 2]);
+        assert_eq!(snapshot.blocks.len(), 4);
+        assert!(snapshot.blocks[0] < SNAPSHOT_UPLOAD_BYTES);
+        assert_eq!(&snapshot.blocks[1..3], &[SNAPSHOT_UPLOAD_BYTES; 2]);
         assert!(snapshot.bytes.len() > original.len() / 2);
         assert!(snapshot.bytes.len() < original.len());
         snapshot.upload_rows(&ColorManager::default(), |first, rgba| {
