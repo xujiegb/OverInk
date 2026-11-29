@@ -15,7 +15,7 @@ use crate::{
     sdl::*,
 };
 use std::{
-    collections::BTreeMap,
+    collections::BTreeSet,
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -231,7 +231,6 @@ struct LayerPlanKey {
 struct LayerPlan {
     key: LayerPlanKey,
     tiles: Vec<SDL_Rect>,
-    pen_blits: Option<Vec<(usize, SDL_Rect)>>,
 }
 
 #[derive(Default)]
@@ -479,7 +478,6 @@ impl Ink {
         let rgb = frame
             .color
             .map(laser.color.output_rgb(frame.renderer.extended));
-        let inverse_lifetime = LASER_LIFETIME.as_secs_f32().recip();
         self.painter.samples.clear();
         for trail in app.input.laser.values() {
             for sample in trail {
@@ -487,8 +485,9 @@ impl Ink {
                     self.painter.paint_laser_segment(frame, &laser, rgb)?;
                 }
                 self.painter.samples.push(Point {
-                    pressure: (1. - now.duration_since(sample.at).as_secs_f32() * inverse_lifetime)
-                        .max(0.),
+                    pressure: 1.
+                        - now.duration_since(sample.at).as_secs_f32()
+                            / LASER_LIFETIME.as_secs_f32(),
                     ..sample.point
                 });
             }
@@ -527,7 +526,7 @@ impl Ink {
                 color,
                 pixels: window.pixel_size(),
                 scale,
-                aa: antialias(scale),
+                aa: 0.8 / scale[0].max(scale[1]),
                 extended_budget: 0,
                 clip: None,
             };
@@ -603,7 +602,7 @@ impl Ink {
             self.invalidate_layer();
             return Ok(());
         };
-        let region = aligned_region(frame.pixels, coverage, CACHE_ALIGNMENT);
+        let region = cache_region(frame.pixels, coverage);
         let size = [region.w, region.h];
         let target = (size, format);
         let key = LayerPlanKey {
@@ -620,7 +619,7 @@ impl Ink {
         let plan = match &mut self.plan {
             Some(plan) if plan.key == key => plan,
             slot => {
-                let mut tiles = occupied_tiles(frame, &app.history, region, software);
+                let mut tiles = occupied_tiles(frame, &app.history, region);
                 if software {
                     let bands = ink_bands(frame, &app.history, region);
                     if !bands.is_empty()
@@ -630,17 +629,8 @@ impl Ink {
                         tiles = bands;
                     }
                 }
-                let pen_blits = if software {
-                    software_pen_blits(frame, &app.history, region, coverage, &tiles)
-                } else {
-                    None
-                };
                 self.unavailable_at = None;
-                slot.insert(LayerPlan {
-                    key,
-                    tiles,
-                    pen_blits,
-                })
+                slot.insert(LayerPlan { key, tiles })
             }
         };
         if renderer.extended
@@ -762,16 +752,6 @@ impl Ink {
         };
         renderer.with_pixel_scale_and_clip(frame.scale, frame.clip.as_ref(), || {
             renderer.with_color_scale(revision_white_scale(layer), || {
-                // Preview erasures can add antialiased ends that were not
-                // part of the original mesh. Their tiles use the full bounds.
-                if let Some(blits) = &plan.pen_blits
-                    && app.input.pending_erasures.is_empty()
-                {
-                    return blits.iter().try_for_each(|&(index, area)| {
-                        pixel_intersection(area, visible)
-                            .map_or(Ok(()), |area| layer.tiles[index].draw(renderer, area))
-                    });
-                }
                 layer
                     .tiles
                     .iter()
@@ -873,35 +853,22 @@ fn pixel_intersection(a: SDL_Rect, b: SDL_Rect) -> Option<SDL_Rect> {
 
 // Store only bands that can contain ink. Bands are disjoint in device
 // pixels, so no pixel is blended twice.
-struct BandCoverage {
-    region: SDL_Rect,
-    spans: [(i32, i32, u32); MAX_INK_BANDS],
-    count: usize,
-}
-
-impl BandCoverage {
-    fn new(region: SDL_Rect) -> Option<Self> {
-        let count = ((region.h - 1) / INK_BAND_HEIGHT + 1) as usize;
-        if count > MAX_INK_BANDS || rect_area(region) <= i64::from(INK_TILE_EDGE).pow(2) {
-            return None;
-        }
-        Some(Self {
-            region,
-            spans: [(i32::MAX, i32::MIN, 0); MAX_INK_BANDS],
-            count,
-        })
+fn ink_bands(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec<SDL_Rect> {
+    let count = (region.h - 1) / INK_BAND_HEIGHT + 1;
+    if count as usize > MAX_INK_BANDS || rect_area(region) <= i64::from(INK_TILE_EDGE).pow(2) {
+        return Vec::new();
     }
-
-    fn include(&mut self, area: SDL_Rect) {
-        let Some(area) = pixel_intersection(self.region, area) else {
-            return;
+    let mut spans = [(i32::MAX, i32::MIN, 0_u32); MAX_INK_BANDS];
+    visit_ink_regions(frame, history, |area| {
+        let Some(area) = pixel_intersection(region, area) else {
+            return true;
         };
-        let first = ((area.y - self.region.y) / INK_BAND_HEIGHT) as usize;
-        let last = ((area.y + area.h - 1 - self.region.y) / INK_BAND_HEIGHT) as usize;
+        let first = ((area.y - region.y) / INK_BAND_HEIGHT) as usize;
+        let last = ((area.y + area.h - 1 - region.y) / INK_BAND_HEIGHT) as usize;
         for (row, (left, right, covered_rows)) in
-            self.spans.iter_mut().enumerate().take(last + 1).skip(first)
+            spans.iter_mut().enumerate().take(last + 1).skip(first)
         {
-            let band_top = self.region.y + row as i32 * INK_BAND_HEIGHT;
+            let band_top = region.y + row as i32 * INK_BAND_HEIGHT;
             let top = band_top.max(area.y);
             let bottom = band_top
                 .saturating_add(INK_BAND_HEIGHT)
@@ -911,87 +878,20 @@ impl BandCoverage {
             let bits = u32::MAX >> (INK_BAND_HEIGHT - (bottom - top));
             *covered_rows |= bits << (top - band_top);
         }
-    }
-
-    fn bands(&self) -> Option<Vec<SDL_Rect>> {
-        let spans = &self.spans[..self.count];
-        // Try a coarser layout if splitting every gap exceeds the budget.
-        collect_ink_bands(spans, self.region.y, true)
-            .or_else(|| collect_ink_bands(spans, self.region.y, false))
-    }
-}
-
-fn ink_bands(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec<SDL_Rect> {
-    let Some(mut coverage) = BandCoverage::new(region) else {
-        return Vec::new();
-    };
-    visit_ink_regions(frame, history, |area| {
-        coverage.include(area);
         true
     });
-    let bands = coverage.bands().unwrap_or_default();
+    let spans = &spans[..count as usize];
+    // Keep the coarser layout available when splitting every transparent gap
+    // would exceed the texture budget and force a much larger grid.
+    let bands = collect_ink_bands(spans, region.y, true)
+        .or_else(|| collect_ink_bands(spans, region.y, false))
+        .unwrap_or_default();
+    // Leave dense pages on the single blit path.
     let painted = bands.iter().copied().map(rect_area).sum::<i64>();
     if painted * 4 >= rect_area(region) * 3 {
         return Vec::new();
     }
     bands
-}
-
-fn software_pen_blits(
-    frame: &Frame<'_>,
-    history: &History,
-    region: SDL_Rect,
-    visible: SDL_Rect,
-    tiles: &[SDL_Rect],
-) -> Option<Vec<(usize, SDL_Rect)>> {
-    // Keep planning bounded. Other tools and pen paths that merge samples
-    // keep the conservative bounds used to allocate and repair the textures.
-    let strokes = history.strokes();
-    if strokes.len() > CACHE_STROKES || history.point_count() > SOFTWARE_REPLAY_POINTS {
-        return None;
-    }
-    let mut coverage = BandCoverage::new(region)?;
-    let index = history.stroke_index();
-    if !strokes.iter().zip(index.bounds()).all(|(stroke, bounds)| {
-        stroke.tool == Tool::Pen && bounds.is_some_and(StrokeBounds::samples_are_distinct)
-    }) {
-        return None;
-    }
-    for stroke in strokes {
-        for range in geometry::mesh_ranges(
-            stroke.points.len(),
-            STROKE_BLOCK_SEGMENTS,
-            None::<fn(usize) -> usize>,
-        ) {
-            let bounds = geometry::pen_ribbon_bounds(stroke, range, frame.aa)?;
-            // The ribbon bounds already include the fringe. Leave one device pixel
-            // for SDL's integer vertex conversion and floating-point rounding.
-            if let Some(area) = rounded_pixel_bounds(bounds, frame.pixels, frame.scale, 1.) {
-                coverage.include(area);
-            }
-        }
-    }
-    let bands = coverage.bands()?;
-    let mut blits = Vec::new();
-    let (mut full, mut covered) = (0, 0);
-    for (index, &tile) in tiles.iter().enumerate() {
-        let Some(tile) = pixel_intersection(tile, visible) else {
-            continue;
-        };
-        full += rect_area(tile);
-        for &band in &bands {
-            if let Some(area) = pixel_intersection(tile, band) {
-                blits.push((index, area));
-                covered += rect_area(area);
-                if blits.len() > MAX_INK_TILES * 2 {
-                    return None;
-                }
-            }
-        }
-    }
-    // Additional SDL copies pay off only when they avoid a meaningful amount
-    // of blending. An empty plan falls back to the conservative tile draws.
-    (!blits.is_empty() && covered * 10 <= full * 9).then_some(blits)
 }
 
 fn collect_ink_bands(
@@ -1074,53 +974,15 @@ fn visit_ink_regions(
     true
 }
 
-fn occupied_tiles(
-    frame: &Frame<'_>,
-    history: &History,
-    region: SDL_Rect,
-    software: bool,
-) -> Vec<SDL_Rect> {
+fn occupied_tiles(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec<SDL_Rect> {
     if rect_area(region) <= i64::from(INK_TILE_EDGE).pow(2) {
         return vec![region];
     }
-    let mut occupied = BTreeMap::<_, SDL_Rect>::new();
+    let mut occupied = BTreeSet::new();
     let fits = visit_ink_regions(frame, history, |rect| {
-        // Keep the hardware grid stable. Software blending pays for the
-        // transparent area too, so align just the part of each cell with ink.
-        let coverage = if software {
-            aligned_region(frame.pixels, rect, INK_BAND_HEIGHT)
-        } else {
-            rect
-        };
-        let Some(coverage) = pixel_intersection(region, coverage) else {
-            return true;
-        };
-        for row in coverage.y / INK_TILE_EDGE..=(coverage.y + coverage.h - 1) / INK_TILE_EDGE {
-            for column in coverage.x / INK_TILE_EDGE..=(coverage.x + coverage.w - 1) / INK_TILE_EDGE
-            {
-                let cell = SDL_Rect {
-                    x: column * INK_TILE_EDGE,
-                    y: row * INK_TILE_EDGE,
-                    w: INK_TILE_EDGE,
-                    h: INK_TILE_EDGE,
-                };
-                let bounds = if software { coverage } else { region };
-                let Some(tile) = pixel_intersection(bounds, cell) else {
-                    continue;
-                };
-                occupied
-                    .entry((row, column))
-                    .and_modify(|prior| {
-                        let x = prior.x.min(tile.x);
-                        let y = prior.y.min(tile.y);
-                        *prior = SDL_Rect {
-                            x,
-                            y,
-                            w: (prior.x + prior.w).max(tile.x + tile.w) - x,
-                            h: (prior.y + prior.h).max(tile.y + tile.h) - y,
-                        };
-                    })
-                    .or_insert(tile);
+        for row in rect.y / INK_TILE_EDGE..=(rect.y + rect.h - 1) / INK_TILE_EDGE {
+            for column in rect.x / INK_TILE_EDGE..=(rect.x + rect.w - 1) / INK_TILE_EDGE {
+                occupied.insert((row, column));
                 if occupied.len() > MAX_INK_TILES {
                     return false;
                 }
@@ -1131,7 +993,22 @@ fn occupied_tiles(
     if !fits {
         return vec![region];
     }
-    let tiles: Vec<_> = occupied.into_values().collect();
+    let tiles: Vec<_> = occupied
+        .into_iter()
+        .map(|(row, column)| {
+            let x = column * INK_TILE_EDGE;
+            let y = row * INK_TILE_EDGE;
+            let left = x.max(region.x);
+            let top = y.max(region.y);
+            SDL_Rect {
+                x: left,
+                y: top,
+                w: (x + INK_TILE_EDGE).min(region.x + region.w) - left,
+                h: (y + INK_TILE_EDGE).min(region.y + region.h) - top,
+            }
+        })
+        .filter(|tile| tile.w > 0 && tile.h > 0)
+        .collect();
     let tiled_pixels = tiles.iter().copied().map(rect_area).sum::<i64>();
     if tiles.is_empty() || tiled_pixels * 4 >= rect_area(region) * 3 {
         vec![region]
@@ -1144,12 +1021,13 @@ fn document_needs_layer(app: &App) -> bool {
     app.history.strokes().len() >= CACHE_STROKES || app.history.point_count() >= CACHE_POINTS
 }
 
-fn aligned_region(surface: [i32; 2], pixels: SDL_Rect, alignment: i32) -> SDL_Rect {
-    let left = pixels.x / alignment * alignment;
-    let top = pixels.y / alignment * alignment;
+fn cache_region(surface: [i32; 2], pixels: SDL_Rect) -> SDL_Rect {
+    let left = pixels.x / CACHE_ALIGNMENT * CACHE_ALIGNMENT;
+    let top = pixels.y / CACHE_ALIGNMENT * CACHE_ALIGNMENT;
     let align_end = |end: i32, limit: i32| {
-        ((i64::from(end) + i64::from(alignment) - 1) / i64::from(alignment) * i64::from(alignment))
-            .min(i64::from(limit)) as i32
+        ((i64::from(end) + i64::from(CACHE_ALIGNMENT) - 1) / i64::from(CACHE_ALIGNMENT)
+            * i64::from(CACHE_ALIGNMENT))
+        .min(i64::from(limit)) as i32
     };
     SDL_Rect {
         x: left,
@@ -1171,98 +1049,16 @@ fn dirty_rect(frame: &Frame<'_>, bounds: Bounds) -> Option<SDL_Rect> {
     pixel_bounds(bounds, frame.pixels, frame.scale, frame.aa)
 }
 
-// The software renderer rasterizes every ribbon triangle on the CPU. Remove
-// redundant samples within short spans while bounding positional and fade error.
-fn simplify_laser(samples: &mut Vec<Point>, scale: [f32; 2]) {
-    const SPAN: usize = 16;
-    if samples.len() <= 4 {
-        return;
-    }
-    // Keep the original endpoint tangents for the round caps.
-    let end = samples.len() - 2;
-    let tip = samples[end + 1];
-    let mut write = 2;
-    for first in (1..end).step_by(SPAN) {
-        let last = (first + SPAN).min(end);
-        let mut keep = laser_sample_mask(&samples[first..=last], scale) >> 1;
-        while keep != 0 {
-            let offset = keep.trailing_zeros() as usize + 1;
-            samples[write] = samples[first + offset];
-            write += 1;
-            keep &= keep - 1;
-        }
-    }
-    samples[write] = tip;
-    samples.truncate(write + 1);
-}
-
-fn laser_sample_mask(samples: &[Point], [sx, sy]: [f32; 2]) -> u32 {
-    const PIXEL_ERROR: f32 = 0.25;
-    const ALPHA_ERROR: f32 = 2. / 255.;
-    let last = samples.len() - 1;
-    let a = samples[0];
-    let b = samples[last];
-    let dx = (b.x - a.x) * sx;
-    let dy = (b.y - a.y) * sy;
-    let length_sq = dx * dx + dy * dy;
-    if !length_sq.is_finite() || length_sq <= f32::EPSILON {
-        return (1 << samples.len()) - 1;
-    }
-    let position_weight = ALPHA_ERROR / (PIXEL_ERROR * PIXEL_ERROR);
-    let alpha_delta = b.pressure - a.pressure;
-    let mut worst_error = ALPHA_ERROR * length_sq;
-    let mut split = None;
-    let mut previous = 0.;
-    for (index, point) in samples.iter().enumerate().take(last).skip(1) {
-        let x = (point.x - a.x) * sx;
-        let y = (point.y - a.y) * sy;
-        let along = x * dx + y * dy;
-        let cross = x * dy - y * dx;
-        let alpha_error = (point.pressure - a.pressure) * length_sq - alpha_delta * along;
-        if !along.is_finite() || along <= previous || along >= length_sq {
-            split = Some(index);
-            break;
-        }
-        let error = (cross * cross * position_weight).max(alpha_error.abs());
-        if error > worst_error {
-            worst_error = error;
-            split = Some(index);
-        }
-        previous = along;
-    }
-    if let Some(index) = split {
-        laser_sample_mask(&samples[..=index], [sx, sy])
-            | (laser_sample_mask(&samples[index..], [sx, sy]) << index)
-    } else {
-        1 | (1 << last)
-    }
-}
-
 fn antialias(scale: [f32; 2]) -> f32 {
     0.8 / scale[0].max(scale[1])
 }
 
 fn pixel_bounds(bounds: Bounds, pixels: [i32; 2], scale: [f32; 2], aa: f32) -> Option<SDL_Rect> {
-    rounded_pixel_bounds(
-        bounds.padded(aa + 2. / scale[0].min(scale[1])),
-        pixels,
-        scale,
-        0.,
-    )
-}
-
-fn rounded_pixel_bounds(
-    bounds: Bounds,
-    pixels: [i32; 2],
-    scale: [f32; 2],
-    padding: f32,
-) -> Option<SDL_Rect> {
-    let min: [i32; 2] = std::array::from_fn(|i| {
-        ((bounds.min[i] * scale[i] - padding).floor() as i32).clamp(0, pixels[i])
-    });
-    let max: [i32; 2] = std::array::from_fn(|i| {
-        ((bounds.max[i] * scale[i] + padding).ceil() as i32).clamp(0, pixels[i])
-    });
+    let bounds = bounds.padded(aa + 2. / scale[0].min(scale[1]));
+    let min: [i32; 2] =
+        std::array::from_fn(|i| ((bounds.min[i] * scale[i]).floor() as i32).clamp(0, pixels[i]));
+    let max: [i32; 2] =
+        std::array::from_fn(|i| ((bounds.max[i] * scale[i]).ceil() as i32).clamp(0, pixels[i]));
     (min[0] < max[0] && min[1] < max[1]).then_some(SDL_Rect {
         x: min[0],
         y: min[1],
@@ -1526,9 +1322,6 @@ impl StrokePainter {
         rgb: [f32; 3],
     ) -> Result<(), String> {
         if !self.samples.is_empty() {
-            if frame.renderer.name == "software" {
-                simplify_laser(&mut self.samples, frame.scale);
-            }
             self.draw_ribbon(frame, laser, rgb, None, RibbonInput::default(), None)?;
             self.samples.clear();
         }
@@ -2025,158 +1818,6 @@ mod tests {
     }
 
     #[test]
-    fn software_pen_blits_skip_empty_space_without_changing_translucent_pixels() -> TestResult {
-        let canvas = TestCanvas::new([1920, 1080])?;
-        let mut app = app();
-        app.history.append(profiled_pen_strokes(1.));
-        let mut frame = canvas.frame();
-        let mut ink = Ink::default();
-        let bg = [0.25, 0.4, 0.7, 0.5];
-        canvas.renderer.clear(bg)?;
-        ink.committed(&frame, &mut app)?;
-        let plan = ink.plan.as_ref().ok_or("Missing pen cache plan")?;
-        assert!(plan.pen_blits.is_some());
-        let cached = canvas.pixels()?;
-
-        let region = plan.key.region;
-        canvas.renderer.clear(bg)?;
-        let texture = Texture::new(
-            &canvas.renderer,
-            [region.w, region.h],
-            SDL_TEXTUREACCESS_TARGET,
-            SDL_BLENDMODE_BLEND_PREMULTIPLIED,
-        )?;
-        canvas.renderer.with_target(&texture, || {
-            StrokePainter::default().repaint_layer(&frame, &app, region, None, None, 1.)
-        })?;
-        InkTile {
-            texture,
-            region,
-            fresh: false,
-        }
-        .draw(&canvas.renderer, region)?;
-        assert!(cached == canvas.pixels()?, "Pen cache changed the pixels");
-
-        let clip = SDL_Rect {
-            x: 120,
-            y: 53,
-            w: 65,
-            h: 50,
-        };
-        frame.clip = Some(clip);
-        canvas.renderer.clear(bg)?;
-        canvas.renderer.try_set_clip_rect(Some(&clip))?;
-        ink.committed(&frame, &mut app)?;
-        let clipped = canvas.pixels()?;
-        let expected_ink = pixel_intersection(region, clip).ok_or("Clip missed the ink")?;
-        for (y, (whole, partial)) in cached
-            .as_chunks::<1920>()
-            .0
-            .iter()
-            .zip(clipped.as_chunks::<1920>().0)
-            .enumerate()
-        {
-            for (x, (&whole, &partial)) in whole.iter().zip(partial).enumerate() {
-                let inside = (expected_ink.x..expected_ink.x + expected_ink.w)
-                    .contains(&(x as i32))
-                    && (expected_ink.y..expected_ink.y + expected_ink.h).contains(&(y as i32));
-                assert_eq!(partial, if inside { whole } else { cached[0] });
-            }
-        }
-        Ok(())
-    }
-
-    fn sparse_columns() -> impl Iterator<Item = Stroke> {
-        (0..24).flat_map(|row| {
-            [32., 1792.].into_iter().map(move |left| Stroke {
-                tool: Tool::Pen,
-                color: InkColor::from_rgb8([80, 160, 240]),
-                width: 4.,
-                opacity: 0.8,
-                pressure_curve: 1.,
-                pressure_enabled: true,
-                points: (0..180)
-                    .map(|i| {
-                        Point::new(
-                            left + i as f32 * 0.5,
-                            12. + row as f32 * 72. + (i as f32 / 8.).sin() * 3.,
-                            (i % 100) as f32 / 100.,
-                            [0.; 2],
-                        )
-                    })
-                    .collect(),
-            })
-        })
-    }
-
-    #[test]
-    fn sparse_column_cache_skips_the_empty_middle_and_preserves_pixels() -> TestResult {
-        let canvas = TestCanvas::new([1920, 1800])?;
-        let mut app = app();
-        app.history.append(sparse_columns());
-        let frame = canvas.frame();
-        let mut ink = Ink::default();
-        canvas.history(&mut ink, &mut app)?;
-        let plan = ink
-            .plan
-            .as_ref()
-            .ok_or("Missing sparse-column cache plan")?;
-        assert!(plan.tiles.len() > 1);
-        assert!(
-            plan.tiles
-                .iter()
-                .all(|tile| tile.x + tile.w <= 160 || tile.x >= 1760)
-        );
-        let cached = canvas.pixels()?;
-
-        canvas.renderer.clear([0.; 4])?;
-        let region = plan.key.region;
-        let texture = Texture::new(
-            &canvas.renderer,
-            [region.w, region.h],
-            SDL_TEXTUREACCESS_TARGET,
-            SDL_BLENDMODE_BLEND_PREMULTIPLIED,
-        )?;
-        canvas.renderer.with_target(&texture, || {
-            StrokePainter::default().repaint_layer(&frame, &app, region, None, None, 1.)
-        })?;
-        InkTile {
-            texture,
-            region,
-            fresh: false,
-        }
-        .draw(&canvas.renderer, region)?;
-        assert!(
-            cached == canvas.pixels()?,
-            "Sparse columns differ from one full texture"
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "software renderer sparse-column profiling workload"]
-    fn profile_software_sparse_columns() -> TestResult {
-        const FRAMES: u32 = 120;
-        let canvas = TestCanvas::new([1920, 1800])?;
-        let mut app = app();
-        app.history.append(sparse_columns());
-        let mut ink = Ink::default();
-        canvas.history(&mut ink, &mut app)?;
-        canvas.renderer.present()?;
-        let started = Instant::now();
-        for _ in 0..FRAMES {
-            canvas.history(&mut ink, &mut app)?;
-            canvas.renderer.present()?;
-        }
-        println!(
-            "SPARSE_PROFILE,{FRAMES},{:.3},{}",
-            started.elapsed().as_secs_f64() * 1000. / f64::from(FRAMES),
-            ink.cached_bytes()
-        );
-        Ok(())
-    }
-
-    #[test]
     #[ignore = "software append preparation profiling workload"]
     fn profile_software_replay_append() -> TestResult {
         const APPEND_FROM: usize = 12;
@@ -2211,46 +1852,6 @@ mod tests {
             println!(
                 "APPEND_PROFILE,{mode},{samples},{:.3}",
                 total.as_secs_f64() * 1_000_000. / samples as f64
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "software renderer coverage planning benchmark"]
-    fn profile_software_pen_plan() -> TestResult {
-        const PLANS: u32 = 160;
-        for size in [[1920, 1080], [3840, 2160]] {
-            let canvas = TestCanvas::new(size)?;
-            let mut app = app();
-            app.history
-                .append(profiled_pen_strokes(size[0] as f32 / 1920.));
-            let frame = canvas.frame();
-            let mut ink = Ink::default();
-            canvas.history(&mut ink, &mut app)?;
-            let plan = ink.plan.as_ref().ok_or("Missing software coverage plan")?;
-            let coverage = ink
-                .bounds
-                .get(&app.history)
-                .and_then(|bounds| dirty_rect(&frame, bounds))
-                .ok_or("Missing software ink bounds")?;
-            let started = Instant::now();
-            for _ in 0..PLANS {
-                let blits = software_pen_blits(
-                    &frame,
-                    &app.history,
-                    plan.key.region,
-                    coverage,
-                    &plan.tiles,
-                )
-                .ok_or("No software pen blits")?;
-                std::hint::black_box(blits);
-            }
-            println!(
-                "PLAN_PROFILE,{},{},{PLANS},{:.6}",
-                size[0],
-                size[1],
-                started.elapsed().as_secs_f64() * 1000. / f64::from(PLANS)
             );
         }
         Ok(())
@@ -2521,7 +2122,6 @@ mod tests {
             plan: Some(LayerPlan {
                 key: plan.key,
                 tiles: vec![plan.key.region],
-                pen_blits: None,
             }),
             ..Ink::default()
         };
@@ -2890,7 +2490,6 @@ mod tests {
             plan: Some(LayerPlan {
                 key: plan.key,
                 tiles: vec![region],
-                pen_blits: None,
             }),
             ..Ink::default()
         };
@@ -2899,27 +2498,6 @@ mod tests {
         full.committed(&frame, &mut app)?;
         assert!(sparse == canvas.pixels()?);
         Ok(())
-    }
-
-    #[test]
-    fn software_laser_discards_redundant_samples_but_keeps_caps_turns_and_fade() {
-        let mut samples: Vec<_> = (0..35)
-            .map(|x| {
-                Point::new(
-                    x as f32,
-                    if x == 12 { 3. } else { 0. },
-                    if x == 24 { 0.4 } else { 1. - x as f32 / 100. },
-                    [0.; 2],
-                )
-            })
-            .collect();
-        simplify_laser(&mut samples, [1.25, 2.]);
-        let positions: Vec<_> = samples.iter().map(|point| point.x as u32).collect();
-        assert!(positions.len() < 18, "{positions:?}");
-        for x in [0, 1, 12, 24, 33, 34] {
-            assert!(positions.contains(&x), "{positions:?} lost point {x}");
-        }
-        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]

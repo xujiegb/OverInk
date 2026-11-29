@@ -75,7 +75,7 @@ enum SelectionEvent {
 
 impl SelectionEvent {
     fn from_sdl(
-        event: &SdlEvent,
+        event: &SDL_Event,
         window: SDL_WindowID,
         size: [f32; 2],
         touch_enabled: bool,
@@ -514,7 +514,7 @@ impl Screenshot {
     // Keep mouse hover feedback, but don't re-render the fullscreen screenshot
     // for movement within one highlighted button or an inert screen region.
     // Button-down/drag motion must continue reaching egui for click cancellation.
-    pub fn ignores_hover_motion(&self, event: &SdlEvent, buttons_released: bool) -> bool {
+    pub fn ignores_hover_motion(&self, event: &SDL_Event, buttons_released: bool) -> bool {
         if !self.ready() || !buttons_released {
             return false;
         }
@@ -530,7 +530,7 @@ impl Screenshot {
                 && self.menu_rect.is_some_and(|rect| !rect.contains(point)))
     }
 
-    pub fn event(&mut self, event: &SdlEvent, window: &Window, touch_enabled: bool) -> bool {
+    pub fn event(&mut self, event: &SDL_Event, window: &Window, touch_enabled: bool) -> bool {
         if !self.selecting() {
             return false;
         }
@@ -1191,14 +1191,14 @@ mod tests {
             hovered_button: Some(Rect::from_min_size(pos2(25., 25.), vec2(40., 30.))),
             ..Default::default()
         };
-        let motion = |x, y| {
-            SdlEvent::from(SDL_MouseMotionEvent {
+        let motion = |x, y| SDL_Event {
+            motion: SDL_MouseMotionEvent {
                 r#type: SDL_EVENT_MOUSE_MOTION,
                 windowID: SDL_WindowID(1),
                 x,
                 y,
                 ..Default::default()
-            })
+            },
         };
         // The UI has already highlighted the same button.
         assert!(screenshot.ignores_hover_motion(&motion(40., 35.), true));
@@ -1474,26 +1474,26 @@ mod tests {
             stage: Stage::Selecting(None),
             ..Default::default()
         };
-        let pen = |ty, x, y| {
-            SdlEvent::from(SDL_PenTouchEvent {
+        let pen = |ty, x, y| SDL_Event {
+            ptouch: SDL_PenTouchEvent {
                 r#type: ty,
                 which: SDL_PenID(7),
                 x,
                 y,
                 ..Default::default()
-            })
+            },
         };
-        let touch = |ty, finger, x, y| {
-            SdlEvent::from(SDL_TouchFingerEvent {
+        let touch = |ty, finger, x, y| SDL_Event {
+            tfinger: SDL_TouchFingerEvent {
                 r#type: ty,
                 touchID: SDL_TouchID(3),
                 fingerID: SDL_FingerID(finger),
                 x,
                 y,
                 ..Default::default()
-            })
+            },
         };
-        let send = |shot: &mut Screenshot, event: SdlEvent| {
+        let send = |shot: &mut Screenshot, event: SDL_Event| {
             SelectionEvent::from_sdl(&event, SDL_WindowID(0), size, true)
                 .is_some_and(|event| shot.select(event, size))
         };
@@ -1504,12 +1504,14 @@ mod tests {
         ));
         assert!(!send(
             &mut screenshot,
-            SdlEvent::from(SDL_MouseButtonEvent {
-                r#type: SDL_EVENT_MOUSE_BUTTON_UP,
-                which: SDL_PEN_MOUSEID,
-                button: SDL_BUTTON_LEFT as u8,
-                ..Default::default()
-            })
+            SDL_Event {
+                button: SDL_MouseButtonEvent {
+                    r#type: SDL_EVENT_MOUSE_BUTTON_UP,
+                    which: SDL_PEN_MOUSEID,
+                    button: SDL_BUTTON_LEFT as u8,
+                    ..Default::default()
+                }
+            }
         ));
         assert!(send(&mut screenshot, pen(SDL_EVENT_PEN_UP, 220., 60.)));
         assert!(matches!(screenshot.stage, Stage::Preparing(rect)
@@ -1532,14 +1534,16 @@ mod tests {
         assert!(send(&mut screenshot, pen(SDL_EVENT_PEN_DOWN, 10., 20.)));
         assert!(send(
             &mut screenshot,
-            SdlEvent::from(SDL_PenTouchEvent {
-                r#type: SDL_EVENT_PEN_UP,
-                windowID: SDL_WindowID(2),
-                which: SDL_PenID(7),
-                x: 80.,
-                y: 60.,
-                ..Default::default()
-            })
+            SDL_Event {
+                ptouch: SDL_PenTouchEvent {
+                    r#type: SDL_EVENT_PEN_UP,
+                    windowID: SDL_WindowID(2),
+                    which: SDL_PenID(7),
+                    x: 80.,
+                    y: 60.,
+                    ..Default::default()
+                },
+            }
         ));
         assert!(matches!(screenshot.stage, Stage::Selecting(None)));
         assert!(send(

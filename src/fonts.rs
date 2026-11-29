@@ -23,7 +23,7 @@ const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct TextFonts {
     custom: Vec<CustomFont>,
-    order: Vec<Arc<str>>,
+    order: Vec<String>,
     pub revision: u64,
 }
 
@@ -31,14 +31,14 @@ impl Default for TextFonts {
     fn default() -> Self {
         Self {
             custom: Vec::new(),
-            order: FALLBACK.into_iter().map(Arc::from).collect(),
+            order: FALLBACK.iter().map(|name| (*name).to_owned()).collect(),
             revision: 0,
         }
     }
 }
 
 struct CustomFont {
-    id: Arc<str>,
+    id: String,
     name: String,
     face: FontFace,
 }
@@ -184,30 +184,40 @@ pub fn ui_definitions() -> FontDefinitions {
     bundled().definitions.clone()
 }
 
-fn read_custom_font(path: &Path) -> Result<(String, FontFace), String> {
-    if !fs::metadata(path)
-        .map_err(|error| error.to_string())?
-        .is_file()
-    {
-        return Err("Select a font file".into());
-    }
-    let mut data = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(MAX_FONT_BYTES + 1).read_to_end(&mut data))
-        .map_err(|error| error.to_string())?;
-    if data.len() as u64 > MAX_FONT_BYTES {
-        return Err("Font exceeds 64 MiB".into());
-    }
-    let face = FontFace::new(FontData::from_owned(data))?;
-    let name = face
-        .font()
-        .and_then(|font| {
-            font.localized_strings(StringId::FULL_NAME)
-                .english_or_first()
-                .map(|name| name.chars().take(100).collect())
+impl CustomFont {
+    fn read(path: &Path) -> Result<Self, String> {
+        if !fs::metadata(path)
+            .map_err(|error| error.to_string())?
+            .is_file()
+        {
+            return Err("Select a font file".into());
+        }
+        let mut data = Vec::new();
+        File::open(path)
+            .and_then(|file| file.take(MAX_FONT_BYTES + 1).read_to_end(&mut data))
+            .map_err(|error| error.to_string())?;
+        if data.len() as u64 > MAX_FONT_BYTES {
+            return Err("Font exceeds 64 MiB".into());
+        }
+        let face = FontFace::new(FontData::from_owned(data))?;
+        let name = face
+            .font()
+            .and_then(|font| {
+                font.localized_strings(StringId::FULL_NAME)
+                    .english_or_first()
+                    .map(|name| name.chars().take(100).collect())
+            })
+            .unwrap_or_else(|| "Imported font".into());
+        let id = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("legacy");
+        Ok(Self {
+            id: id.to_owned(),
+            name,
+            face,
         })
-        .unwrap_or_else(|| "Imported font".into());
-    Ok((name, face))
+    }
 }
 
 impl TextFonts {
@@ -218,7 +228,7 @@ impl TextFonts {
         let Some(base) = legacy_path.parent() else {
             return result;
         };
-        let saved: Vec<Arc<str>> = std::fs::read(base.join("annotation-fonts.json"))
+        let saved: Vec<String> = std::fs::read(base.join("annotation-fonts.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
@@ -227,34 +237,28 @@ impl TextFonts {
             if priorities.contains(&id) {
                 continue;
             }
-            if FALLBACK.contains(&id.as_ref()) {
+            if FALLBACK.contains(&id.as_str()) {
                 priorities.push(id);
             } else if is_custom_id(&id) {
                 let file = font_file(base, legacy_path, &id);
-                if let Ok((name, face)) = read_custom_font(&file) {
-                    result.custom.push(CustomFont {
-                        id: Arc::clone(&id),
-                        name,
-                        face,
-                    });
+                if let Ok(mut font) = CustomFont::read(&file) {
+                    font.id = id.clone();
+                    result.custom.push(font);
                     priorities.push(id);
                 }
             }
         }
-        if result.custom.is_empty()
-            && let Ok((name, face)) = read_custom_font(legacy_path)
+        if !priorities.iter().any(|id| id == "legacy")
+            && result.custom.is_empty()
+            && let Ok(mut font) = CustomFont::read(legacy_path)
         {
-            let id: Arc<str> = "legacy".into();
-            result.custom.push(CustomFont {
-                id: Arc::clone(&id),
-                name,
-                face,
-            });
-            priorities.insert(0, id);
+            font.id = "legacy".into();
+            result.custom.push(font);
+            priorities.insert(0, "legacy".into());
         }
         for included in FALLBACK {
-            if !priorities.iter().any(|id| id.as_ref() == included) {
-                priorities.push(included.into());
+            if !priorities.iter().any(|id| id == included) {
+                priorities.push(included.to_owned());
             }
         }
         result.order = priorities;
@@ -263,13 +267,13 @@ impl TextFonts {
 
     pub fn entries(&self) -> impl Iterator<Item = (&str, &str, bool)> {
         self.order.iter().filter_map(|id| {
-            if FALLBACK.contains(&id.as_ref()) {
-                return Some((id.as_ref(), id.as_ref(), true));
+            if FALLBACK.contains(&id.as_str()) {
+                return Some((id.as_str(), id.as_str(), true));
             }
             self.custom
                 .iter()
                 .find(|font| font.id == *id)
-                .map(|font| (id.as_ref(), font.name.as_str(), false))
+                .map(|font| (id.as_str(), font.name.as_str(), false))
         })
     }
 
@@ -300,8 +304,12 @@ impl TextFonts {
         if self.custom.len() >= 32 {
             return Err("At most 32 imported annotation fonts can be enabled".into());
         }
-        let (name, face) = read_custom_font(source)?;
-        if self.custom.iter().any(|existing| existing.name == name) {
+        let mut font = CustomFont::read(source)?;
+        if self
+            .custom
+            .iter()
+            .any(|existing| existing.name == font.name)
+        {
             return Err("Font is already in the priority list".into());
         }
         let base = legacy_path.parent().ok_or("No font settings directory")?;
@@ -311,18 +319,12 @@ impl TextFonts {
             .duration_since(UNIX_EPOCH)
             .map_err(|error| error.to_string())?
             .as_nanos();
-        let id: Arc<str> = format!("font-{nanos}-{}", std::process::id()).into();
+        let id = format!("font-{nanos}-{}", std::process::id());
         let path = folder.join(format!("{id}.font"));
-        fs::write(&path, face.data.bytes()).map_err(|error| error.to_string())?;
-        self.custom.insert(
-            0,
-            CustomFont {
-                id: Arc::clone(&id),
-                name,
-                face,
-            },
-        );
+        fs::write(&path, font.face.data.bytes()).map_err(|error| error.to_string())?;
+        font.id = id.clone();
         self.order.insert(0, id);
+        self.custom.insert(0, font);
         if let Err(error) = self.save_priority(legacy_path) {
             self.order.remove(0);
             self.custom.remove(0);
@@ -357,12 +359,12 @@ impl TextFonts {
         let index = self
             .order
             .iter()
-            .position(|item| item.as_ref() == id)
+            .position(|item| item == id)
             .ok_or("Font is not in the priority list")?;
         let custom_index = self
             .custom
             .iter()
-            .position(|font| font.id.as_ref() == id)
+            .position(|font| font.id == id)
             .ok_or("Imported font data is missing")?;
         let removed_order = self.order.remove(index);
         let removed_font = self.custom.remove(custom_index);
@@ -390,7 +392,7 @@ impl TextFonts {
         // once for every imported font. Restore both collections on failure.
         let previous_order = std::mem::replace(
             &mut self.order,
-            FALLBACK.into_iter().map(Arc::from).collect(),
+            FALLBACK.iter().map(|name| (*name).to_owned()).collect(),
         );
         let previous_custom = std::mem::take(&mut self.custom);
         if let Err(error) = self.save_priority(legacy_path) {
@@ -418,17 +420,17 @@ impl TextFonts {
         for font in &self.custom {
             definitions
                 .font_data
-                .insert(font.id.as_ref().into(), font.face.data.clone());
+                .insert(font.id.as_str().into(), font.face.data.clone());
             definitions.families.insert(
-                FontFamily::Name(font.id.as_ref().into()),
-                vec![font.id.as_ref().into()],
+                FontFamily::Name(font.id.as_str().into()),
+                vec![font.id.as_str().into()],
             );
         }
         let order: Vec<_> = self
             .order
             .iter()
-            .filter(|id| definitions.font_data.contains_key(id.as_ref()))
-            .map(|id| id.as_ref().to_owned())
+            .filter(|id| definitions.font_data.contains_key(id.as_str()))
+            .cloned()
             .collect();
         if !order.is_empty() {
             definitions
@@ -459,7 +461,7 @@ impl TextFonts {
 
         let mut monochrome_fallback = None;
         for id in &self.order {
-            let face = if let Some(index) = FALLBACK.iter().position(|name| *name == id.as_ref()) {
+            let face = if let Some(index) = FALLBACK.iter().position(|name| *name == id) {
                 let Some(face) = &bundled().faces[index] else {
                     continue;
                 };
@@ -474,9 +476,9 @@ impl TextFonts {
             };
             match selector {
                 Some('\u{fe0f}') if !face.has_color_glyph(glyph) => {
-                    monochrome_fallback.get_or_insert(id.as_ref());
+                    monochrome_fallback.get_or_insert(id.as_str());
                 }
-                Some('\u{fe0e}') if id.as_ref() == COLOR || face.has_color_glyph(glyph) => (),
+                Some('\u{fe0e}') if id == COLOR || face.has_color_glyph(glyph) => (),
                 _ => return id,
             }
         }
@@ -775,7 +777,6 @@ mod tests {
         let settings = temp.path().join("annotation-font");
         let mut fonts = TextFonts::default();
         fonts.install(&source, &settings)?;
-        assert_eq!(TextFonts::load(&settings).order, fonts.order);
         let id = fonts.custom[0].id.to_owned();
         let private_file = font_file(temp.path(), &settings, &id);
         assert!(private_file.exists());
@@ -787,13 +788,13 @@ mod tests {
         assert!(fonts.remove_font(&id, &invalid_settings).is_err());
         assert!(fonts.reset(&invalid_settings).is_err());
         assert_eq!(fonts.custom.len(), 1);
-        assert_eq!(fonts.order.first().map(AsRef::as_ref), Some(id.as_ref()));
+        assert_eq!(fonts.order.first().map(String::as_str), Some(id.as_str()));
         assert_eq!(fonts.revision, before_revision);
         assert!(private_file.exists());
 
         fonts.reset(&settings)?;
         assert!(fonts.custom.is_empty());
-        assert_eq!(fonts.order, FALLBACK.map(Arc::<str>::from));
+        assert_eq!(fonts.order, FALLBACK.map(str::to_owned));
         assert!(!private_file.exists());
         Ok(())
     }

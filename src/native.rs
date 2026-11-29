@@ -34,8 +34,9 @@ pub fn set_controller_region(
     size: [i32; 2],
     hole: Option<crate::controller::Rect>,
 ) -> Result<(), String> {
-    use windows::Win32::Graphics::Gdi::{
-        CombineRgn, CreateRectRgn, DeleteObject, HGDIOBJ, RGN_DIFF, SetWindowRgn,
+    use windows::Win32::{
+        Foundation::HWND,
+        Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, HGDIOBJ, RGN_DIFF, SetWindowRgn},
     };
     // Calculate a bounded GDI subtraction before any native calls. The
     // rectangle's right/bottom edges are now guaranteed not to overflow i32.
@@ -43,14 +44,15 @@ pub fn set_controller_region(
         return Err("Invalid Win32 region dimensions".into());
     }
     let hole = hole.and_then(|hole| hole.clipped(size));
-    let hwnd = window
+    let hwnd_handle = window
         .win32_hwnd()
         .ok_or("No Win32 window handle")?
-        .as_hwnd();
+        .as_non_null();
     // SAFETY: The window remains live, and GDI region handles are checked
     // before use. This function destroys regions on failure and transfers
     // ownership to Windows only after SetWindowRgn succeeds.
     unsafe {
+        let hwnd = HWND(hwnd_handle.as_ptr());
         let region = if let Some(hole) = hole {
             let full = CreateRectRgn(0, 0, size[0], size[1]);
             let cut = CreateRectRgn(hole.x, hole.y, hole.x + hole.w, hole.y + hole.h);
@@ -90,7 +92,7 @@ impl Passthrough {
         #[cfg(target_pointer_width = "32")]
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW};
         use windows::Win32::{
-            Foundation::{ERROR_SUCCESS, GetLastError, SetLastError},
+            Foundation::{ERROR_SUCCESS, GetLastError, HWND, SetLastError},
             UI::WindowsAndMessaging::{
                 GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
                 SWP_NOZORDER, SetWindowPos, WS_EX_LAYERED, WS_EX_TRANSPARENT,
@@ -100,11 +102,12 @@ impl Passthrough {
         if self.applied == Some((window.id, pass)) {
             return Ok(());
         }
-        let hwnd = window
+        let identity = window
             .win32_hwnd()
             .ok_or("No Win32 window handle")?
-            .as_hwnd();
+            .as_non_null();
         self.invalidate();
+        let hwnd = HWND(identity.as_ptr());
         // SAFETY: The HWND is borrowed from the live SDL window; the typed
         // windows bindings preserve the system ABI. Clearing last-error
         // distinguishes a valid zero style from an API failure.
@@ -311,7 +314,7 @@ pub(crate) fn raise_win32_overlay(window: &Window) -> Result<(), String> {
 #[deny(clippy::undocumented_unsafe_blocks)]
 fn win32_overlay(command: Win32Overlay<'_>) -> Result<(), String> {
     use windows::Win32::{
-        Foundation::RECT,
+        Foundation::{HWND, RECT},
         Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow},
         UI::{
             Accessibility::SetWinEventHook,
@@ -332,7 +335,7 @@ fn win32_overlay(command: Win32Overlay<'_>) -> Result<(), String> {
             Win32Overlay::Raise(window) => {
                 let handle = window.win32_hwnd().ok_or("No Win32 window handle")?;
                 SetWindowPos(
-                    handle.as_hwnd(),
+                    HWND(handle.as_non_null().as_ptr()),
                     Some(HWND_TOPMOST),
                     0,
                     0,
@@ -415,12 +418,12 @@ pub fn controller_bounds(canvas: &Window, controller: &Window) -> Option<[f32; 4
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::{
-            Foundation::{POINT, RECT},
+            Foundation::{HWND, POINT, RECT},
             Graphics::Gdi::ScreenToClient,
             UI::WindowsAndMessaging::GetWindowRect,
         };
-        let window = controller.win32_hwnd()?.as_hwnd();
-        let surface = canvas.win32_hwnd()?.as_hwnd();
+        let window = HWND(controller.win32_hwnd()?.as_non_null().as_ptr());
+        let surface = HWND(canvas.win32_hwnd()?.as_non_null().as_ptr());
         let mut rect = RECT::default();
         // SAFETY: Both HWNDs belong to live SDL windows. RECT and POINT are
         // initialized, writable Win32 values. Typed bindings check the ABI.
