@@ -3168,6 +3168,9 @@ impl Renderer {
         let mut previous = 1.;
         self.run_command(RenderCommand::GetColorScale(&mut previous))?;
         let target = if relative { previous * scale } else { scale };
+        if target == previous {
+            return draw();
+        }
         self.run_command(RenderCommand::SetColorScale(target))?;
         let mut unwind_restore = RestoreOnDrop::new(|| {
             let _ = self.run_command(RenderCommand::SetColorScale(previous));
@@ -3190,11 +3193,8 @@ impl Renderer {
         vertices: &[SDL_Vertex],
         indices: &[u32],
     ) -> Result<(), String> {
-        if self.raw.is_none() {
-            return Err("Renderer has been destroyed".into());
-        }
         if vertices.is_empty() || indices.is_empty() {
-            return Ok(());
+            return self.raw.map(|_| ()).ok_or("Renderer has been destroyed".into());
         }
         let vertex_count =
             i32::try_from(vertices.len()).map_err(|_| "SDL geometry vertex count exceeds i32")?;

@@ -14,10 +14,7 @@ use crate::{
     },
     sdl::*,
 };
-use std::{
-    collections::BTreeSet,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 const ORDINARY_BACKGROUND: [f32; 4] = [0., 0., 0., 1. / 255.];
 const PAPER_SIZE: i32 = 64;
@@ -496,6 +493,20 @@ impl Ink {
 
     // Keep the final eraser frame until SDL has submitted its composition.
     pub(super) fn release_unused_layer(&mut self, app: &App) {
+        if app.history.strokes().is_empty()
+            && app.history.active.is_none()
+            && !app.input.has_contacts()
+            && app.input.pending_erasures.is_empty()
+            && app.input.laser.is_empty()
+        {
+            // A cleared page must not retain the previous large stroke's
+            // CPU mesh or native scratch textures until the next draw.
+            self.painter.samples = Vec::new();
+            self.painter.mesh = Mesh::default();
+            self.painter.vertices = Vec::new();
+            self.painter.marker_mask = None;
+            self.live = LiveRibbon::default();
+        }
         if self.activity.last_use.is_none()
             && self
                 .layer
@@ -976,13 +987,19 @@ fn occupied_tiles(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec
     if rect_area(region) <= i64::from(INK_TILE_EDGE).pow(2) {
         return vec![region];
     }
-    let mut occupied = BTreeSet::new();
+    let mut occupied = [(0, 0); MAX_INK_TILES];
+    let mut count = 0;
     let fits = visit_ink_regions(frame, history, |rect| {
         for row in rect.y / INK_TILE_EDGE..=(rect.y + rect.h - 1) / INK_TILE_EDGE {
             for column in rect.x / INK_TILE_EDGE..=(rect.x + rect.w - 1) / INK_TILE_EDGE {
-                occupied.insert((row, column));
-                if occupied.len() > MAX_INK_TILES {
-                    return false;
+                let key = (row, column);
+                if let Err(index) = occupied[..count].binary_search(&key) {
+                    if count == occupied.len() {
+                        return false;
+                    }
+                    occupied.copy_within(index..count, index + 1);
+                    occupied[index] = key;
+                    count += 1;
                 }
             }
         }
@@ -991,8 +1008,9 @@ fn occupied_tiles(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec
     if !fits {
         return vec![region];
     }
-    let tiles: Vec<_> = occupied
-        .into_iter()
+    let tiles: Vec<_> = occupied[..count]
+        .iter()
+        .copied()
         .map(|(row, column)| {
             let x = column * INK_TILE_EDGE;
             let y = row * INK_TILE_EDGE;
@@ -1782,6 +1800,25 @@ mod tests {
             self.renderer.clear([0.; 4])?;
             ink.committed(&self.frame(), app)
         }
+    }
+
+    #[test]
+    fn empty_page_releases_stroke_scratch_buffers() {
+        let app = app();
+        let mut ink = Ink::default();
+        ink.painter.samples.reserve(1024);
+        ink.painter.mesh.vertices.reserve(1024);
+        ink.painter.mesh.indices.reserve(4096);
+        ink.painter.vertices.reserve(1024);
+        ink.live.samples.reserve(1024);
+
+        ink.release_unused_layer(&app);
+
+        assert_eq!(ink.painter.samples.capacity(), 0);
+        assert_eq!(ink.painter.mesh.vertices.capacity(), 0);
+        assert_eq!(ink.painter.mesh.indices.capacity(), 0);
+        assert_eq!(ink.painter.vertices.capacity(), 0);
+        assert_eq!(ink.live.samples.capacity(), 0);
     }
 
     fn commit(app: &mut App, tool: Tool, rgb: [u8; 3], points: &[[f32; 2]]) {
