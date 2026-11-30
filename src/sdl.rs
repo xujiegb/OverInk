@@ -160,6 +160,7 @@ impl SdlNativeResult {
     result_value!(succeeded, Success, bool, false);
 
     result_value!(text, Text, Option<String>, None);
+    result_value!(window, Window, Option<NonNull<SDL_Window>>, None);
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     result_value!(native_pointer, NativePointer, Option<NonNull<c_void>>, None);
@@ -1291,13 +1292,9 @@ pub struct Window {
 impl Window {
     /// Resolve an ID just returned by an SDL window constructor.
     fn lookup_created(id: SDL_WindowID) -> Result<NonNull<SDL_Window>, String> {
-        match sdl_native(SdlNativeAction::LookupWindow(id)) {
-            SdlNativeResult::Window(Some(window)) => Ok(window),
-            _ => Err(format!(
-                "SDL could not find the window it just created: {}",
-                error()
-            )),
-        }
+        sdl_native(SdlNativeAction::LookupWindow(id))
+            .window()
+            .ok_or_else(|| format!("SDL could not find the window it just created: {}", error()))
     }
 
     /// Copy only a known numeric SDL window property; never expose a

@@ -1623,10 +1623,7 @@ impl StrokePainter {
                     renderer.with_target(mask, || {
                         let clear = [1., 1., 1., 0.];
                         let cropped = software
-                            && (local.x != 0
-                                || local.y != 0
-                                || local.w != tile_width
-                                || local.h != tile_height);
+                            && (local.x != 0 || local.y != 0 || [local.w, local.h] != size);
                         if cropped {
                             renderer.try_set_clip_rect(Some(&local))?;
                         }
@@ -1928,18 +1925,19 @@ fn submit_marker(
         }
     }
     let (edges, core) = indices.split_at(edge_count * 3);
-    let texture = GeometryTexture::Solid;
-    submit_geometry(renderer, texture, vertices, edges, queued)?;
-    renderer.with_opaque_geometry(!core.is_empty(), || {
-        submit_banded(
-            renderer,
-            target,
-            vertices,
-            core,
-            queued,
-            SOFTWARE_TRIANGLE_PIXELS / 4,
-        )
-    })
+    for (indices, opaque) in [(edges, false), (core, true)] {
+        renderer.with_opaque_geometry(opaque && !indices.is_empty(), || {
+            submit_banded(
+                renderer,
+                target,
+                vertices,
+                indices,
+                queued,
+                SOFTWARE_TRIANGLE_PIXELS / 4,
+            )
+        })?;
+    }
+    Ok(())
 }
 
 fn submit_geometry(
