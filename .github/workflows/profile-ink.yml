@@ -8,6 +8,25 @@ on:
       - 'src/app/canvas.rs'
       - 'src/app/canvas/**'
       - 'src/geometry.rs'
+      - 'src/sdl.rs'
+      - 'src/native.rs'
+      - 'src/sdl/**'
+      - 'src/picker/**'
+      - 'src/background/**'
+      - 'src/app/screenshot.rs'
+      - 'src/gui.rs'
+      - 'src/keyboard/**'
+      - 'src/toolbar/**'
+      - 'src/appearance/**'
+      - 'src/icc*.rs'
+      - 'src/language/**'
+      - 'src/appearance.rs'
+      - 'src/frame_rate.rs'
+      - 'src/settings_io.rs'
+      - 'src/touch.rs'
+      - 'src/gnome/dialog.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'src/model.rs'
       - 'src/model/**'
       - '.github/workflows/profile-ink.yml'
@@ -27,6 +46,10 @@ jobs:
       CARGO_PROFILE_RELEASE_DEBUG: '1'
       CARGO_PROFILE_RELEASE_STRIP: 'none'
       CARGO_TERM_COLOR: never
+      # Retain physical call chains in the profiling binary and bundled SDL.
+      RUSTFLAGS: '-C force-frame-pointers=yes'
+      CFLAGS: '-g -fno-omit-frame-pointer'
+      CXXFLAGS: '-g -fno-omit-frame-pointer'
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -34,12 +57,12 @@ jobs:
           toolchain: '1.100.0'
       - uses: Swatinem/rust-cache@v2
         with:
-          key: software-ink-profile
+          key: software-ink-profile-fp
       - name: Build the profiling fixture
         run: |
           set -euo pipefail
           cargo test --locked --release --features headless-check --no-run \
-            --message-format=json > "$RUNNER_TEMP/overink-profile-build.json"
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/overink-profile-build.json"
           python3 - <<'PY' >> "$GITHUB_ENV"
           import json, os
           with open(os.path.join(os.environ["RUNNER_TEMP"], "overink-profile-build.json")) as f:
@@ -51,6 +74,14 @@ jobs:
               else:
                   raise SystemExit("Could not find the OverInk test binary")
           PY
+      - name: Verify rendering and core regressions
+        run: |
+          set -euo pipefail
+          for module in app::ink app::screenshot background background::screenshot picker picker::portal sdl sdl::dialog sdl::dialog_unix gui keyboard::unix_ime geometry model::eraser native icc icc_native language appearance frame_rate touch; do
+            "$OVERINK_PROFILE_BINARY" "$module::tests::"
+          done
+          dbus-run-session -- "$OVERINK_PROFILE_BINARY" --exact picker::portal::tests::portal_response_before_method_reply_and_cancellation --ignored
+          dbus-run-session -- "$OVERINK_PROFILE_BINARY" --exact appearance::portal::tests::portal_response_falls_back_to_legacy_settings_read --ignored
       - name: Measure frame times and memory
         run: |
           set -euo pipefail
@@ -58,33 +89,82 @@ jobs:
           /usr/bin/time -v -o profile/memory.txt "$OVERINK_PROFILE_BINARY" \
             --exact app::ink::tests::profile_software_ink --ignored --nocapture \
             | tee profile/timing.log
+          cat profile/memory.txt
+          /usr/bin/time -v -o profile/marker-memory.txt "$OVERINK_PROFILE_BINARY" \
+            --exact app::ink::tests::profile_software_marker --ignored --nocapture \
+            | tee profile/marker-timing.log
+          cat profile/marker-memory.txt
+          /usr/bin/time -v -o profile/snapshot-memory.txt "$OVERINK_PROFILE_BINARY" \
+            --exact background::tests::profile_snapshot_compaction --ignored --nocapture \
+            | tee profile/snapshot-timing.log
+          cat profile/snapshot-memory.txt
           python3 - <<'PY'
           import csv, html, pathlib
           folder = pathlib.Path("profile")
-          header = ["width", "height", "scenario", "frames", "mean_ms", "max_ms"]
-          rows = [line.split("PROFILE,", 1)[1].split(",") for line in (folder / "timing.log").read_text().splitlines() if "PROFILE," in line]
-          if len(rows) != 8:
+          header = ["width", "height", "scenario", "frames", "mean_ms", "max_ms", "first_ms"]
+          rows = [line.split("PROFILE,", 1)[1].split(",") for name in ("timing.log", "marker-timing.log") for line in (folder / name).read_text().splitlines() if "PROFILE," in line]
+          if len(rows) != 16:
               raise SystemExit("Missing profile results")
           with (folder / "frame-times.csv").open("w") as f:
               csv.writer(f).writerows([header, *rows])
           # Exact measurements are included in the colored cells and CSV.
-          max_ms = max(float(row[-1]) for row in rows) or 1.0
+          max_ms = max(float(value) for row in rows for value in row[4:]) or 1.0
           height = 90 + 46 * len(rows)
-          svg = [f'<svg xmlns="http://www.w3.org/2000/svg" width="740" height="{height}" viewBox="0 0 740 {height}">',
-                 f'<rect width="740" height="{height}" fill="#f8fafc"/>',
+          svg = [f'<svg xmlns="http://www.w3.org/2000/svg" width="940" height="{height}" viewBox="0 0 940 {height}">',
+                 f'<rect width="940" height="{height}" fill="#f8fafc"/>',
                  '<g font-family="sans-serif" fill="#172b4d">',
                  '<text x="24" y="34" font-size="20" font-weight="bold">Software ink frame times (ms)</text>',
-                 '<text x="24" y="65" font-size="13">Scene</text><text x="330" y="65" font-size="13">Mean</text><text x="530" y="65" font-size="13">Maximum</text>']
-          for i, (w, h, scene, frames, mean, maximum) in enumerate(rows):
+                 '<text x="24" y="65" font-size="13">Scene</text><text x="330" y="65" font-size="13">Mean</text><text x="530" y="65" font-size="13">Maximum</text><text x="730" y="65" font-size="13">First frame</text>']
+          for i, (w, h, scene, frames, mean, maximum, first) in enumerate(rows):
               y = 82 + i * 46
               svg.append(f'<text x="24" y="{y + 25}" font-size="15">{html.escape(w + " × " + h + " · " + scene)}</text>')
-              for x, value in [(310, mean), (510, maximum)]:
+              for x, value in [(310, mean), (510, maximum), (710, first)]:
                   ratio = float(value) / max_ms
                   hue = 130 * (1 - ratio)
                   svg.append(f'<rect x="{x}" y="{y}" width="184" height="37" rx="4" fill="hsl({hue:.1f},65%,73%)"/>')
                   svg.append(f'<text x="{x + 92}" y="{y + 25}" text-anchor="middle" font-size="16">{float(value):.3f}</text>')
           svg.append('</g></svg>')
           (folder / "heatmap.svg").write_text("\n".join(svg))
+          PY
+      - name: Sample peak process CPU and resident memory
+        run: |
+          python3 - <<'PY'
+          import csv, os, pathlib, subprocess, time
+
+          ticks = os.sysconf("SC_CLK_TCK")
+          page = os.sysconf("SC_PAGE_SIZE") // 1024
+          for name, test in [
+              ("ink", "app::ink::tests::profile_software_ink"),
+              ("snapshot", "background::tests::profile_snapshot_compaction"),
+          ]:
+              process = subprocess.Popen([
+                  os.environ["OVERINK_PROFILE_BINARY"], "--exact", test,
+                  "--ignored", "--nocapture",
+              ], stdout=subprocess.DEVNULL)
+              stat = pathlib.Path(f"/proc/{process.pid}/stat")
+              def sample():
+                  fields = stat.read_text().rsplit(")", 1)[1].split()
+                  return time.monotonic(), int(fields[11]) + int(fields[12]), int(fields[21]) * page
+
+              rows = []
+              try:
+                  start, previous, _ = sample()
+                  last = start
+                  while process.poll() is None:
+                      time.sleep(0.1)
+                      if process.poll() is not None:
+                          break
+                      now, cpu, rss = sample()
+                      rows.append((now - start, (cpu - previous) / ticks / (now - last) * 100, rss))
+                      last, previous = now, cpu
+              finally:
+                  result = process.wait()
+              if result:
+                  raise SystemExit(result)
+              with open(f"profile/{name}-resources.csv", "w") as f:
+                  csv.writer(f).writerows([["seconds", "cpu_percent_one_core", "rss_kib"], *rows])
+              if rows:
+                  print(f"{name}: peak sampled CPU {max(r[1] for r in rows):.1f}%, RSS {max(r[2] for r in rows)} KiB")
           PY
       - name: Sample CPU stacks and render flame graph
         # Timing data remains available even when a hosted kernel restricts perf.
@@ -102,7 +182,7 @@ jobs:
           test -n "$perf_bin"
           perf_data="$RUNNER_TEMP/overink-perf.data"
           record() {
-            "$perf_bin" record -e "$1" -F 99 --call-graph dwarf,16384 -o "$perf_data" -- \
+            "$perf_bin" record -e "$1" -F 99 --call-graph fp -o "$perf_data" -- \
               "$OVERINK_PROFILE_BINARY" --exact app::ink::tests::profile_software_ink --ignored --nocapture
           }
           if ! record cpu-clock:u; then
@@ -112,6 +192,7 @@ jobs:
           fi
           mv "$perf_data" profile/perf.data
           "$perf_bin" report --stdio --no-children -i profile/perf.data > profile/cpu-hotspots.txt
+          head -n 60 profile/cpu-hotspots.txt
           # Emit one symbol and DSO per physical stack frame for stackcollapse.
           "$perf_bin" script --no-inline -i profile/perf.data > "$RUNNER_TEMP/overink-stacks.txt"
           git clone https://github.com/brendangregg/FlameGraph.git "$RUNNER_TEMP/FlameGraph"

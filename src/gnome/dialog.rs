@@ -36,9 +36,10 @@ pub(super) fn run(
     color.refresh(&window, renderer.extended);
     window.show(true)?;
     window.raise();
+    let mut event = SDL_Event::default();
+    let mut waited = false;
     let decision = 'dialog: loop {
-        let mut event = SDL_Event::default();
-        while poll_event(&mut event) {
+        while std::mem::take(&mut waited) || poll_event(&mut event) {
             match event_type(&event) {
                 SDL_EVENT_WINDOW_CLOSE_REQUESTED => {
                     // SDL also queues a quit for the last window. The main
@@ -86,7 +87,7 @@ pub(super) fn run(
                 break decision;
             }
         } else if delay != 0 {
-            wait_for_event(delay as i32);
+            waited = wait_for_event(&mut event, delay as i32);
         }
     };
     Ok((decision, runtime))

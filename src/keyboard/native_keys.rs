@@ -28,16 +28,14 @@ thread_local! {
 fn with_injector<T>(action: impl FnOnce(&mut Enigo) -> Result<T, String>) -> Result<T, String> {
     INJECTOR.with(|slot| {
         let mut guard = slot.borrow_mut();
-        if guard.is_none() {
-            *guard = Some(
+        let injector = match &mut *guard {
+            Some(injector) => injector,
+            slot @ None => slot.insert(
                 Enigo::new(&Settings::default())
                     .map_err(|e| format!("Could not initialize system key input: {e}"))?,
-            );
-        }
-        match guard.as_mut() {
-            Some(injector) => action(injector),
-            None => Err("System keyboard injection is not available".into()),
-        }
+            ),
+        };
+        action(injector)
     })
 }
 

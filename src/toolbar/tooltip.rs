@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::{appearance::Language, gui::Gui, icc::ColorManager, sdl::*};
+use crate::{gui::Gui, icc::ColorManager, sdl::*};
 use egui::{Color32, FontId, Id, Response, Theme, Tooltip, Vec2, pos2, vec2};
 
 const WRAP_WIDTH: f32 = 280.;
@@ -79,7 +79,6 @@ struct Popup {
 #[derive(PartialEq)]
 struct Content {
     hint: Hint,
-    language: Language,
     units: f32,
     theme: Theme,
     color_revision: u64,
@@ -107,7 +106,7 @@ impl Tooltips {
         }
     }
 
-    pub fn update(&mut self, parent: &Window, gui: &Gui, language: Language, color: &ColorManager) {
+    pub fn update(&mut self, parent: &Window, gui: &Gui, color: &ColorManager) {
         let Some(hint) = gui.ctx.data_mut(|data| data.remove_temp::<Hint>(hint_id())) else {
             self.clear();
             return;
@@ -115,7 +114,6 @@ impl Tooltips {
         let content = Content {
             // The toolbar supplies translated text. Both Gui contexts use the bundled font.
             hint,
-            language,
             units: gui.units,
             theme: gui.ctx.theme(),
             color_revision: color.revision,

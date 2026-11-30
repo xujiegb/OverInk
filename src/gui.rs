@@ -206,9 +206,6 @@ impl Gui {
     // egui consumes the final hover position per UI frame. SDL can queue
     // hundreds of motion samples between paints; preserve clicks, wheel and
     // touch events, but replace an adjacent stale mouse position in place.
-    fn can_merge_mouse_position(&self) -> bool {
-        self.last_mouse_motion && matches!(self.raw.events.last(), Some(Event::PointerMoved(_)))
-    }
 
     /// Text annotation hit tests consume each hover boundary independently.
     /// Do not coalesce a pending menu-enter with a subsequent menu-leave
@@ -218,7 +215,7 @@ impl Gui {
     }
 
     fn queue_mouse_position(&mut self, pos: egui::Pos2) {
-        if self.can_merge_mouse_position()
+        if self.last_mouse_motion
             && let Some(Event::PointerMoved(last)) = self.raw.events.last_mut()
         {
             *last = pos;
@@ -569,8 +566,7 @@ impl Gui {
         color: &ColorManager,
         output: egui::FullOutput,
     ) -> Result<(), String> {
-        let [width, height] = window.pixel_size();
-        self.paint_region(r, window, color, output, [0, 0, width, height])
+        self.paint_region(r, window, color, output, None)
     }
 
     /// Paint in a smaller render target without changing the egui layout or
@@ -583,7 +579,7 @@ impl Gui {
         window: &Window,
         color: &ColorManager,
         mut output: egui::FullOutput,
-        region: [i32; 4],
+        region: Option<[i32; 4]>,
     ) -> Result<(), String> {
         if let Some(ime) = output.platform_output.ime {
             let cursor = ime.cursor_rect;
@@ -610,25 +606,8 @@ impl Gui {
                 self.pixels.clear();
                 self.pixels
                     .extend(image.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()));
-                if id == TextureId::default() && !color.is_identity() {
-                    // The font atlas carries the color of emoji, while
-                    // monochrome glyphs are tinted with mapped vertices.
-                    for (rgba, pixel) in self
-                        .pixels
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(image.pixels.iter())
-                    {
-                        let [red, green, blue, _] = *rgba;
-                        if pixel.a() != 0 && [red, green, blue] != [255; 3] {
-                            let rgb = color
-                                .map([red, green, blue].map(|channel| f32::from(channel) / 255.));
-                            rgba[..3].copy_from_slice(
-                                &rgb.map(|channel| (channel * 255.).round() as u8),
-                            );
-                        }
-                    }
+                if id == TextureId::default() {
+                    color.map_atlas_rgba8(&mut self.pixels);
                 }
                 if delta.pos.is_none() {
                     self.textures.insert(id, GuiTexture::new(r, w, h)?);
@@ -650,9 +629,8 @@ impl Gui {
             self.pixels = Vec::new();
         }
         if !output.shapes.is_empty() {
-            let logical = window.size();
-            let pixels = window.pixel_size();
-            let scale = [pixels[0] as f32 / logical[0], pixels[1] as f32 / logical[1]];
+            let (pixels, scale) = window.render_size();
+            let region = region.unwrap_or([0, 0, pixels[0], pixels[1]]);
             let shapes = self.ctx.tessellate(output.shapes, output.pixels_per_point);
             r.set_render_scale([1.; 2])?;
             let drawn = self.paint_meshes(r, color, shapes, region, scale);
@@ -687,10 +665,14 @@ impl Gui {
             ]
         };
         let mut last_color = None;
+        let mut last_clip = None;
         for shape in shapes {
             let egui::epaint::Primitive::Mesh(mesh) = shape.primitive else {
                 continue;
             };
+            if mesh.indices.is_empty() || mesh.vertices.is_empty() {
+                continue;
+            }
             let Some(texture) = self.textures.get(&mesh.texture_id) else {
                 continue;
             };
@@ -705,12 +687,16 @@ impl Gui {
             }
             // Use physical pixels for both the vertices and scissor so a
             // fractional HiDPI scale does not shift the clip of a cropped label.
-            r.try_set_clip_rect(Some(&SDL_Rect {
+            let clip = SDL_Rect {
                 x,
                 y,
                 w: right - x,
                 h: bottom - y,
-            }))?;
+            };
+            if last_clip != Some(clip) {
+                r.try_set_clip_rect(Some(&clip))?;
+                last_clip = Some(clip);
+            }
             self.vertices.clear();
             self.vertices.extend(mesh.vertices.iter().map(|v| {
                 let vertex_color = match last_color {

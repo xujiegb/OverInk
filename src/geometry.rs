@@ -22,9 +22,11 @@ fn tri(m: &mut Mesh, a: u32, b: u32, c: u32) {
     m.indices.extend([a, b, c])
 }
 fn fan(m: &mut Mesh, p: Point, r: f32, arc: [f32; 2], n: u32, aa: f32, alpha: f32) {
+    let stride = if aa > 0. { 2 } else { 1 };
+    m.vertices.reserve(1 + ((n + 1) * stride) as usize);
+    m.indices.reserve((n * (stride * 6 - 3)) as usize);
     let center = add(m, [p.x, p.y], alpha);
     let base = m.vertices.len() as u32;
-    let stride = if aa > 0. { 2 } else { 1 };
     for i in 0..=n {
         let angle = arc[0] + i as f32 / n as f32 * arc[1];
         let (sin, cos) = angle.sin_cos();
@@ -70,14 +72,27 @@ fn ribbon(m: &mut Mesh, p: &[Point], range: RangeInclusive<usize>, stroke: &Stro
     let base = m.vertices.len() as u32;
     let stride = if aa > 0. { 4 } else { 2 };
     let (first, last) = (*range.start(), *range.end());
+    let segments = last - first;
+    let caps = usize::from(first == 0) + usize::from(last + 1 == p.len());
+    let cap_stride = if aa > 0. { 2 } else { 1 };
+    // Reserve the complete ribbon and its end caps together instead of
+    // growing the two buffers repeatedly during mesh construction.
+    m.vertices
+        .reserve((segments + 1) * stride as usize + caps * (1 + 17 * cap_stride));
+    m.indices
+        .reserve(segments * (stride as usize - 1) * 6 + caps * 16 * (cap_stride * 6 - 3));
     let direction = |a: Point, b: Point| {
         let length = a.dist(b).max(1e-6);
         [(b.x - a.x) / length, (b.y - a.y) / length]
     };
-    let mut d0 = direction(p[first.saturating_sub(1)], p[first]);
+    let mut d0 = if first == 0 {
+        [0.; 2]
+    } else {
+        direction(p[first - 1], p[first])
+    };
     for i in range {
         let q = p[i];
-        let d1 = direction(q, p[(i + 1).min(p.len() - 1)]);
+        let d1 = p.get(i + 1).map_or([0.; 2], |&next| direction(q, next));
         let (normal, factor) = if i == 0 {
             ([-d1[1], d1[0]], 1.)
         } else if i == p.len() - 1 {
@@ -116,9 +131,7 @@ fn ribbon(m: &mut Mesh, p: &[Point], range: RangeInclusive<usize>, stroke: &Stro
     }
     let a = p[0];
     let b = p[1];
-    let Some(&end) = p.last() else {
-        return;
-    };
+    let end = p[p.len() - 1];
     let prev = p[p.len() - 2];
     if first == 0 {
         fan(
@@ -247,8 +260,12 @@ pub fn mesh_ranges(
             first = (first + count).min(end);
         }
         let start = first;
-        while first < end && first - start < chunk && skip(first) == 0 {
+        // The initial segment was already accepted by the preceding scan.
+        if first < end && chunk != 0 {
             first += 1;
+            while first < end && first - start < chunk && skip(first) == 0 {
+                first += 1;
+            }
         }
         (first > start).then_some(start..=first)
     })
@@ -295,6 +312,19 @@ impl Mesh {
 mod tests {
     use super::*;
     use crate::color::InkColor;
+    #[test]
+    fn mesh_ranges_preserve_visible_segments_and_batch_boundaries() {
+        let skip = |segment| if segment == 2 { 3 } else { 0 };
+        assert_eq!(
+            mesh_ranges(9, 2, Some(skip)).collect::<Vec<_>>(),
+            [0..=2, 5..=7, 7..=8]
+        );
+        let mut dot = mesh_ranges(1, 2, Some(skip));
+        assert_eq!(dot.next(), Some(0..=0));
+        assert!(dot.next().is_none());
+        assert!(mesh_ranges(0, 2, Some(skip)).next().is_none());
+    }
+
     #[test]
     fn batching_ribbons_preserves_the_join_and_emits_caps_once() {
         let stroke = Stroke {

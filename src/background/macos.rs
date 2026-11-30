@@ -531,24 +531,22 @@ mod tests {
 
     #[test]
     fn sdr_conversion_preserves_top_and_bottom_rows() -> Result<(), String> {
-        // Two opaque rows in raw CGImage pixel order: red above blue.
-        let mut pixels = [255, 0, 0, 255, 0, 0, 255, 255_u8];
-        // SAFETY: This test creates and owns bitmap contexts through the
-        // same +1 Core Graphics APIs as production capture.
-        unsafe {
-            let color = CGColorSpace::with_name(Some(kCGColorSpaceSRGB))
-                .ok_or("Cannot create a test color space")?;
-            let buffer = pixels.as_mut_ptr().cast();
-            let context = CGBitmapContextCreate(buffer, 1, 2, 8, 4, Some(&color), 0x4001)
-                .ok_or("Cannot create a test bitmap")?;
-            let source = objc2_core_graphics::CGBitmapContextCreateImage(Some(&context))
-                .ok_or("Cannot create a test image")?;
-            let actual = copy_sdr_screenshot(&source)?;
-            assert_eq!(
-                actual.rgba, pixels,
-                "SDR screenshot must not flip vertically"
-            );
-        }
-        Ok(())
+        use image::{ImageEncoder, codecs::png::PngEncoder};
+        use objc2_app_kit::NSBitmapImageRep;
+        use objc2_foundation::NSData;
+
+        let pixels = [255, 0, 0, 255, 0, 0, 255, 255_u8];
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&pixels, 1, 2, image::ExtendedColorType::Rgba8)
+            .map_err(|error| error.to_string())?;
+        autoreleasepool(|_| {
+            let data = NSData::with_bytes(&png);
+            let bitmap =
+                NSBitmapImageRep::imageRepWithData(&data).ok_or("Cannot decode the test bitmap")?;
+            let source = bitmap.CGImage().ok_or("Cannot create the test image")?;
+            assert_eq!(copy_sdr_screenshot(&source)?.rgba, pixels);
+            Ok(())
+        })
     }
 }

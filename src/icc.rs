@@ -13,9 +13,7 @@ use std::hash::{Hash, Hasher};
 
 /// Convert embedded-profile RGBA8 images without exposing native CMS handles.
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
-pub(crate) fn convert_rgba8_to_srgb(pixels: &mut [u8], profile: &[u8]) {
-    crate::icc_native::convert_rgba8_to_srgb(pixels, profile);
-}
+pub(crate) use crate::icc_native::convert_rgba8_to_srgb;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DisplayColor {
@@ -45,10 +43,16 @@ impl Default for ColorManager {
 
 impl ColorManager {
     pub fn refresh(&mut self, window: &crate::sdl::Window, extended: bool) {
-        let x11 = crate::sdl::driver() == "x11";
-        let profile = x11.then(|| window.icc_profile()).flatten();
+        if crate::sdl::driver() == "x11" {
+            window.with_icc_profile(|profile| self.refresh_profile(extended, true, profile));
+        } else {
+            self.refresh_profile(extended, false, None);
+        }
+    }
+
+    fn refresh_profile(&mut self, extended: bool, x11: bool, profile: Option<&[u8]>) {
         let source = if x11 {
-            DisplayColor::X11(profile.as_ref().map(|profile| {
+            DisplayColor::X11(profile.map(|profile| {
                 let mut hash = std::collections::hash_map::DefaultHasher::new();
                 profile.hash(&mut hash);
                 hash.finish()
@@ -72,7 +76,7 @@ impl ColorManager {
             };
             return;
         };
-        match Transform::from_srgb_to_display(&profile) {
+        match Transform::from_srgb_to_display(profile) {
             Ok(transform) => {
                 self.transform = Some(transform);
                 self.status = text("X11 display ICC / moxcms");
@@ -98,23 +102,38 @@ impl ColorManager {
     }
 
     pub fn map_rgba8(&self, rgba: &mut [u8]) {
+        self.map_rgba8_where(rgba, |_| true);
+    }
+
+    /// The font atlas contains both white coverage masks and colored emoji.
+    /// Only the latter need color management; vertex tint handles the masks.
+    pub fn map_atlas_rgba8(&self, rgba: &mut [u8]) {
+        self.map_rgba8_where(rgba, |pixel| pixel[3] != 0 && pixel[..3] != [255; 3]);
+    }
+
+    fn map_rgba8_where(&self, rgba: &mut [u8], selected: impl Fn(&[u8; 4]) -> bool) {
         let Some(transform) = &self.transform else {
             return;
         };
-        // Reuse the staging allocation between batches instead of allocating
-        // and freeing a new RGB vector for each 4096-pixel chunk.
-        let mut rgb = Vec::new();
-        for bytes in rgba.chunks_mut(4096 * 4) {
-            rgb.clear();
-            rgb.extend(
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|v| [v[0] as f32 / 255., v[1] as f32 / 255., v[2] as f32 / 255.]),
-            );
-            transform.map_rgb_batch(&mut rgb);
-            for (pixel, rgb) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(rgb.iter()) {
+        // A bounded, temporary stack buffer avoids heap allocation and
+        // lets moxcms convert contiguous RGB samples in one call.
+        let mut rgb = [[0.; 3]; 512];
+        for pixels in rgba.as_chunks_mut::<4>().0.chunks_mut(rgb.len()) {
+            let mut count = 0;
+            for pixel in pixels.iter().filter(|pixel| selected(pixel)) {
+                rgb[count] = [pixel[0], pixel[1], pixel[2]].map(|v| f32::from(v) / 255.);
+                count += 1;
+            }
+            if count == 0 {
+                continue;
+            }
+            let mapped = &mut rgb[..count];
+            transform.map_rgb_batch(mapped);
+            for (pixel, rgb) in pixels
+                .iter_mut()
+                .filter(|pixel| selected(pixel))
+                .zip(mapped)
+            {
                 for i in 0..3 {
                     pixel[i] = (rgb[i].clamp(0., 1.) * 255.).round() as u8;
                 }
@@ -129,19 +148,50 @@ pub fn display_sample_to_srgb(window: &Window, rgb: [f32; 3]) -> crate::color::I
         rgb,
         space: crate::color::Space::Srgb,
     };
-    let Some(profile_data) = window.icc_profile() else {
-        return result;
-    };
-    let Some(transform) = Transform::from_display_to_srgb(&profile_data) else {
-        return result;
-    };
-    result.rgb = transform.map_rgb(rgb).map(|v| v.clamp(0., 1.));
+    window.with_icc_profile(|profile| {
+        if let Some(transform) = profile.and_then(Transform::from_display_to_srgb) {
+            result.rgb = transform.map_rgb(rgb).map(|v| v.clamp(0., 1.));
+        }
+    });
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atlas_batches_match_individual_color_mapping() -> Result<(), String> {
+        let profile = moxcms::ColorProfile::new_display_p3()
+            .encode()
+            .map_err(|error| error.to_string())?;
+        let transform =
+            Transform::from_srgb_to_display(&profile).map_err(|error| format!("{error:?}"))?;
+        let manager = ColorManager {
+            source: None,
+            transform: Some(transform),
+            status: SYSTEM_SRGB,
+            revision: 0,
+        };
+        let original: Vec<u8> = (0..1537)
+            .flat_map(|i| match i % 5 {
+                0 => [255, 255, 255, 127],
+                1 => [12, 34, 56, 0],
+                _ => [(i % 251) as u8, 100, 190, (i % 254 + 1) as u8],
+            })
+            .collect();
+        let mut expected = original.to_vec();
+        for pixel in expected.as_chunks_mut::<4>().0 {
+            if pixel[3] != 0 && pixel[..3] != [255; 3] {
+                let rgb = manager.map([pixel[0], pixel[1], pixel[2]].map(|v| f32::from(v) / 255.));
+                pixel[..3].copy_from_slice(&rgb.map(|v| (v * 255.).round() as u8));
+            }
+        }
+        let mut actual = original;
+        manager.map_atlas_rgba8(&mut actual);
+        assert_eq!(actual, expected);
+        Ok(())
+    }
 
     #[test]
     fn map_rgba8_preserves_alpha_across_chunks() -> Result<(), String> {

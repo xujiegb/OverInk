@@ -134,12 +134,10 @@ pub(super) fn complete(id: usize, value: impl FnOnce() -> ResultPath) {
     }
 }
 
-pub fn downloads() -> Option<PathBuf> {
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    return super::dialog_unix::downloads();
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    native::downloads()
-}
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) use super::dialog_unix::downloads;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) use native::downloads;
 
 #[cfg(test)]
 mod tests {

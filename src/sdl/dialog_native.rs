@@ -40,7 +40,7 @@ fn selected_path(result: Result<Vec<PathBuf>, DialogError>) -> Result<Option<Pat
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn downloads() -> Option<PathBuf> {
+pub(crate) fn downloads() -> Option<PathBuf> {
     use winsafe::co::{KF, KNOWNFOLDERID};
     winsafe::SHGetKnownFolderPath(&KNOWNFOLDERID::Downloads, KF::CREATE, None)
         .ok()
@@ -48,7 +48,7 @@ pub(super) fn downloads() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn downloads() -> Option<PathBuf> {
+pub(crate) fn downloads() -> Option<PathBuf> {
     use objc2_foundation::{
         NSSearchPathDirectory, NSSearchPathDomainMask, NSSearchPathForDirectoriesInDomains,
     };

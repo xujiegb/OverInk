@@ -70,16 +70,8 @@ async fn watch(update: &Mutex<Option<u32>>, wake: u32) -> zbus::Result<()> {
         .method_timeout(Duration::from_millis(500))
         .build()
         .await?;
-    listen(&connection, update, wake).await
-}
-
-async fn listen(
-    connection: &zbus::Connection,
-    update: &Mutex<Option<u32>>,
-    wake: u32,
-) -> zbus::Result<()> {
     let proxy = Proxy::new(
-        connection,
+        &connection,
         "org.freedesktop.portal.Desktop",
         "/org/freedesktop/portal/desktop",
         "org.freedesktop.portal.Settings",

@@ -417,6 +417,9 @@ jobs:
           - {runner: ubuntu-24.04, platform: linux/amd64, mode: cross, target: riscv64gc-unknown-linux-gnu, deb: riscv64, triple: riscv64-linux-gnu, machine: RISC-V}
           - {runner: ubuntu-24.04, platform: linux/amd64, mode: cross, target: s390x-unknown-linux-gnu, deb: s390x, triple: s390x-linux-gnu, machine: S/390}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Build and test inside Debian 13 Docker
         shell: bash
         env:
@@ -428,10 +431,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/overink-linux-dist"
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]] || { echo 'Source revision mismatch' >&2; exit 1; }
+          git archive --format=tar HEAD > "$RUNNER_TEMP/overink-source.tar"
           docker run --rm -i --platform '${{ matrix.platform }}' \
             -e RUST_VERSION -e OVERINK_TARGET -e TARGET_TRIPLE -e TARGET_ARCH -e TARGET_MODE -e ELF_MACHINE \
-            -e GITHUB_REPOSITORY -e GITHUB_SHA -e GITHUB_EVENT_NAME \
-            -e GITHUB_PR_NUMBER='${{ github.event.pull_request.number }}' \
+            -v "$RUNNER_TEMP/overink-source.tar:/overink-source.tar:ro" \
             -v "$RUNNER_TEMP/overink-linux-dist:/out" \
             debian:13 bash -s <<'CONTAINER'
           set -euo pipefail
@@ -467,17 +471,7 @@ jobs:
           fi
           mkdir -p /src
           cd /src
-          git init -q
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
-            [[ $GITHUB_PR_NUMBER =~ ^[0-9]+$ ]] || { echo 'Missing pull request number' >&2; exit 1; }
-            git fetch --no-tags --depth=1 origin "refs/pull/${GITHUB_PR_NUMBER}/merge"
-          else
-            git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
-          fi
-          [[ $(git rev-parse FETCH_HEAD) == "$GITHUB_SHA" ]] || { echo 'Source revision mismatch' >&2; exit 1; }
-          git checkout -q --detach FETCH_HEAD
-          git submodule update --init --recursive --depth 1
+          tar -xf /overink-source.tar
 
           "$clang_c" --version
           "$clang_linker" --version

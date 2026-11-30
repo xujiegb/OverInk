@@ -7,11 +7,8 @@ use crate::sdl::Window;
 use std::{marker::PhantomData, rc::Rc};
 use windows::{
     UI::ViewManagement::InputPane,
-    Win32::{
-        Foundation::HWND,
-        System::WinRT::{
-            IInputPaneInterop, RO_INIT_SINGLETHREADED, RO_INIT_TYPE, RoInitialize, RoUninitialize,
-        },
+    Win32::System::WinRT::{
+        IInputPaneInterop, RO_INIT_SINGLETHREADED, RO_INIT_TYPE, RoInitialize, RoUninitialize,
     },
     core::factory,
 };
@@ -45,8 +42,8 @@ pub fn try_show(window: &Window) -> Result<bool, String> {
     // the official IInputPaneInterop COM signature, constructs InputPane
     // with the correct IID, and takes ownership of the resulting interface.
     // No raw vtable, GUID, out-pointer, or manual from_raw is needed.
-    let pane: InputPane = unsafe { interop.GetForWindow(HWND(handle.as_non_null().as_ptr())) }
-        .map_err(|e| e.to_string())?;
+    let pane: InputPane =
+        unsafe { interop.GetForWindow(handle.as_hwnd()) }.map_err(|e| e.to_string())?;
     // Windows decides whether a touch keyboard can be displayed for this
     // foreground HWND (e.g. with a physical keyboard connected).
     pane.TryShow().map_err(|e| e.to_string())

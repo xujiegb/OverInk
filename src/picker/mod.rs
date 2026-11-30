@@ -120,13 +120,10 @@ impl Picker {
         }
         self.stage = Stage::Preparing(Instant::now() + Duration::from_millis(120));
     }
-    fn reset_cursor(&mut self) {
-        self.cursor = None;
-    }
     fn finish(&mut self, result: PickResult) {
         self.stage = Stage::Idle;
         self.result = Some(result);
-        self.reset_cursor();
+        self.cursor = None;
     }
     pub fn cancel(&mut self) {
         // Replacing Capturing drops its owned screenshot job, which signals
@@ -186,10 +183,9 @@ impl Picker {
             }
             match &self.stage {
                 Stage::ChoosingImage(image) => {
-                    let result = sample_image(image, local, window.size()).map_or(
-                        Err("The chosen pixel is outside the display".into()),
-                        |color| Ok(Some(color)),
-                    );
+                    let result = sample_image(image, local, window.size())
+                        .map(Some)
+                        .ok_or_else(|| "The chosen pixel is outside the display".into());
                     self.finish(result);
                 }
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -211,8 +207,7 @@ impl Picker {
         _displays: &[Display],
     ) -> Option<PickResult> {
         if self.active() && self.started.elapsed() > Duration::from_secs(120) {
-            self.cancel();
-            self.result = Some(Err("Screen color selection timed out".into()));
+            self.finish(Err("Screen color selection timed out".into()));
         }
         match &mut self.stage {
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -256,12 +251,6 @@ impl Picker {
         self.result.take()
     }
 }
-impl Drop for Picker {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,22 +294,19 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_discards_cached_pixels_and_can_restart() {
+    fn cancellation_discards_cached_pixels() {
         let Ok(image) = Image::buffer(2, 2) else {
             panic!("test image allocation failed");
         };
-        let mut picker = Picker::default();
-        picker.stage = Stage::ChoosingImage(image);
+        let mut picker = Picker {
+            stage: Stage::ChoosingImage(image),
+            ..Picker::default()
+        };
         assert!(picker.choosing());
         assert!(!picker.hides_windows());
         picker.cancel();
         assert!(!picker.active());
         assert!(matches!(picker.result, Some(Ok(None))));
-        picker.start(true);
-        assert!(picker.hides_windows());
-        assert!(!picker.choosing());
-        picker.cancel();
-        assert!(!picker.active());
     }
 
     #[test]
@@ -351,6 +337,7 @@ mod tests {
         assert!(matches!(picker.result, Some(Ok(None))));
         picker.start(true);
         assert!(picker.hides_windows());
+        assert!(!picker.choosing());
         picker.cancel();
         assert!(!picker.active());
     }

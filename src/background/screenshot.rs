@@ -14,12 +14,10 @@ pub fn hdr_supported() -> bool {
 }
 
 pub enum Job {
-    #[cfg(target_os = "linux")]
-    Shell(crate::picker::portal::SystemJob<Image>),
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     Native(super::system::Job<Image>),
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    Portal(crate::picker::portal::SystemJob<Image>),
+    Portal(crate::picker::portal::SystemJob),
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     X11(Option<Image>),
 }
@@ -134,7 +132,7 @@ impl Job {
                 return crate::picker::portal::SystemJob::shell_area(
                     window, region, size, fallback,
                 )
-                .map(Self::Shell);
+                .map(Self::Portal);
             }
             if _hdr {
                 return Err("HDR capture is unavailable on this display backend".into());
@@ -231,8 +229,6 @@ impl Job {
 
     pub fn poll(&mut self) -> Option<Result<Option<Image>, String>> {
         match self {
-            #[cfg(target_os = "linux")]
-            Self::Shell(job) => job.poll(),
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             Self::Native(job) => job.poll(),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -459,7 +455,7 @@ mod tests {
     fn portal_crop_uses_the_monitor_origin_and_expected_desktop_sizes() -> Result<(), String> {
         let display = |id, bounds| Display {
             id,
-            name: id.to_string(),
+            name: id.to_string().into(),
             bounds,
             refresh: 60.,
             scale: 1.5,

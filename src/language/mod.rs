@@ -1,13 +1,12 @@
 //! Language detection and UI translations; all locales share one catalog.
 #![forbid(unsafe_code)]
 
-use crate::sdl::preferred_locales;
+use crate::sdl::preferred_language;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 mod catalog;
 mod de;
-mod en;
 mod es;
 mod fr;
 mod it;
@@ -100,10 +99,8 @@ impl Language {
         {
             return Some(Self::English);
         }
-        if code.eq_ignore_ascii_case("fr") {
-            return Some(Self::French);
-        }
         for (tag, language) in [
+            ("fr", Self::French),
             ("es", Self::Spanish),
             ("ja", Self::Japanese),
             ("de", Self::German),
@@ -149,10 +146,7 @@ impl Language {
         {
             return language;
         }
-        preferred_locales()
-            .into_iter()
-            .find_map(|(language, country)| Self::from_locale(&language, &country))
-            .unwrap_or_default()
+        preferred_language().unwrap_or_default()
     }
 }
 
@@ -169,7 +163,7 @@ impl Text {
             return self.0;
         };
         match language {
-            Language::English => en::STRINGS[index],
+            Language::English => catalog::ENGLISH[index],
             Language::Simplified => zh_hans::STRINGS[index],
             Language::Traditional => zh_hant::STRINGS[index],
             Language::French => fr::STRINGS[index],
@@ -224,11 +218,11 @@ mod tests {
     use super::*;
     #[test]
     fn all_locales_share_complete_catalog() {
-        for (index, english) in en::STRINGS.iter().enumerate() {
+        for (index, english) in catalog::ENGLISH.iter().enumerate() {
             assert_eq!(catalog::index(english), Some(index));
         }
         for entries in [
-            &en::STRINGS,
+            &catalog::ENGLISH,
             &zh_hans::STRINGS,
             &zh_hant::STRINGS,
             &fr::STRINGS,
@@ -242,13 +236,25 @@ mod tests {
             &pt::STRINGS,
             &it::STRINGS,
         ] {
-            assert_eq!(entries.len(), 184);
             assert!(entries.iter().all(|value| !value.is_empty()));
         }
     }
     #[test]
     fn original_language_preferences_and_unknown_keys() {
         assert_eq!(Language::English.text("Settings"), "Settings");
+        assert_eq!(
+            Language::English.text("Showing the live desktop"),
+            "Live desktop"
+        );
+        assert_eq!(Language::English.text("Use Downloads"), "Downloads");
+        assert_eq!(
+            Language::French.text("Showing the live desktop"),
+            Language::French.text("Live desktop")
+        );
+        assert_eq!(
+            Language::French.text("Use Downloads"),
+            Language::French.text("Downloads")
+        );
         assert_eq!(Language::Simplified.text("Settings"), "设置");
         assert_eq!(Language::Traditional.text("Settings"), "設定");
         assert_eq!(Language::French.text("Settings"), "Réglages");

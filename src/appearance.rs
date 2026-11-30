@@ -42,7 +42,7 @@ pub enum KeyboardSource {
     System,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub language: Option<Language>,
@@ -54,21 +54,6 @@ pub struct Preferences {
     pub keyboard_source: KeyboardSource,
     pub screenshot_hdr: bool,
     pub screenshot_folder: Option<PathBuf>,
-}
-
-impl Default for Preferences {
-    fn default() -> Self {
-        Self {
-            language: None,
-            theme: ThemeMode::System,
-            restore_session: None,
-            per_display_windows: false,
-            wayland: false,
-            keyboard_source: KeyboardSource::OverInk,
-            screenshot_hdr: false,
-            screenshot_folder: None,
-        }
-    }
 }
 
 impl Preferences {
@@ -96,17 +81,7 @@ impl Preferences {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let data = serde_json::to_vec(self).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, data)
-            .and_then(|()| std::fs::rename(&tmp, path))
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&tmp);
-            })
-            .map_err(|e| e.to_string())
+        crate::settings_io::save(path, self)
     }
 }
 

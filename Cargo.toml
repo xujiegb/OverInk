@@ -64,13 +64,16 @@ objc2-core-graphics = { version = "=0.3.2", default-features = false, features =
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSArray", "NSError", "NSPathUtilities", "NSString"] }
 block2 = "=0.6.2"
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSBitmapImageRep", "NSImageRep", "objc2-core-graphics"] }
+
 # Physical key events enter the platform IME; no unsafe/native pointers in
 # OverInk. Linux/FreeBSD keep their existing SDL and IBus/Fcitx paths.
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 enigo = { version = "=0.6.1", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-winsafe = { version = "=0.0.27", default-features = false, features = ["advapi", "shell"] }
+winsafe = { version = "=0.0.29", default-features = false, features = ["advapi", "shell"] }
 windows = { version = "=0.62.2", features = [
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",

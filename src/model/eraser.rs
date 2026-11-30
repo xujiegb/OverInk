@@ -469,18 +469,32 @@ impl Erasure {
         let geometry = history.stroke_index.get_mut();
         let mut saved = mem::take(geometry);
         let mut bounds = saved.bounds.into_iter();
-        let mut remap = Vec::new();
-        let mut undo_edits = Vec::with_capacity(self.edits.len());
-        let mut undo_strokes = Vec::with_capacity(self.edits.len());
+        let edited = self.edits.len();
+        let count = previous.len() - edited
+            + self
+                .edits
+                .values()
+                .map(|edit| edit.paths.fragments.len())
+                .sum::<usize>();
+        // The exact final length is already known from the preview. Avoid
+        // growing both arrays while the old document and index are live.
+        history.doc.strokes = Vec::with_capacity(count);
+        geometry.bounds = Vec::with_capacity(count);
+        let mut remap = Vec::with_capacity(if other_bytes != 0 { previous.len() } else { 0 });
+        let mut undo_edits = Vec::with_capacity(edited);
+        let mut undo_strokes = Vec::with_capacity(edited);
+        let mut edits = self.edits.into_iter().peekable();
         for (index, stroke) in previous.into_iter().enumerate() {
             let old_bounds = bounds.next();
             let start = history.doc.strokes.len();
-            let edit = self.edits.remove(&index);
+            let edit = edits.next_if(|(edited, _)| *edited == index);
             let replaced = edit.is_some();
-            if let Some(edit) = edit {
+            if let Some((_, edit)) = edit {
                 edit.paths.visit(&stroke, |style, points, bounds| {
                     let mut samples = Vec::with_capacity(points.len());
-                    samples.extend(points.iter());
+                    samples.extend(points.start);
+                    samples.extend_from_slice(points.points);
+                    samples.extend(points.end);
                     let stroke = Arc::new(Stroke {
                         points: samples,
                         ..*style
@@ -632,6 +646,10 @@ impl Sweep {
             return None;
         }
         let points = fragment.points(source);
+        let len = points.len();
+        if len == 0 {
+            return None;
+        }
         let radius = |point| {
             if fragment.head {
                 stroke.width * 0.5
@@ -640,7 +658,7 @@ impl Sweep {
             }
         };
         let margin = stroke.max_radius() * 2. + 0.1;
-        if points.len() == 1 {
+        if len == 1 {
             let dot = points.at(0)?;
             return (segment_distance(dot, self.from, self.to) < self.radius + radius(dot))
                 .then(|| fragment.bounds.path.padded(margin));
@@ -651,7 +669,7 @@ impl Sweep {
         let mut next = 0;
         let mut block_end = 0;
         let candidates = std::iter::from_fn(move || {
-            while next < points.len() - 1 {
+            while next < len - 1 {
                 if next >= block_end
                     && !blocks.is_empty()
                     && let Some(raw) = next.checked_sub(prefix)
@@ -716,7 +734,7 @@ impl Sweep {
             {
                 Bounds::include(&mut damage, Bounds::between(previous, start));
             }
-            if index + 2 < points.len()
+            if index + 2 < len
                 && let Some(next_point) = points.at(index + 2)
             {
                 Bounds::include(&mut damage, Bounds::between(b, next_point));
@@ -727,8 +745,8 @@ impl Sweep {
             tail = (exit < 1.).then(|| a.interpolate(b, exit));
             next = index + 1;
         }
-        if tail.is_some() || next + 1 < points.len() {
-            run_end(next, points.len(), tail, None, &mut damage);
+        if tail.is_some() || next + 1 < len {
+            run_end(next, len, tail, None, &mut damage);
         }
         let marker_split = stroke.tool == Tool::Marker && kept.len() > 1;
         let damage = if !matches!(stroke.tool, Tool::Pen | Tool::Marker)
@@ -1003,6 +1021,8 @@ mod tests {
             )
             .map_err(|error| format!("{error:?}"))?;
         assert_eq!(history.doc.strokes.len(), count);
+        assert_eq!(history.doc.strokes.capacity(), count);
+        assert_eq!(history.stroke_index().bounds.capacity(), count);
         assert!(
             history
                 .doc

@@ -39,15 +39,6 @@ struct OwnedWaylandHandle {
     destroy: Destroy,
 }
 
-impl OwnedWaylandHandle {
-    /// # Safety
-    /// `raw` must be null or a newly owned Wayland object, and `destroy`
-    /// must be the matching destructor from a library that outlives the guard.
-    unsafe fn from_native(raw: Option<NonNull<c_void>>, destroy: Destroy) -> Option<Self> {
-        raw.map(|raw| Self { raw, destroy })
-    }
-}
-
 impl Drop for OwnedWaylandHandle {
     fn drop(&mut self) {
         // SAFETY: The guard exclusively owns the non-null native resource,
@@ -62,24 +53,7 @@ impl Drop for OwnedWaylandHandle {
 struct OwnedWaylandRegion {
     raw: NonNull<c_void>,
     marshal: Marshal,
-    version: Version,
-}
-
-impl OwnedWaylandRegion {
-    /// # Safety
-    /// The pointer must be null or a newly owned wl_region, and both function
-    /// pointers must remain loaded until the region guard is destroyed.
-    unsafe fn from_native(
-        raw: Option<NonNull<c_void>>,
-        marshal: Marshal,
-        version: Version,
-    ) -> Option<Self> {
-        raw.map(|raw| Self {
-            raw,
-            marshal,
-            version,
-        })
-    }
+    version: u32,
 }
 
 impl Drop for OwnedWaylandRegion {
@@ -87,7 +61,7 @@ impl Drop for OwnedWaylandRegion {
         // SAFETY: The owned region is live. Opcode 0 is wl_region.destroy
         // and the destroy flag causes libwayland to release the proxy.
         unsafe {
-            (self.marshal)(self.raw, 0, None, (self.version)(self.raw), 1);
+            (self.marshal)(self.raw, 0, None, self.version, 1);
         }
     }
 }
@@ -213,12 +187,15 @@ impl Wayland {
                 .as_non_null();
             // Every created resource is guarded immediately. An error or
             // unwind runs the correct native destructor before unloading lib.
-            let queue = OwnedWaylandHandle::from_native(create_queue(display), queue_destroy)
-                .ok_or("Cannot create Wayland event queue")?;
+            let queue = OwnedWaylandHandle {
+                raw: create_queue(display).ok_or("Cannot create Wayland event queue")?,
+                destroy: queue_destroy,
+            };
             let registry_raw = {
-                let wrapper =
-                    OwnedWaylandHandle::from_native(create_wrapper(display), wrapper_destroy)
-                        .ok_or("Cannot wrap Wayland display")?;
+                let wrapper = OwnedWaylandHandle {
+                    raw: create_wrapper(display).ok_or("Cannot wrap Wayland display")?,
+                    destroy: wrapper_destroy,
+                };
                 set_queue(wrapper.raw, queue.raw);
                 marshal(
                     wrapper.raw,
@@ -230,8 +207,10 @@ impl Wayland {
                 )
             };
             let globals = Cell::new(Globals::default());
-            let registry = OwnedWaylandHandle::from_native(registry_raw, destroy)
-                .ok_or("No Wayland registry")?;
+            let registry = OwnedWaylandHandle {
+                raw: registry_raw.ok_or("No Wayland registry")?,
+                destroy,
+            };
             if add_listener(registry.raw, &LISTENER, &globals) != 0
                 || roundtrip(display, queue.raw) < 0
             {
@@ -254,8 +233,10 @@ impl Wayland {
             );
             // End registry dispatch before the local cell goes out of scope.
             drop(registry);
-            let compositor = OwnedWaylandHandle::from_native(compositor_raw, destroy)
-                .ok_or("Cannot bind Wayland compositor")?;
+            let compositor = OwnedWaylandHandle {
+                raw: compositor_raw.ok_or("Cannot bind Wayland compositor")?,
+                destroy,
+            };
             Ok(Self {
                 compositor,
                 _queue: queue,
@@ -271,8 +252,10 @@ impl Wayland {
         // wl_region coordinates are surface-local logical units, not
         // physical pixels like XShape rectangles. Compute and validate
         // the region entirely in safe Rust before crossing the FFI boundary.
-        let size = w.size().map(|v| v.ceil() as i32);
-        let hole = hole.and_then(|area| area.clipped(size));
+        let hole = hole.and_then(|area| {
+            let size = w.size().map(|v| v.ceil() as i32);
+            area.clipped(size).map(|hole| (hole, size))
+        });
         // SAFETY: The Wayland display, compositor and wl_surface are owned
         // by live SDL/Wayland objects. All protocol function pointers were
         // loaded from libwayland-client and are used on the SDL thread.
@@ -281,41 +264,29 @@ impl Wayland {
             // means passthrough. For a controller hole, add the full region
             // and subtract only the protected controller rectangle.
             let region = if pass || hole.is_some() {
-                let p = (self.marshal)(
+                let raw = (self.marshal)(
                     self.compositor.raw,
                     1,
                     Some(self.region_interface),
                     (self.version)(self.compositor.raw),
                     0,
                     ptr::null_mut::<c_void>(),
-                );
-                // SAFETY: wl_compositor.create_region returns an owned
-                // wl_region, released by this guard after the surface commit.
-                let region = OwnedWaylandRegion::from_native(p, self.marshal, self.version)
-                    .ok_or("Cannot create input region")?;
-                if let Some(hole) = hole {
+                )
+                .ok_or("Cannot create input region")?;
+                // The protocol-owned region is released after surface commit.
+                let version = (self.version)(raw);
+                let region = OwnedWaylandRegion {
+                    raw,
+                    marshal: self.marshal,
+                    version,
+                };
+                if let Some((hole, size)) = hole {
                     // wl_region.add = opcode 1; wl_region.subtract = opcode 2.
                     (self.marshal)(
-                        region.raw,
-                        1,
-                        None,
-                        (self.version)(region.raw),
-                        0,
-                        0_i32,
-                        0_i32,
-                        size[0],
-                        size[1],
+                        region.raw, 1, None, version, 0, 0_i32, 0_i32, size[0], size[1],
                     );
                     (self.marshal)(
-                        region.raw,
-                        2,
-                        None,
-                        (self.version)(region.raw),
-                        0,
-                        hole.x,
-                        hole.y,
-                        hole.w,
-                        hole.h,
+                        region.raw, 2, None, version, 0, hole.x, hole.y, hole.w, hole.h,
                     );
                 }
                 Some(region)
@@ -325,21 +296,10 @@ impl Wayland {
             let region_ptr = region
                 .as_ref()
                 .map_or(ptr::null_mut(), |region| region.raw.as_ptr());
-            (self.marshal)(
-                surface.as_non_null(),
-                5,
-                None,
-                (self.version)(surface.as_non_null()),
-                0,
-                region_ptr,
-            ); // wl_surface.set_input_region
-            (self.marshal)(
-                surface.as_non_null(),
-                6,
-                None,
-                (self.version)(surface.as_non_null()),
-                0,
-            ); // wl_surface.commit
+            let surface = surface.as_non_null();
+            let version = (self.version)(surface);
+            (self.marshal)(surface, 5, None, version, 0, region_ptr); // wl_surface.set_input_region
+            (self.marshal)(surface, 6, None, version, 0); // wl_surface.commit
             // The region is destroyed through RAII, even if a Rust unwind
             // occurs between creation and the surface commit.
         }
