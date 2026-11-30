@@ -278,7 +278,8 @@ prepare_rust() {
 }
 
 target_pkg() {
-    pkg -o "ABI=$ABI" -o "OSVERSION=$TARGET_OSVERSION" \
+    /usr/local/sbin/pkg -C /dev/null -o "ABI=$ABI" -o "OSVERSION=$TARGET_OSVERSION" \
+        -o "ABI_FILE=$SDK/sysroot/bin/sh" -o IGNORE_OSMAJOR=yes \
         -o "PKG_DBDIR=$SDK/pkgdb" -o "PKG_CACHEDIR=$SDK/pkgcache" \
         -o "REPOS_DIR=${OVERINK_PKG_REPOS_DIR:-$SDK/repos}" "$@"
 }
@@ -440,8 +441,15 @@ EOF
         esac
     fi
     DEPENDENCY_SOURCE=repository
-    if target_pkg update -f; then
+    if target_pkg update -f && repository_dependencies; then
         return
+    fi
+    if [ "$PACKAGE_ARCH" = i386 ] && [ -z "${OVERINK_PKG_REPOS_DIR:-}" ]; then
+        printf '[WARN] Incomplete %s quarterly catalogue; trying latest.\n' "$ABI" >&2
+        sed -i '' 's|/quarterly"|/latest"|' "$SDK/repos/OverInk.conf"
+        if target_pkg update -f && repository_dependencies; then
+            return
+        fi
     fi
     if [ "$PACKAGE_ARCH" != powerpc64le ] || [ -n "${OVERINK_PKG_REPOS_DIR:-}" ]; then
         die "Cannot update target Ports repository for $ABI"
@@ -459,6 +467,16 @@ EOF
     mkdir -p "$SDK/ports-options"
     DEPENDENCY_SOURCE="ports:$PORTS_REVISION"
     printf '[*] Dependency metadata: FreeBSD Ports %s (binary availability not verified)\n' "$PORTS_REVISION"
+}
+
+repository_dependencies() {
+    # Resolve the complete signed target catalogue before compiling.
+    for dep in $RUNTIME_DEPS; do
+        rows=$(target_pkg rquery -U '%n %o %v' "$dep") || return 1
+        row=$(printf '%s\n' "$rows" | LC_ALL=C sort -u)
+        [ -n "$row" ] && [ "$(printf '%s\n' "$row" | wc -l | tr -d ' ')" = 1 ] || return 1
+        printf '%s\n' "$row"
+    done > "$SDK/dependencies"
 }
 
 ports_dependency() {
@@ -557,7 +575,7 @@ Comment=Pressure-sensitive desktop annotation
 Exec=/usr/local/bin/overink
 Icon=overink
 Terminal=false
-Categories=Graphics;Utility;
+Categories=Graphics;
 StartupWMClass=org.overink.OverInk
 EOF
     chmod 644 "$STAGE/usr/local/share/applications/overink.desktop"
@@ -570,20 +588,20 @@ write_metadata() {
     if [ "$NATIVE" = yes ]; then
         DEPENDENCY_SOURCE=installed
     fi
-    : > "$META/dependencies"
-    for dep in $RUNTIME_DEPS; do
-        if [ "$NATIVE" = yes ]; then
-            row=$(pkg query '%n %o %v' "$dep") || die "Missing runtime package: $dep"
-        elif [ "$DEPENDENCY_SOURCE" != repository ]; then
-            row=$(ports_dependency "$dep") || die "Cannot determine target metadata for $dep"
-        else
-            rows=$(target_pkg rquery -U '%n %o %v' "$dep") || die "Missing $ABI package: $dep"
-            row=$(printf '%s\n' "$rows" | LC_ALL=C sort -u)
-        fi
-        [ "$(printf '%s\n' "$row" | wc -l | tr -d ' ')" = 1 ] || die "Ambiguous package: $dep"
-        [ -n "$row" ] || die "Missing runtime package: $dep"
-        printf '%s\n' "$row" >> "$META/dependencies"
-    done
+    if [ "$DEPENDENCY_SOURCE" = repository ]; then
+        cp "$SDK/dependencies" "$META/dependencies"
+    else
+        for dep in $RUNTIME_DEPS; do
+            if [ "$NATIVE" = yes ]; then
+                row=$(pkg query '%n %o %v' "$dep") || die "Missing runtime package: $dep"
+            else
+                row=$(ports_dependency "$dep") || die "Cannot determine target metadata for $dep"
+            fi
+            [ -n "$row" ] && [ "$(printf '%s\n' "$row" | wc -l | tr -d ' ')" = 1 ] ||
+                die "Missing or ambiguous package: $dep"
+            printf '%s\n' "$row"
+        done > "$META/dependencies"
+    fi
     jq -Rn '[inputs | split(" ") | {key: .[0], value: {origin: .[1], version: .[2]}}] | from_entries' \
         < "$META/dependencies" > "$META/deps.json"
     jq -n --arg version "$PKG_VERSION" --arg abi "$ABI" --arg url "$REPO_URL" \
