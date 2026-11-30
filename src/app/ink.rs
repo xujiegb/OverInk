@@ -28,7 +28,7 @@ const GEOMETRY_BATCH: usize = 24_576;
 // SDL software blending allocates a temporary surface the size of each
 // triangle's clipped bounding rectangle, even for a very thin diagonal.
 const SOFTWARE_TRIANGLE_PIXELS: i64 = 512 * 1024;
-const SOFTWARE_TRIANGLE_BAND_ROWS: i32 = 128;
+const SOFTWARE_TRIANGLE_BAND_ROWS: i32 = 64;
 // Bound all retained ink and composition targets across displays, regardless
 // of pixel format. Dense HDR pages can replay directly without a second FP16 surface.
 pub(super) const MAX_INK_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
@@ -1581,7 +1581,6 @@ impl StrokePainter {
                 (region.origin, [1.; 2], None)
             });
         // Restrict iteration without moving the original mask grid.
-        let visibility = region.or_else(|| frame.software_clip());
         let software = renderer.name == "software";
         let first_x = left + (visible.x - left) / tile_width * tile_width;
         let first_y = top + (visible.y - top) / tile_height * tile_height;
@@ -1594,14 +1593,10 @@ impl StrokePainter {
                         w: (right - x).min(tile_width),
                         h: (bottom - y).min(tile_height),
                     };
-                    let draw = if software {
-                        let Some(draw) = pixel_intersection(cell, visible) else {
-                            continue;
-                        };
-                        draw
-                    } else {
-                        cell
+                    let Some(covered) = pixel_intersection(cell, visible) else {
+                        continue;
                     };
+                    let draw = if software { covered } else { cell };
                     // Preserve the original mask grid and vertex origin.
                     // On software, rasterize and composite only the visible
                     // portion of the cell rather than clearing/blitting it all.
@@ -1616,18 +1611,7 @@ impl StrokePainter {
                         w: local.w as f32,
                         h: local.h as f32,
                     };
-                    let mut tile = InkClip::new(cell, [x, y], frame.scale).bounds;
-                    if let Some(region) = visibility {
-                        if !region.intersects(tile) {
-                            continue;
-                        }
-                        // Intersect the two axis-aligned clips once per tile,
-                        // rather than testing both for every ribbon segment.
-                        for axis in 0..2 {
-                            tile.min[axis] = tile.min[axis].max(region.bounds.min[axis]);
-                            tile.max[axis] = tile.max[axis].min(region.bounds.max[axis]);
-                        }
-                    }
+                    let tile = InkClip::new(covered, [x, y], frame.scale).bounds;
                     let skip = segment_skip(tile, samples, input.blocks, margin);
                     let mut ranges =
                         geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, Some(skip)).peekable();

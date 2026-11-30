@@ -224,8 +224,8 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 SdlNativeResult::Done
             }
             SdlNativeAction::DestroyWindow(id, window) => {
-                let native = window.as_ptr();
-                if SDL_GetWindowFromID(id) == native {
+                let native = SDL_GetWindowFromID(id);
+                if NonNull::new(native) == Some(window) {
                     #[cfg(target_os = "macos")]
                     if crate::native::macos::overink_macos_destroy_overlay(id.0) {
                         return SdlNativeResult::Done;
