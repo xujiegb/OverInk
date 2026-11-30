@@ -1446,21 +1446,23 @@ impl StrokePainter {
         } else {
             region
         };
-        let skip = visibility.filter(|_| stroke.tool != Tool::Arrow).map(|region| {
-            move |segment: usize| {
-                if segment.is_multiple_of(STROKE_BLOCK_SEGMENTS)
-                    && input
-                        .blocks
-                        .get(segment / STROKE_BLOCK_SEGMENTS)
-                        .is_some_and(|block| !region.intersects(block.path.padded(margin)))
-                {
-                    return STROKE_BLOCK_SEGMENTS;
+        let skip = visibility
+            .filter(|_| stroke.tool != Tool::Arrow)
+            .map(|region| {
+                move |segment: usize| {
+                    if segment.is_multiple_of(STROKE_BLOCK_SEGMENTS)
+                        && input
+                            .blocks
+                            .get(segment / STROKE_BLOCK_SEGMENTS)
+                            .is_some_and(|block| !region.intersects(block.path.padded(margin)))
+                    {
+                        return STROKE_BLOCK_SEGMENTS;
+                    }
+                    usize::from(!region.intersects(
+                        Bounds::between(samples[segment], samples[segment + 1]).padded(margin),
+                    ))
                 }
-                usize::from(!region.intersects(
-                    Bounds::between(samples[segment], samples[segment + 1]).padded(margin),
-                ))
-            }
-        });
+            });
         let scale = if region.is_some() {
             frame.scale
         } else {
@@ -3313,16 +3315,18 @@ mod tests {
     fn direct_software_replay_culls_geometry_before_tessellation() -> TestResult {
         let canvas = TestCanvas::new([1024, 256])?;
         let mut app = app();
-        app.history.append([60., 190.].map(|y| Stroke {
-            tool: Tool::Pen,
-            color: InkColor::default(),
-            width: 4.,
-            opacity: 0.8,
-            pressure_curve: 1.,
-            pressure_enabled: false,
-            points: (0..500)
-                .map(|i| Point::new(10. + 2. * i as f32, y, 1., [0.; 2]))
-                .collect(),
+        app.history.append([60., 190.].map(|y| {
+            Stroke {
+                tool: Tool::Pen,
+                color: InkColor::default(),
+                width: 4.,
+                opacity: 0.8,
+                pressure_curve: 1.,
+                pressure_enabled: false,
+                points: (0..500)
+                    .map(|i| Point::new(10. + 2. * i as f32, y, 1., [0.; 2]))
+                    .collect(),
+            }
         }));
         let mut frame = canvas.frame();
         let mut painter = StrokePainter::default();
