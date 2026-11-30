@@ -94,6 +94,10 @@ jobs:
             --exact app::ink::tests::profile_software_marker --ignored --nocapture \
             | tee profile/marker-timing.log
           cat profile/marker-memory.txt
+          /usr/bin/time -v -o profile/8k-memory.txt "$OVERINK_PROFILE_BINARY" \
+            --exact app::ink::tests::profile_software_8k --ignored --nocapture \
+            | tee profile/8k-timing.log
+          cat profile/8k-memory.txt
           /usr/bin/time -v -o profile/snapshot-memory.txt "$OVERINK_PROFILE_BINARY" \
             --exact background::tests::profile_snapshot_compaction --ignored --nocapture \
             | tee profile/snapshot-timing.log
@@ -102,8 +106,8 @@ jobs:
           import csv, html, pathlib
           folder = pathlib.Path("profile")
           header = ["width", "height", "scenario", "frames", "mean_ms", "max_ms", "first_ms"]
-          rows = [line.split("PROFILE,", 1)[1].split(",") for name in ("timing.log", "marker-timing.log") for line in (folder / name).read_text().splitlines() if "PROFILE," in line]
-          if len(rows) != 16:
+          rows = [line.split("PROFILE,", 1)[1].split(",") for name in ("timing.log", "marker-timing.log", "8k-timing.log") for line in (folder / name).read_text().splitlines() if "PROFILE," in line]
+          if len(rows) != 19:
               raise SystemExit("Missing profile results")
           with (folder / "frame-times.csv").open("w") as f:
               csv.writer(f).writerows([header, *rows])
@@ -135,6 +139,7 @@ jobs:
           page = os.sysconf("SC_PAGE_SIZE") // 1024
           for name, test in [
               ("ink", "app::ink::tests::profile_software_ink"),
+              ("8k", "app::ink::tests::profile_software_8k"),
               ("snapshot", "background::tests::profile_snapshot_compaction"),
           ]:
               process = subprocess.Popen([

@@ -37,7 +37,7 @@ const CACHE_ALIGNMENT: i32 = 128;
 const INK_TILE_EDGE: i32 = 512;
 const MAX_INK_TILES: usize = 32;
 const INK_BAND_HEIGHT: i32 = u32::BITS as i32;
-const MAX_INK_BANDS: usize = 128;
+const MAX_INK_BANDS: usize = 256;
 const REPLAY_WINDOW: Duration = Duration::from_millis(900);
 const EXPENSIVE_REPLAY: Duration = Duration::from_micros(500);
 const CACHE_IDLE_EXPIRY: Duration = Duration::from_secs(20);
@@ -2008,6 +2008,104 @@ mod tests {
                     first_frame.as_secs_f64() * 1000.,
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "8K software renderer profiling workload"]
+    fn profile_software_8k() -> TestResult {
+        let [width, height] = [7680, 4320];
+        let canvas = TestCanvas::new([width, height])?;
+        let frame = canvas.frame();
+        let mut app = app();
+        // Spread thin strokes across the entire 8K surface, including the
+        // bottom rows that previously exceeded the band planner's limit.
+        for (row, mut stroke) in profiled_pen_strokes(1.).enumerate() {
+            for point in &mut stroke.points {
+                point.x *= 6.;
+                point.y = (row as f32 + 0.5) * 180. + (point.y % 8.);
+            }
+            app.history.append(std::iter::once(stroke));
+        }
+        for scenario in ["sparse_8k", "dense_mixed_8k", "long_active_8k"] {
+            let frames = if scenario == "sparse_8k" { 30 } else { 12 };
+            if scenario == "dense_mixed_8k" {
+                for tool in [Tool::Pen, Tool::Pencil, Tool::Marker] {
+                    app.history.append(std::iter::once(Stroke {
+                        tool,
+                        color: InkColor::from_rgb8([80, 160, 240]),
+                        width: 24.,
+                        opacity: 0.4,
+                        pressure_curve: 1.,
+                        pressure_enabled: false,
+                        points: (0..2048)
+                            .map(|i| {
+                                let x = 64. + (i % 128) as f32 * 59.;
+                                let y = 64. + (i / 128) as f32 * 270.;
+                                Point::new(x, y, 1., [0.; 2])
+                            })
+                            .collect(),
+                    }));
+                }
+            }
+            if scenario == "long_active_8k" {
+                app.history.active = Some(Stroke {
+                    tool: Tool::Pencil,
+                    color: InkColor::from_rgb8([180, 80, 140]),
+                    width: 16.,
+                    opacity: 0.5,
+                    pressure_curve: 1.,
+                    pressure_enabled: false,
+                    points: (0..4096)
+                        .map(|i| {
+                            let x = 64. + (i % 256) as f32 * 29.;
+                            let y = 100. + (i / 256) as f32 * 250.;
+                            Point::new(x, y, 1., [0.; 2])
+                        })
+                        .collect(),
+                });
+            }
+            let mut ink = Ink::default();
+            let mut total = Duration::ZERO;
+            let mut slowest = Duration::ZERO;
+            let mut first = Duration::ZERO;
+            for i in 0..frames + 2 {
+                let started = Instant::now();
+                canvas.renderer.clear([0.; 4])?;
+                ink.painter.queued = 0;
+                ink.committed(&frame, &mut app)?;
+                if let Some(stroke) = &app.history.active {
+                    ink.painter.distinct_path(
+                        &frame,
+                        stroke,
+                        None,
+                        1.,
+                        &[],
+                        Some(&mut ink.live),
+                    )?;
+                }
+                canvas.renderer.present()?;
+                let elapsed = started.elapsed();
+                if i == 0 {
+                    first = elapsed;
+                }
+                if i >= 2 {
+                    total += elapsed;
+                    slowest = slowest.max(elapsed);
+                }
+                assert!(ink.cached_bytes() <= frame.texture_budget);
+                if scenario == "sparse_8k" {
+                    assert!(ink.cached_bytes() > 0, "Sparse 8K ink must fit the budget");
+                }
+            }
+            println!(
+                "PROFILE,{width},{height},{scenario},{frames},{:.3},{:.3},{:.3}",
+                total.as_secs_f64() * 1000. / f64::from(frames),
+                slowest.as_secs_f64() * 1000.,
+                first.as_secs_f64() * 1000.,
+            );
+            println!("INK_BYTES,{scenario},{}", ink.cached_bytes());
         }
         Ok(())
     }
