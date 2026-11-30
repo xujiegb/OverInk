@@ -440,7 +440,7 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 // The Win32 monitor handle is passed to the capture thread as
                 // an opaque integer. Mark provenance as exposed for the later
                 // with_exposed_provenance_mut reconstruction.
-                .map(|handle| handle.as_ptr().expose_provenance());
+                .map(|handle| handle.expose_provenance().get());
                 SdlNativeResult::WindowsMonitor(handle)
             }
             SdlNativeAction::IndirectTouch(device) => SdlNativeResult::Success(matches!(
