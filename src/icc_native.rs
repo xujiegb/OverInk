@@ -280,8 +280,8 @@ mod tests {
 
     #[test]
     fn single_and_batch_use_the_same_transform() -> Result<(), &'static str> {
-        let profile = ColorProfile::new_srgb();
-        let transform = Transform::rgb(&profile, &profile).ok_or("sRGB transform unavailable")?;
+        let transform = Transform::rgb(&ColorProfile::new_srgb(), &ColorProfile::new_display_p3())
+            .ok_or("Display P3 transform unavailable")?;
         let colors = [[0.15, 0.35, 0.8], [0.7, 0.2, 0.1]];
         let singles = colors.map(|color| transform.map_rgb(color));
         let mut batch = colors;
@@ -364,9 +364,17 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_rgba8_buffer_is_unchanged() {
-        let mut pixels = [11, 22, 33];
-        convert_rgba8_to_srgb(&mut pixels, b"");
-        assert_eq!(pixels, [11, 22, 33]);
+    fn incomplete_rgba8_buffer_is_unchanged() -> Result<(), &'static str> {
+        let profile = ColorProfile::new_display_p3()
+            .encode()
+            .map_err(|_| "Cannot encode Display P3 profile")?;
+        let mut pixels = [40, 80, 120, 17, 55];
+        let original = pixels;
+        let mut complete = [40, 80, 120, 17];
+        convert_rgba8_to_srgb(&mut complete, &profile);
+        assert_ne!(complete, original[..4]);
+        convert_rgba8_to_srgb(&mut pixels, &profile);
+        assert_eq!(pixels, original);
+        Ok(())
     }
 }

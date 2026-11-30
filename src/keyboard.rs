@@ -70,8 +70,7 @@ pub fn show(window: &Window, _video: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         if _video == "wayland" {
-            window.request_screen_keyboard()?;
-            return Ok(());
+            return window.request_screen_keyboard();
         }
         // XWayland cannot control GNOME's Wayland OSK through X11. Try
         // optional Onboard; return a real error so callers fall back to

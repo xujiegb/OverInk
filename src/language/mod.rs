@@ -99,10 +99,8 @@ impl Language {
         {
             return Some(Self::English);
         }
-        if code.eq_ignore_ascii_case("fr") {
-            return Some(Self::French);
-        }
         for (tag, language) in [
+            ("fr", Self::French),
             ("es", Self::Spanish),
             ("ja", Self::Japanese),
             ("de", Self::German),

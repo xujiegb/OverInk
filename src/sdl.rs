@@ -1849,15 +1849,16 @@ impl Window {
         if *applied == Some(key) {
             return Ok(false);
         }
-        *applied = Some(key);
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(id) = self.x11_window_number() {
             let size = self.query_size(false).ok_or("No X11 toolbar size")?;
             let radius = (f32::from(crate::toolbar::OUTER_RADIUS) * self.ui_scale()).round() as i32;
             crate::x11::set_rounded_input(id, size, radius.max(1))?;
+            *applied = Some(key);
             return Ok(true);
         }
         self.apply_toolbar_mask(key.0, key.1)?;
+        *applied = Some(key);
         Ok(true)
     }
 
@@ -2165,7 +2166,6 @@ fn toolbar_mask_surface(
             for &rect in rects {
                 write_mask_rect(pixels, pitch, rect, alpha);
             }
-            Ok(())
         })
     })?;
     Ok(surface)
@@ -2190,7 +2190,7 @@ fn canvas_mask_surface(
 fn paint_toolbar_mask(
     [width, height]: [i32; 2],
     radius: i32,
-    mut fill: impl FnMut(&[SDL_Rect], u8) -> Result<(), String>,
+    mut fill: impl FnMut(&[SDL_Rect], u8),
 ) -> Result<(), String> {
     if width <= 0 || height <= 0 || radius <= 0 {
         return Err("Invalid toolbar shape geometry".into());
@@ -2206,7 +2206,7 @@ fn paint_toolbar_mask(
         h: height - radius * 2,
     };
     if middle.h > 0 {
-        fill(&[middle], 255)?;
+        fill(&[middle], 255);
     }
     for y in 0..radius {
         let vertical = f64::from(radius) - (f64::from(y) + 0.5);
@@ -2232,7 +2232,7 @@ fn paint_toolbar_mask(
                     },
                 ],
                 255,
-            )?;
+            );
         }
         let edge_alpha = ((f64::from(inset) - x_edge).clamp(0., 1.) * 255.).round() as u8;
         if inset > 0 && edge_alpha > 0 {
@@ -2254,7 +2254,7 @@ fn paint_toolbar_mask(
                     SDL_Rect { y: bottom, ..right },
                 ],
                 edge_alpha,
-            )?;
+            );
         }
     }
     Ok(())
@@ -3204,7 +3204,6 @@ impl Drop for Renderer {
 #[cfg(test)]
 pub struct TestSurface {
     surface: sdl3::surface::Surface<'static>,
-    dimensions: [i32; 2],
 }
 
 #[cfg(test)]
@@ -3245,10 +3244,7 @@ impl TestSurface {
         }
         let surface = sdl3::surface::Surface::new(width as u32, height as u32, format)
             .map_err(|error| error.to_string())?;
-        Ok(Self {
-            surface,
-            dimensions: [width, height],
-        })
+        Ok(Self { surface })
     }
 
     pub fn software_renderer(self) -> Result<TestRenderer, String> {
@@ -3269,7 +3265,8 @@ impl TestSurface {
     }
 
     pub fn size(&self) -> [i32; 2] {
-        self.dimensions
+        let (width, height) = self.surface.size();
+        [width as i32, height as i32]
     }
 }
 
