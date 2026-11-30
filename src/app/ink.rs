@@ -3362,7 +3362,10 @@ mod tests {
             stroke,
         )?;
         assert_eq!(
-            painter.marker_mask.as_ref().map(|mask| mask.dimensions()[0]),
+            painter
+                .marker_mask
+                .as_ref()
+                .map(|mask| mask.dimensions()[0]),
             Some(MARKER_TILE / 2)
         );
         assert_eq!(canvas.pixels()?, expected);
