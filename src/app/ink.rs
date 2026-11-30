@@ -262,7 +262,7 @@ impl ReplayActivity {
 pub(super) struct Ink {
     layer: Option<CommittedLayer>,
     plan: Option<LayerPlan>,
-    unavailable_at: Option<([i32; 2], SDL_PixelFormat)>,
+    unavailable_format: Option<SDL_PixelFormat>,
     painter: StrokePainter,
     live: LiveRibbon,
     activity: ReplayActivity,
@@ -274,7 +274,7 @@ impl Ink {
     pub fn invalidate_layer(&mut self) {
         self.layer = None;
         self.plan = None;
-        self.unavailable_at = None;
+        self.unavailable_format = None;
         self.activity = ReplayActivity::default();
         self.bounds = InkBounds::default();
         self.window_rgb8 = None;
@@ -560,8 +560,6 @@ impl Ink {
             return Ok(());
         };
         let region = cache_region(frame.pixels, coverage);
-        let size = [region.w, region.h];
-        let target = (size, format);
         let key = LayerPlanKey {
             surface: frame.pixels,
             scale: frame.scale,
@@ -586,7 +584,7 @@ impl Ink {
                         tiles = bands;
                     }
                 }
-                self.unavailable_at = None;
+                self.unavailable_format = None;
                 (slot.insert(LayerPlan { key, tiles }), true)
             }
         };
@@ -601,7 +599,7 @@ impl Ink {
             self.activity = ReplayActivity::default();
             return self.painter.history(frame, app, 0, None, 1.);
         }
-        if self.unavailable_at == Some(target) {
+        if self.unavailable_format == Some(format) {
             return self.painter.history(frame, app, 0, None, 1.);
         }
         // On byte-precision software targets, blending over black alpha 1
@@ -636,7 +634,7 @@ impl Ink {
         if layout_changed && layer.resize(renderer, &plan.tiles).is_err() {
             self.layer = None;
             self.activity = ReplayActivity::default();
-            self.unavailable_at = Some(target);
+            self.unavailable_format = Some(format);
             return self.painter.history(frame, app, 0, None, 1.);
         }
         layer.region = region;
@@ -680,7 +678,9 @@ impl Ink {
                 .iter_mut()
                 .try_for_each(|tile| -> Result<(), String> {
                     let tile_rebuild = rebuild || tile.fresh;
-                    if !tile_rebuild && changed.is_none_or(|area| !intersects(area, tile.region)) {
+                    if !tile_rebuild
+                        && changed.is_none_or(|area| pixel_intersection(area, tile.region).is_none())
+                    {
                         return Ok(());
                     }
                     renderer.with_target(&tile.texture, || {
@@ -706,8 +706,9 @@ impl Ink {
                 });
             self.painter.queued = 0;
             if result.is_err() {
-                self.invalidate_layer();
-                self.unavailable_at = Some(target);
+                self.layer = None;
+                self.activity = ReplayActivity::default();
+                self.unavailable_format = Some(format);
                 return self.painter.history(frame, app, 0, None, 1.);
             }
             layer.revision = Some(revision);
@@ -736,7 +737,7 @@ impl Ink {
                         let area = if software {
                             pixel_intersection(tile.region, visible)
                         } else {
-                            intersects(tile.region, visible).then_some(tile.region)
+                            pixel_intersection(tile.region, visible).map(|_| tile.region)
                         };
                         area.map(|area| (tile, area))
                     })
@@ -813,10 +814,6 @@ pub(super) fn layer_bytes([width, height]: [i32; 2], format: SDL_PixelFormat) ->
 
 fn uses_adaptive_cache(pixels: [i32; 2], format: SDL_PixelFormat) -> bool {
     format == SDL_PIXELFORMAT_RGBA64_FLOAT || layer_bytes(pixels, format) > MAX_EAGER_SDR_BYTES
-}
-
-fn intersects(a: SDL_Rect, b: SDL_Rect) -> bool {
-    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
 fn pixel_intersection(a: SDL_Rect, b: SDL_Rect) -> Option<SDL_Rect> {
