@@ -806,15 +806,16 @@ impl InkTile {
 
 impl CommittedLayer {
     fn resize(&mut self, renderer: &Renderer, regions: &[SDL_Rect]) -> Result<(), String> {
-        let mut old = std::mem::take(&mut self.tiles);
-        // Free obsolete targets before allocating their replacements.
-        old.retain(|tile| regions.contains(&tile.region));
-        self.tiles = regions
-            .iter()
-            .map(|&region| {
-                if let Some(index) = old.iter().position(|tile| tile.region == region) {
-                    return Ok(old.swap_remove(index));
-                }
+        // Release obsolete targets before allocating replacements. Reorder
+        // the surviving tiles in place instead of building a second Vec.
+        self.tiles.retain(|tile| regions.contains(&tile.region));
+        for (index, &region) in regions.iter().enumerate() {
+            let existing = self.tiles[index..]
+                .iter()
+                .position(|tile| tile.region == region);
+            let source = if let Some(offset) = existing {
+                index + offset
+            } else {
                 let texture = Texture::with_format(
                     renderer,
                     [region.w, region.h],
@@ -822,13 +823,16 @@ impl CommittedLayer {
                     self.blend,
                     self.format,
                 )?;
-                Ok(InkTile {
+                self.tiles.push(InkTile {
                     texture,
                     region,
                     fresh: true,
-                })
-            })
-            .collect::<Result<_, String>>()?;
+                });
+                self.tiles.len() - 1
+            };
+            self.tiles.swap(index, source);
+        }
+        self.tiles.truncate(regions.len());
         Ok(())
     }
 
@@ -2233,6 +2237,57 @@ mod tests {
                 assert_eq!(replay.pixels()?, direct.pixels()?);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_tile_layout_preserves_existing_targets() -> TestResult {
+        let canvas = TestCanvas::new([96, 32])?;
+        let regions = [0, 32, 64].map(|x| SDL_Rect {
+            x,
+            y: 0,
+            w: 32,
+            h: 32,
+        });
+        let mut layer = CommittedLayer {
+            tiles: Vec::new(),
+            region: SDL_Rect {
+                x: 0,
+                y: 0,
+                w: 96,
+                h: 32,
+            },
+            surface: [96, 32],
+            format: SDL_PIXELFORMAT_RGBA32,
+            blend: SDL_BLENDMODE_NONE,
+            revision: None,
+            count: 0,
+            append: 0,
+            erase: 0,
+        };
+        layer.resize(&canvas.renderer, &regions[..2])?;
+        for (tile, color) in layer.tiles.iter_mut().zip([[1., 0., 0., 1.], [0., 1., 0., 1.]]) {
+            canvas.renderer.with_target(&tile.texture, || {
+                canvas.renderer.clear(color)
+            })?;
+            tile.fresh = false;
+        }
+        layer.resize(&canvas.renderer, &[regions[1], regions[2], regions[0]])?;
+        assert_eq!(
+            layer.tiles.iter().map(|tile| tile.region).collect::<Vec<_>>(),
+            [regions[1], regions[2], regions[0]]
+        );
+        assert!(!layer.tiles[0].fresh);
+        assert!(layer.tiles[1].fresh);
+        assert!(!layer.tiles[2].fresh);
+        canvas.renderer.clear([0.; 4])?;
+        layer.tiles[0].draw(&canvas.renderer, regions[1])?;
+        layer.tiles[2].draw(&canvas.renderer, regions[0])?;
+        assert_eq!(canvas.pixel(16, 16)?, [255, 0, 0, 255]);
+        assert_eq!(canvas.pixel(48, 16)?, [0, 255, 0, 255]);
+        layer.resize(&canvas.renderer, &[regions[1]])?;
+        assert_eq!(layer.tiles.len(), 1);
+        assert!(!layer.tiles[0].fresh);
         Ok(())
     }
 
