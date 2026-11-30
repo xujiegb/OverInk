@@ -679,7 +679,8 @@ impl Ink {
                 .try_for_each(|tile| -> Result<(), String> {
                     let tile_rebuild = rebuild || tile.fresh;
                     if !tile_rebuild
-                        && changed.is_none_or(|area| pixel_intersection(area, tile.region).is_none())
+                        && changed
+                            .is_none_or(|area| pixel_intersection(area, tile.region).is_none())
                     {
                         return Ok(());
                     }
