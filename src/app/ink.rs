@@ -591,9 +591,10 @@ impl Ink {
         if plan
             .tiles
             .iter()
-            .map(|tile| layer_bytes([tile.w, tile.h], format))
-            .sum::<usize>()
-            > frame.texture_budget
+            .try_fold(frame.texture_budget, |left, tile| {
+                left.checked_sub(layer_bytes([tile.w, tile.h], format))
+            })
+            .is_none()
         {
             self.layer = None;
             self.activity = ReplayActivity::default();
@@ -816,8 +817,16 @@ fn uses_adaptive_cache(pixels: [i32; 2], format: SDL_PixelFormat) -> bool {
 fn pixel_intersection(a: SDL_Rect, b: SDL_Rect) -> Option<SDL_Rect> {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
-    let w = (a.x + a.w).min(b.x.saturating_add(b.w)).saturating_sub(x);
-    let h = (a.y + a.h).min(b.y.saturating_add(b.h)).saturating_sub(y);
+    let w = a
+        .x
+        .saturating_add(a.w)
+        .min(b.x.saturating_add(b.w))
+        .saturating_sub(x);
+    let h = a
+        .y
+        .saturating_add(a.h)
+        .min(b.y.saturating_add(b.h))
+        .saturating_sub(y);
     (w > 0 && h > 0).then_some(SDL_Rect { x, y, w, h })
 }
 

@@ -173,9 +173,8 @@ fn rectangle(canvas: &Window, toolbar: &Window) -> Option<Rect> {
     }
     let [x, y, w, h] = crate::native::controller_bounds(canvas, toolbar)?;
     let [width, height] = canvas.size().map(|v| v.ceil().max(0.) as i32);
-    let edge = |v: f32, pad: f64, limit: i32| {
-        (f64::from(v) + pad).clamp(0., f64::from(limit)) as i32
-    };
+    let edge =
+        |v: f32, pad: f64, limit: i32| (f64::from(v) + pad).clamp(0., f64::from(limit)) as i32;
     let left = edge(x.floor(), -2., width);
     let top = edge(y.floor(), -2., height);
     let w = edge((x + w).ceil(), 2., width) - left;

@@ -1294,37 +1294,21 @@ impl Window {
             let native = self.raw.as_ptr();
             match query {
                 WindowBooleanQuery::Size(in_pixels, output) => {
-                    let (mut width, mut height) = (0, 0);
-                    let success = if in_pixels {
-                        SDL_GetWindowSizeInPixels(native, &mut width, &mut height)
+                    let [width, height] = output;
+                    if in_pixels {
+                        SDL_GetWindowSizeInPixels(native, width, height)
                     } else {
-                        SDL_GetWindowSize(native, &mut width, &mut height)
-                    };
-                    if success {
-                        *output = [width, height];
+                        SDL_GetWindowSize(native, width, height)
                     }
-                    success
                 }
                 WindowBooleanQuery::Position(output) => {
-                    let (mut x, mut y) = (0, 0);
-                    let success = SDL_GetWindowPosition(native, &mut x, &mut y);
-                    if success {
-                        *output = [x, y];
-                    }
-                    success
+                    let [x, y] = output;
+                    SDL_GetWindowPosition(native, x, y)
                 }
                 #[cfg(not(target_os = "windows"))]
                 WindowBooleanQuery::Borders(output) => {
-                    let (mut top, mut left, mut bottom, mut right) = (0, 0, 0, 0);
-                    let success = SDL_GetWindowBordersSize(
-                        native,
-                        &mut top,
-                        &mut left,
-                        &mut bottom,
-                        &mut right,
-                    );
-                    *output = [top, left, bottom, right];
-                    success
+                    let [top, left, bottom, right] = output;
+                    SDL_GetWindowBordersSize(native, top, left, bottom, right)
                 }
                 WindowBooleanQuery::TextInputActive => SDL_TextInputActive(native),
                 WindowBooleanQuery::InputFocused => {
