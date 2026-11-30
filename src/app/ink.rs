@@ -335,15 +335,7 @@ impl Ink {
             // Retained software composition only uses 1:1 canvases.
             renderer.set_render_scale([1.; 2])?;
             renderer.try_set_clip_rect(Some(&rect))?;
-            renderer.replace_rect(
-                &SDL_FRect {
-                    x: rect.x as f32,
-                    y: rect.y as f32,
-                    w: rect.w as f32,
-                    h: rect.h as f32,
-                },
-                bg,
-            )?;
+            renderer.replace_rect(&float_rect(rect), bg)?;
             (pixels, [1.; 2])
         } else {
             renderer.begin(window, bg)?
@@ -754,13 +746,8 @@ impl Ink {
 
 impl InkTile {
     fn draw(&self, renderer: &Renderer, draw: SDL_Rect) -> Result<(), String> {
-        let SDL_Rect { x, y, w, h } = draw;
-        let destination = SDL_FRect {
-            x: x as f32,
-            y: y as f32,
-            w: w as f32,
-            h: h as f32,
-        };
+        let SDL_Rect { x, y, .. } = draw;
+        let destination = float_rect(draw);
         let source = (draw != self.region).then(|| SDL_FRect {
             x: (x - self.region.x) as f32,
             y: (y - self.region.y) as f32,
@@ -1116,17 +1103,20 @@ fn pixel_rect(bounds: Bounds, pixels: [i32; 2], scale: [f32; 2]) -> Option<SDL_R
     })
 }
 
+fn float_rect(rect: SDL_Rect) -> SDL_FRect {
+    SDL_FRect {
+        x: rect.x as f32,
+        y: rect.y as f32,
+        w: rect.w as f32,
+        h: rect.h as f32,
+    }
+}
+
 fn clear_hole(renderer: &Renderer, rect: Rect, scale: [f32; 2]) -> Result<(), String> {
     // Match the native input hole's outward-rounded pixel edges. SDL's
     // software renderer truncates a scaled fill's origin and size separately.
-    let Rect { x, y, w, h } = rect.scaled(scale);
     renderer.with_pixel_scale(scale, || {
-        renderer.clear_rect_transparent(&SDL_FRect {
-            x: x as f32,
-            y: y as f32,
-            w: w as f32,
-            h: h as f32,
-        })
+        renderer.clear_rect_transparent(&float_rect(rect.scaled(scale).sdl()))
     })
 }
 
@@ -1193,12 +1183,7 @@ impl StrokePainter {
                 ..region
             };
             renderer.try_set_clip_rect(Some(&local))?;
-            let rect = SDL_FRect {
-                x: local.x as f32,
-                y: local.y as f32,
-                w: local.w as f32,
-                h: local.h as f32,
-            };
+            let rect = float_rect(local);
             let clip = InkClip::new(region, origin, frame.scale);
             let result = renderer
                 .replace_rect(&rect, clear)
@@ -1428,7 +1413,7 @@ impl StrokePainter {
         };
         let skip = visibility
             .filter(|_| stroke.tool != Tool::Arrow)
-            .map(|region| segment_skip(region.bounds, samples, input.blocks, margin, |_| {}));
+            .map(|region| segment_skip(region.bounds, samples, input.blocks, margin, None));
         let scale = region.map_or([1.; 2], |_| frame.scale);
         if let Some(cache) = &mut live {
             let [r, g, b] = rgb;
@@ -1605,20 +1590,16 @@ impl StrokePainter {
                         y: draw.y - y,
                         ..draw
                     };
-                    let src = SDL_FRect {
-                        x: local.x as f32,
-                        y: local.y as f32,
-                        w: local.w as f32,
-                        h: local.h as f32,
-                    };
+                    let src = float_rect(local);
                     let tile = InkClip::new(covered, [x, y], frame.scale).bounds;
-                    let painted = std::cell::Cell::new(None::<Bounds>);
-                    let skip = segment_skip(tile, samples, input.blocks, margin, |bounds| {
-                        if software {
-                            painted
-                                .set(Some(painted.get().map_or(bounds, |area| area.union(bounds))));
-                        }
-                    });
+                    let painted = std::cell::Cell::new(None);
+                    let skip = segment_skip(
+                        tile,
+                        samples,
+                        input.blocks,
+                        margin,
+                        software.then_some(&painted),
+                    );
                     let mut ranges =
                         geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, Some(skip)).peekable();
                     if ranges.peek().is_none() {
@@ -1677,12 +1658,11 @@ impl StrokePainter {
                         .and_then(|area| pixel_rect(area, frame.pixels, frame.scale))
                         .and_then(|area| pixel_intersection(draw, area))
                         .unwrap_or(draw);
-                    let src = SDL_FRect {
-                        x: (draw.x - x) as f32,
-                        y: (draw.y - y) as f32,
-                        w: draw.w as f32,
-                        h: draw.h as f32,
-                    };
+                    let src = float_rect(SDL_Rect {
+                        x: draw.x - x,
+                        y: draw.y - y,
+                        ..draw
+                    });
                     let dst = SDL_FRect {
                         x: (draw.x - origin[0]) as f32,
                         y: (draw.y - origin[1]) as f32,
@@ -1702,7 +1682,7 @@ fn segment_skip<'a>(
     samples: &'a [Point],
     blocks: &'a [StrokeBounds],
     margin: f32,
-    accepted: impl Fn(Bounds) + 'a,
+    painted: Option<&'a std::cell::Cell<Option<Bounds>>>,
 ) -> impl Fn(usize) -> usize + 'a {
     move |segment| {
         if segment.is_multiple_of(STROKE_BLOCK_SEGMENTS)
@@ -1713,12 +1693,11 @@ fn segment_skip<'a>(
             return STROKE_BLOCK_SEGMENTS;
         }
         let segment = Bounds::between(samples[segment], samples[segment + 1]).padded(margin);
-        if bounds.intersects(segment) {
-            accepted(segment);
-            0
-        } else {
-            1
+        let visible = bounds.intersects(segment);
+        if let Some(painted) = painted.filter(|_| visible) {
+            painted.set(Some(painted.get().map_or(segment, |area| area.union(segment))));
         }
+        usize::from(!visible)
     }
 }
 
