@@ -87,7 +87,6 @@ enum SdlNativeAction<'a> {
     DestroyRenderer(NonNull<SDL_Renderer>),
     DestroyWindow(SDL_WindowID, NonNull<SDL_Window>),
     LookupWindow(SDL_WindowID),
-    SaveBmp(&'a sdl3::surface::SurfaceRef, &'a CStr),
     TextureBlend(&'a OwnedTexture, SDL_BlendMode),
     TextureModulation(&'a OwnedTexture, [f32; 3], f32),
     TextureUpload(&'a OwnedTexture, Option<&'a SDL_Rect>, &'a [u8], i32),
@@ -277,9 +276,6 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             }
             SdlNativeAction::LookupWindow(id) => {
                 SdlNativeResult::Window(NonNull::new(SDL_GetWindowFromID(id)))
-            }
-            SdlNativeAction::SaveBmp(surface, name) => {
-                SdlNativeResult::Success(SDL_SaveBMP(surface.raw(), name.as_ptr()))
             }
             SdlNativeAction::TextureBlend(texture, blend) => {
                 SdlNativeResult::Success(SDL_SetTextureBlendMode(texture.0.as_ptr(), blend))
@@ -2951,10 +2947,10 @@ impl Renderer {
     /// The returned surface is always destroyed, including on write failures.
     pub fn save_bmp(&self, path: &std::path::Path) -> Result<(), String> {
         let surface = self.read_surface(None)?;
-        let name = cstring(&path.to_string_lossy());
-        // The owned surface and filename remain borrowed for the duration of
-        // SDL's synchronous save. The native dispatcher keeps the FFI private.
-        check(sdl_native(SdlNativeAction::SaveBmp(&surface, &name)).succeeded())
+        let name = path.to_string_lossy();
+        surface
+            .save_bmp(&*without_nuls(&name))
+            .map_err(|error| error.to_string())
     }
 
     /// Probe one pixel on the software target to verify its channel precision.
