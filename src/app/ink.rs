@@ -1595,11 +1595,21 @@ impl StrokePainter {
         } else {
             None
         };
+        let pixel_clip = clip
+            .filter(|_| renderer.name == "software")
+            .map(|&rect| pixel_clip_rect(rect, scale));
         renderer.with_pixel_scale_and_clip(scale, clip, || {
             for y in (top..bottom).step_by(tile_height as usize) {
                 for x in (left..right).step_by(tile_width as usize) {
-                    let width = (right - x).min(tile_width) as f32;
-                    let height = (bottom - y).min(tile_height) as f32;
+                    let w = (right - x).min(tile_width);
+                    let h = (bottom - y).min(tile_height);
+                    // Preserve the original tile grid and edge coverage. A tile
+                    // wholly outside the damage clip cannot contribute pixels.
+                    if pixel_clip.is_some_and(|clip| !intersects(clip, SDL_Rect { x, y, w, h })) {
+                        continue;
+                    }
+                    let width = w as f32;
+                    let height = h as f32;
                     let src = SDL_FRect {
                         x: 0.,
                         y: 0.,
@@ -2598,6 +2608,52 @@ mod tests {
         )?;
         assert_eq!(canvas.pixel(visible.x, visible.y)?, [255; 4]);
         assert_eq!(canvas.pixel(visible.x - 1, visible.y)?, [0; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn software_marker_skips_tiles_outside_damage_clip() -> TestResult {
+        let canvas = TestCanvas::new([3072, 64])?;
+        let mut frame = canvas.frame();
+        let mut app = app();
+        commit(
+            &mut app,
+            Tool::Marker,
+            [200, 70, 30],
+            &[[20., 32.], [3000., 32.]],
+        );
+        let stroke = &app.history.strokes()[0];
+        let mut ink = Ink::default();
+        canvas.renderer.clear([0.; 4])?;
+        ink.painter.stroke(&frame, stroke)?;
+        let full = canvas.pixels()?;
+        let full_indices = ink.painter.submitted_indices;
+
+        let clip = SDL_Rect {
+            x: 1100,
+            y: 0,
+            w: 50,
+            h: 64,
+        };
+        frame.clip = Some(clip);
+        canvas.renderer.clear([0.; 4])?;
+        canvas.renderer.try_set_clip_rect(Some(&clip))?;
+        ink.painter.submitted_indices = 0;
+        ink.painter.stroke(&frame, stroke)?;
+        let clipped = canvas.pixels()?;
+        assert!(ink.painter.submitted_indices < full_indices);
+        let mut visible = false;
+        for (index, (&actual, &original)) in clipped.iter().zip(&full).enumerate() {
+            let x = (index % 3072) as i32;
+            let expected = if (clip.x..clip.x + clip.w).contains(&x) {
+                original
+            } else {
+                [0; 4]
+            };
+            visible |= expected[3] != 0;
+            assert_eq!(actual, expected);
+        }
+        assert!(visible);
         Ok(())
     }
 
