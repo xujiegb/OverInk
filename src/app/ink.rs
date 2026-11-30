@@ -1351,13 +1351,7 @@ impl StrokePainter {
         white: f32,
     ) -> Result<(), String> {
         if !stroke.tool.is_shape() {
-            return self.path(
-                frame,
-                stroke,
-                PointSpan::new(&stroke.points),
-                region,
-                white,
-            );
+            return self.path(frame, stroke, PointSpan::new(&stroke.points), region, white);
         }
         let mut outline = [Point::EMPTY; Stroke::OUTLINE_POINTS];
         self.path(
