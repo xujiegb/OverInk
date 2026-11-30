@@ -487,11 +487,12 @@ impl Ink {
                 && app.input.pending_erasures.is_empty()
                 && app.input.laser.is_empty()
             {
-                // Release CPU scratch and native textures on a cleared page.
                 self.painter = StrokePainter::default();
-            } else if self.painter.samples.capacity() > 128_000
-                || self.layer.is_some() && self.painter.samples.capacity() > 16_384
-            {
+                self.invalidate_layer();
+                return;
+            }
+            let limit = if self.layer.is_some() { 16_384 } else { 128_000 };
+            if self.painter.samples.capacity() > limit {
                 self.painter.samples = Vec::new();
             }
         }
@@ -1434,11 +1435,7 @@ impl StrokePainter {
         let skip = visibility
             .filter(|_| stroke.tool != Tool::Arrow)
             .map(|region| segment_skip(region.bounds, samples, input.blocks, margin));
-        let scale = if region.is_some() {
-            frame.scale
-        } else {
-            [1.; 2]
-        };
+        let scale = region.map_or([1.; 2], |_| frame.scale);
         if let Some(cache) = &mut live {
             let [r, g, b] = rgb;
             cache.retain_stable(
@@ -1585,17 +1582,10 @@ impl StrokePainter {
         let [left, top, right, bottom] = [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h];
         let margin = stroke.width + frame.aa;
         mask.set_modulation(rgb, stroke.opacity)?;
-        let origin = region.map_or([0; 2], |region| region.origin);
-        let scale = if region.is_some() {
-            [1.; 2]
-        } else {
-            frame.scale
-        };
-        let clip = if region.is_none() {
-            frame.clip.as_ref()
-        } else {
-            None
-        };
+        let (origin, scale, clip) =
+            region.map_or(([0; 2], frame.scale, frame.clip.as_ref()), |region| {
+                (region.origin, [1.; 2], None)
+            });
         // Restrict iteration to visible grid cells without moving their
         // origins: changing the grid would change the rasterized edges.
         let visibility = region.or_else(|| frame.software_clip());
@@ -1731,9 +1721,8 @@ fn segment_skip<'a>(
         {
             return STROKE_BLOCK_SEGMENTS;
         }
-        usize::from(!bounds.intersects(
-            Bounds::between(samples[segment], samples[segment + 1]).padded(margin),
-        ))
+        let segment = Bounds::between(samples[segment], samples[segment + 1]).padded(margin);
+        usize::from(!bounds.intersects(segment))
     }
 }
 
@@ -1801,7 +1790,7 @@ fn submit_ribbon(
         && texture.is_none()
         && frame.renderer.name == "software"
         && frame.scale == [1.; 2]
-        && layer_bytes(frame.pixels, SDL_PIXELFORMAT_RGBA32) > MAX_INK_TEXTURE_BYTES
+        && layer_bytes(frame.pixels, SDL_PIXELFORMAT_RGBA32) > MAX_INK_TEXTURE_BYTES / 2
     {
         return submit_banded(
             frame.renderer,
@@ -1834,6 +1823,10 @@ fn submit_banded(
     let Some(visible) = clip.map_or(Some(surface), |clip| pixel_intersection(surface, clip)) else {
         return Ok(());
     };
+    let opaque = renderer.name == "software" && vertices.iter().all(|vertex| vertex.color.a == 1.);
+    let mut submit = |indices: &[u32]| {
+        submit_geometry(renderer, GeometryTexture::Solid, vertices, indices, opaque, queued)
+    };
     let mut first = 0;
     for (index, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
         let [a, b, c] = std::array::from_fn(|i| vertices[triangle[i] as usize].position);
@@ -1841,7 +1834,7 @@ fn submit_banded(
         let right = (a.x.max(b.x).max(c.x) as i32).clamp(visible.x, visible.x + visible.w);
         let top = (a.y.min(b.y).min(c.y) as i32).clamp(visible.y, visible.y + visible.h);
         let bottom = (a.y.max(b.y).max(c.y) as i32).clamp(visible.y, visible.y + visible.h);
-        if i64::from((right - left).max(0)) * i64::from((bottom - top).max(0)) <= limit
+        if i64::from(right - left) * i64::from(bottom - top) <= limit
             // Two triangles may be coalesced into an SDL rectangle only
             // when both an X and a Y coordinate match within each triangle.
             || (a.x == b.x || b.x == c.x || c.x == a.x)
@@ -1850,7 +1843,7 @@ fn submit_banded(
             continue;
         }
         let offset = index * 3;
-        submit(renderer, None, vertices, &indices[first..offset], queued)?;
+        submit(&indices[first..offset])?;
         // SDL truncates software vertex coordinates before rasterization.
         // Intersect those same integer triangle edges with the strip;
         // expand the horizontal bounds by one pixel for rounding.
@@ -1868,14 +1861,14 @@ fn submit_banded(
                     w,
                     h: end - y,
                 }))?;
-                submit(renderer, None, vertices, triangle, queued)?;
+                submit(triangle)?;
             }
             Ok(())
         })();
         result.and(renderer.try_set_clip_rect(clip.as_ref()))?;
         first = offset + 3;
     }
-    submit(renderer, None, vertices, &indices[first..], queued)
+    submit(&indices[first..])
 }
 
 fn triangle_strip(
