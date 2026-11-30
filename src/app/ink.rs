@@ -1303,30 +1303,24 @@ impl StrokePainter {
             return Ok(());
         }
         let paper = stroke.tool == Tool::Pencil && self.ensure_paper_texture(frame.renderer);
-        if stroke.tool == Tool::Pencil && !paper {
-            // Without a paper texture, the pencil must subdivide samples to
-            // preserve its vertex grain. Keep the original preparation path.
-            return self.path(
-                frame,
+        let input = if stroke.tool == Tool::Pencil && !paper {
+            // Software pencil grain needs subdivided samples. The texture
+            // availability check above has already selected this fallback.
+            geometry::prepare_samples(
                 stroke,
                 PointSpan::new(&stroke.points),
-                region,
-                white,
-                live,
+                true,
+                &mut self.samples,
             );
-        }
-        self.paint_prepared(
-            frame,
-            stroke,
-            region,
-            white,
+            RibbonInput::default()
+        } else {
             RibbonInput {
                 paper,
                 borrowed_samples: Some(&stroke.points),
                 blocks,
-            },
-            live,
-        )
+            }
+        };
+        self.paint_prepared(frame, stroke, region, white, input, live)
     }
 
     fn paint_laser_segment(
@@ -1697,8 +1691,9 @@ impl StrokePainter {
                     // The mask accumulates coverage at full opacity. Tint it and
                     // apply the marker's opacity only once, after intersections.
                     self.queued = 0;
+                    // SDL retains a separate view for each texture. This
+                    // private mask always uses its initial unit scale.
                     renderer.with_target(mask, || {
-                        renderer.set_render_scale([1., 1.])?;
                         let clear = [1., 1., 1., 0.];
                         if renderer.name == "software"
                             && (width < tile_width as f32 || height < tile_height as f32)
