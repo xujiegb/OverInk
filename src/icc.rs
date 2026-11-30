@@ -43,10 +43,16 @@ impl Default for ColorManager {
 
 impl ColorManager {
     pub fn refresh(&mut self, window: &crate::sdl::Window, extended: bool) {
-        let x11 = crate::sdl::driver() == "x11";
-        let profile = x11.then(|| window.icc_profile()).flatten();
+        if crate::sdl::driver() == "x11" {
+            window.with_icc_profile(|profile| self.refresh_profile(extended, true, profile));
+        } else {
+            self.refresh_profile(extended, false, None);
+        }
+    }
+
+    fn refresh_profile(&mut self, extended: bool, x11: bool, profile: Option<&[u8]>) {
         let source = if x11 {
-            DisplayColor::X11(profile.as_ref().map(|profile| {
+            DisplayColor::X11(profile.map(|profile| {
                 let mut hash = std::collections::hash_map::DefaultHasher::new();
                 profile.hash(&mut hash);
                 hash.finish()
@@ -70,7 +76,7 @@ impl ColorManager {
             };
             return;
         };
-        match Transform::from_srgb_to_display(&profile) {
+        match Transform::from_srgb_to_display(profile) {
             Ok(transform) => {
                 self.transform = Some(transform);
                 self.status = text("X11 display ICC / moxcms");
@@ -142,13 +148,11 @@ pub fn display_sample_to_srgb(window: &Window, rgb: [f32; 3]) -> crate::color::I
         rgb,
         space: crate::color::Space::Srgb,
     };
-    let Some(profile_data) = window.icc_profile() else {
-        return result;
-    };
-    let Some(transform) = Transform::from_display_to_srgb(&profile_data) else {
-        return result;
-    };
-    result.rgb = transform.map_rgb(rgb).map(|v| v.clamp(0., 1.));
+    window.with_icc_profile(|profile| {
+        if let Some(transform) = profile.and_then(Transform::from_display_to_srgb) {
+            result.rgb = transform.map_rgb(rgb).map(|v| v.clamp(0., 1.));
+        }
+    });
     result
 }
 

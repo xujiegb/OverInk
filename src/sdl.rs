@@ -97,7 +97,7 @@ enum SdlNativeAction<'a> {
     ReadError,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     WaylandScaleToDisplay,
-    WindowIccProfile(&'a Window),
+    WindowIccProfile(&'a Window, &'a mut dyn FnMut(Option<&[u8]>)),
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     WindowPointer(&'a Window, NativeWindowProperty),
     WindowNumber(&'a Window, WindowNumberQuery),
@@ -121,7 +121,6 @@ enum SdlNativeResult {
     Properties(SDL_PropertiesID),
     Success(bool),
     Text(Option<String>),
-    Profile(Option<Vec<u8>>),
     Window(Option<NonNull<SDL_Window>>),
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     NativePointer(Option<NonNull<c_void>>),
@@ -148,14 +147,6 @@ impl SdlNativeResult {
     fn text(self) -> Option<String> {
         if let Self::Text(text) = self {
             text
-        } else {
-            None
-        }
-    }
-
-    fn profile(self) -> Option<Vec<u8>> {
-        if let Self::Profile(bytes) = self {
-            bytes
         } else {
             None
         }
@@ -357,30 +348,24 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                     false,
                 ))
             }
-            SdlNativeAction::WindowIccProfile(window) => {
-                // SDL returns an owned profile allocation. The typed Window
-                // borrow keeps its SDL handle live through the synchronous
-                // copy, and the guard frees the allocation even on rejection.
+            SdlNativeAction::WindowIccProfile(window, read) => {
+                // The callback borrows the SDL-owned bytes only while the
+                // allocation guard is live; it cannot retain that borrow.
                 let mut size = 0;
-                if let Some(profile) =
-                    NonNull::new(SDL_GetWindowICCProfile(window.raw.as_ptr(), &mut size))
-                        .map(SdlAllocation)
-                {
-                    let bytes = if size > 0 && size <= 16 * 1024 * 1024 {
-                        Some(
-                            NonNull::slice_from_raw_parts(profile.0.cast::<u8>(), size)
-                                .as_ref()
-                                .to_vec(),
-                        )
-                    } else {
-                        None
-                    };
-                    SdlNativeResult::Profile(bytes)
-                } else {
+                let profile = NonNull::new(SDL_GetWindowICCProfile(window.raw.as_ptr(), &mut size))
+                    .map(SdlAllocation);
+                if profile.is_none() {
                     // A missing ICC profile is normal; clear SDL's stale error.
                     SDL_ClearError();
-                    SdlNativeResult::Profile(None)
                 }
+                let bytes = profile
+                    .as_ref()
+                    .filter(|_| size > 0 && size <= 16 * 1024 * 1024)
+                    .map(|profile| {
+                        NonNull::slice_from_raw_parts(profile.0.cast::<u8>(), size).as_ref()
+                    });
+                read(bytes);
+                SdlNativeResult::Done
             }
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
             SdlNativeAction::WindowPointer(window, property) => {
@@ -1997,8 +1982,8 @@ impl Window {
             .filter(|&id| id != 0)
     }
 
-    pub fn icc_profile(&self) -> Option<Vec<u8>> {
-        sdl_native(SdlNativeAction::WindowIccProfile(self)).profile()
+    pub fn with_icc_profile(&self, mut read: impl FnMut(Option<&[u8]>)) {
+        let _ = sdl_native(SdlNativeAction::WindowIccProfile(self, &mut read));
     }
 
     pub fn hdr_enabled(&self) -> bool {

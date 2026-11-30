@@ -341,9 +341,11 @@ pub fn capture_region(
     let height = u16::try_from(h).map_err(|_| "Invalid X11 desktop capture height")?;
     let region = select([width.into(), height.into()]);
     let mut image = read_region(&connection, origin, [width, height], region)?;
-    if let Some(profile) = window.icc_profile() {
-        image.convert_to_srgb(&profile);
-    }
+    window.with_icc_profile(|profile| {
+        if let Some(profile) = profile {
+            image.convert_to_srgb(profile);
+        }
+    });
     Ok(image)
 }
 
