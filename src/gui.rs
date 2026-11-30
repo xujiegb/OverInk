@@ -566,8 +566,7 @@ impl Gui {
         color: &ColorManager,
         output: egui::FullOutput,
     ) -> Result<(), String> {
-        let [width, height] = window.pixel_size();
-        self.paint_region(r, window, color, output, [0, 0, width, height])
+        self.paint_region(r, window, color, output, None)
     }
 
     /// Paint in a smaller render target without changing the egui layout or
@@ -580,7 +579,7 @@ impl Gui {
         window: &Window,
         color: &ColorManager,
         mut output: egui::FullOutput,
-        region: [i32; 4],
+        region: Option<[i32; 4]>,
     ) -> Result<(), String> {
         if let Some(ime) = output.platform_output.ime {
             let cursor = ime.cursor_rect;
@@ -630,9 +629,8 @@ impl Gui {
             self.pixels = Vec::new();
         }
         if !output.shapes.is_empty() {
-            let logical = window.size();
-            let pixels = window.pixel_size();
-            let scale = [pixels[0] as f32 / logical[0], pixels[1] as f32 / logical[1]];
+            let (pixels, scale) = window.render_size();
+            let region = region.unwrap_or([0, 0, pixels[0], pixels[1]]);
             let shapes = self.ctx.tessellate(output.shapes, output.pixels_per_point);
             r.set_render_scale([1.; 2])?;
             let drawn = self.paint_meshes(r, color, shapes, region, scale);
@@ -672,6 +670,9 @@ impl Gui {
             let egui::epaint::Primitive::Mesh(mesh) = shape.primitive else {
                 continue;
             };
+            if mesh.indices.is_empty() || mesh.vertices.is_empty() {
+                continue;
+            }
             let Some(texture) = self.textures.get(&mesh.texture_id) else {
                 continue;
             };

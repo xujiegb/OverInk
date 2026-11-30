@@ -1178,7 +1178,7 @@ impl StrokePainter {
         } else {
             [0.; 4]
         };
-        renderer.set_render_scale([1.; 2])?;
+        // Ink targets retain their own unit-scale view across replays.
         let origin = if renderer.name == "software" {
             // SDL truncates software vertices before applying the viewport.
             // Keep pixel coordinates in the full frame until that point so
