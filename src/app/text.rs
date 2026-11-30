@@ -907,9 +907,14 @@ impl App {
 
     fn text_context_action(&mut self, action: TextContextAction) -> bool {
         use crate::sdl::{clipboard_text, set_clipboard_text};
-        if action == TextContextAction::Paste && clipboard_text().is_none() {
-            return false;
-        }
+        let clipboard = if action == TextContextAction::Paste {
+            let Some(text) = clipboard_text() else {
+                return false;
+            };
+            Some(text)
+        } else {
+            None
+        };
         if self.input.text.draft.is_none() {
             let Some(index) = self.input.text.selected else {
                 return false;
@@ -964,7 +969,7 @@ impl App {
                 }
             }
             TextContextAction::Paste => {
-                let Some(clipboard) = clipboard_text() else {
+                let Some(mut clipboard) = clipboard else {
                     return false;
                 };
                 let caret = selected.as_ref().map_or(
@@ -976,14 +981,16 @@ impl App {
                 let to_replace = selected.unwrap_or(caret..caret);
                 let max = MAX_TEXT_CHARS
                     .saturating_sub(total.saturating_sub(to_replace.end - to_replace.start));
-                let insertion: String = clipboard.chars().take(max).collect();
+                if let Some((end, _)) = clipboard.char_indices().nth(max) {
+                    clipboard.truncate(end);
+                }
                 draft.item.text.delete_char_range(
                     egui::text::CharIndex(to_replace.start)..egui::text::CharIndex(to_replace.end),
                 );
                 let inserted = draft
                     .item
                     .text
-                    .insert_text(&insertion, egui::text::CharIndex(caret));
+                    .insert_text(&clipboard, egui::text::CharIndex(caret));
                 draft.committed.clone_from(&draft.item.text);
                 draft.cursor = Some(CCursorRange::one(CCursor::new(caret + inserted)));
                 draft.focus = true;

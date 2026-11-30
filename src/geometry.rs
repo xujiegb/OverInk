@@ -286,8 +286,10 @@ impl Mesh {
         ribbon(self, samples, range, stroke, aa);
         if vertex_grain && stroke.tool == Tool::Pencil {
             for vertex in &mut self.vertices {
-                vertex.coverage *=
-                    paper_density(vertex.xy[0].floor() as i32, vertex.xy[1].floor() as i32);
+                if vertex.coverage != 0. {
+                    vertex.coverage *=
+                        paper_density(vertex.xy[0].floor() as i32, vertex.xy[1].floor() as i32);
+                }
             }
         }
         if end && let Some(points) = stroke.arrow_head() {
