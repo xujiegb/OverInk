@@ -905,7 +905,12 @@ impl Canvas {
                 // footprint clears a disappearing trail without rescanning it.
                 let laser_now = Instant::now();
                 page.input.prune_laser(laser_now);
-                if self.paint_damaged_overlay(page, laser_now, ink_budget, timings.as_deref_mut())? {
+                if self.paint_damaged_overlay(
+                    page,
+                    laser_now,
+                    ink_budget,
+                    timings.as_deref_mut(),
+                )? {
                     return Ok(());
                 }
                 let ink_started = timings.as_ref().map(|_| Instant::now());

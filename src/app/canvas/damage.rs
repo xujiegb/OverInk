@@ -109,9 +109,7 @@ impl Canvas {
         let pixels = self.window.pixel_size();
         let bytes = crate::app::ink::layer_bytes(pixels, SDL_PIXELFORMAT_RGBA32);
         let size = self.window.size();
-        if pixels.map(|value| value as f32) != size
-            || bytes.saturating_add(cached) > ink_budget
-        {
+        if pixels.map(|value| value as f32) != size || bytes.saturating_add(cached) > ink_budget {
             self.damage = None;
             return Ok(false);
         }

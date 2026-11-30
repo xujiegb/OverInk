@@ -3069,10 +3069,8 @@ fn run_inner(options: Options) -> Result<(), String> {
             let refresh_stack = !options.smoke
                 && !file_dialog.pending()
                 && (overlay_order_lost || mode_changed || controller_bounds_changed);
-            let mut ink_texture_bytes: usize = canvases
-                .iter()
-                .map(canvas::Canvas::ink_texture_bytes)
-                .sum();
+            let mut ink_texture_bytes: usize =
+                canvases.iter().map(canvas::Canvas::ink_texture_bytes).sum();
             for (index, canvas) in canvases.iter_mut().enumerate() {
                 ink_texture_bytes -= canvas.ink_texture_bytes();
                 let screenshot = app.screenshot.targets(canvas.window.id);

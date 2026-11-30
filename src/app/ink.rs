@@ -3306,12 +3306,7 @@ mod tests {
         let mut app = app();
         let mut ink = Ink::default();
         for tool in [Tool::Pen, Tool::Pencil, Tool::Marker] {
-            commit(
-                &mut app,
-                tool,
-                [80, 160, 240],
-                &[[10., 20.], [300., 140.]],
-            );
+            commit(&mut app, tool, [80, 160, 240], &[[10., 20.], [300., 140.]]);
         }
         canvas.history(&mut ink, &mut app)?;
         assert!(ink.cached_bytes() > 0);
