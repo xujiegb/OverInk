@@ -2022,6 +2022,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "software marker profiling workload"]
+    fn profile_software_marker() -> TestResult {
+        const FRAMES: u32 = 90;
+        for size @ [width, height] in [[1920, 1080], [3840, 2160]] {
+            let canvas = TestCanvas::new(size)?;
+            let scale = width as f32 / 1920.;
+            let mut stroke = profiled_pen_strokes(scale)
+                .next()
+                .ok_or("Missing profiling stroke")?;
+            stroke.tool = Tool::Marker;
+            stroke.width = 18. * scale;
+            stroke.opacity = 0.4;
+            for scenario in ["marker_prepared", "marker_borrowed"] {
+                let mut painter = StrokePainter::default();
+                let mut total = Duration::ZERO;
+                let mut slowest = Duration::ZERO;
+                let mut first_frame = Duration::ZERO;
+                for i in 0..FRAMES + 2 {
+                    let started = Instant::now();
+                    canvas.renderer.clear([0.; 4])?;
+                    painter.queued = 0;
+                    if scenario == "marker_prepared" {
+                        painter.stroke(&canvas.frame(), &stroke)?;
+                    } else {
+                        painter.distinct_path(&canvas.frame(), &stroke, None, 1., &[], None)?;
+                    }
+                    canvas.renderer.present()?;
+                    let elapsed = started.elapsed();
+                    if i == 0 {
+                        first_frame = elapsed;
+                    }
+                    if i >= 2 {
+                        total += elapsed;
+                        slowest = slowest.max(elapsed);
+                    }
+                }
+                println!(
+                    "PROFILE,{width},{height},{scenario},{FRAMES},{:.3},{:.3},{:.3}",
+                    total.as_secs_f64() * 1000. / f64::from(FRAMES),
+                    slowest.as_secs_f64() * 1000.,
+                    first_frame.as_secs_f64() * 1000.,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn opaque_mesh_matches_blended_software_geometry() -> TestResult {
         let canvas = TestCanvas::new([180, 144])?;
         let mut stroke = Stroke {

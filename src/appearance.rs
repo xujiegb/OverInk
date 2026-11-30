@@ -42,7 +42,7 @@ pub enum KeyboardSource {
     System,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub language: Option<Language>,
@@ -54,21 +54,6 @@ pub struct Preferences {
     pub keyboard_source: KeyboardSource,
     pub screenshot_hdr: bool,
     pub screenshot_folder: Option<PathBuf>,
-}
-
-impl Default for Preferences {
-    fn default() -> Self {
-        Self {
-            language: None,
-            theme: ThemeMode::System,
-            restore_session: None,
-            per_display_windows: false,
-            wayland: false,
-            keyboard_source: KeyboardSource::OverInk,
-            screenshot_hdr: false,
-            screenshot_folder: None,
-        }
-    }
 }
 
 impl Preferences {

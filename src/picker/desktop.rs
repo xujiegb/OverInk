@@ -54,7 +54,7 @@ fn translate(
     connection: &RustConnection,
     window: &Window,
     local: [f32; 2],
-) -> Result<ScreenPoint, String> {
+) -> Result<(ScreenPoint, [i32; 2]), String> {
     let (logical, physical) = window
         .capture_coordinate_sizes()
         .ok_or("Cannot pick from a zero-sized or unavailable window")?;
@@ -74,15 +74,18 @@ fn translate(
     if !reply.same_screen {
         return Err("The selected position is on a different X11 screen".into());
     }
-    Ok(ScreenPoint {
-        root,
-        pixels: [reply.dst_x, reply.dst_y],
-    })
+    Ok((
+        ScreenPoint {
+            root,
+            pixels: [reply.dst_x, reply.dst_y],
+        },
+        physical,
+    ))
 }
 
 pub fn position(window: &Window, local: [f32; 2]) -> Result<ScreenPoint, String> {
     let connection = crate::x11::connection()?;
-    translate(&connection, window, local)
+    translate(&connection, window, local).map(|(point, _)| point)
 }
 
 #[derive(Clone, Copy)]
@@ -333,8 +336,7 @@ pub fn capture_region(
     select: impl FnOnce([u32; 2]) -> [u32; 4],
 ) -> Result<Image, String> {
     let connection = crate::x11::connection()?;
-    let origin = translate(&connection, window, [0.; 2])?;
-    let [w, h] = window.pixel_size();
+    let (origin, [w, h]) = translate(&connection, window, [0.; 2])?;
     let width = u16::try_from(w).map_err(|_| "Invalid X11 desktop capture width")?;
     let height = u16::try_from(h).map_err(|_| "Invalid X11 desktop capture height")?;
     let region = select([width.into(), height.into()]);
