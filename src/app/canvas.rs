@@ -49,31 +49,6 @@ pub(super) enum DirtyReason {
     Surface,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct DirtyReasons(u8);
-
-impl DirtyReasons {
-    const OVERLAY: u8 = 1;
-    const CONTENT: u8 = 2;
-    const SURFACE: u8 = 4;
-
-    fn mark(&mut self, reason: DirtyReason) {
-        self.0 |= match reason {
-            DirtyReason::Overlay => Self::OVERLAY,
-            DirtyReason::Content => Self::CONTENT,
-            DirtyReason::Surface => Self::SURFACE,
-        };
-    }
-
-    fn any(self) -> bool {
-        self.0 != 0
-    }
-
-    fn clear(&mut self) {
-        self.0 = 0;
-    }
-}
-
 // The old ink layer is already retained by Ink. Committed text gets a
 // separate transparent GPU texture; live editors, menus, IME and OSK remain
 // immediate-mode and are composited on top. The GUI owns its glyph atlas.
@@ -278,7 +253,7 @@ pub(super) struct Canvas {
     bounds: Option<[i32; 4]>,
     pub protected: Option<Rect>,
     pub visible: bool,
-    dirty: DirtyReasons,
+    dirty: bool,
     pub guard_dirty: bool,
     animation: bool,
     mouse: bool,
@@ -341,7 +316,7 @@ impl Canvas {
             bounds: display.map(|d| d.bounds),
             protected: None,
             visible: false,
-            dirty: DirtyReasons(DirtyReasons::SURFACE),
+            dirty: true,
             guard_dirty: true,
             animation: false,
             mouse: false,
@@ -374,7 +349,7 @@ impl Canvas {
     }
 
     pub fn invalidate(&mut self, reason: DirtyReason) {
-        self.dirty.mark(reason);
+        self.dirty = true;
         if reason == DirtyReason::Surface {
             self.damage = None;
             self.static_text = None;
@@ -885,7 +860,7 @@ impl Canvas {
             keep_editor_open,
         } = flags;
         let text_repaint = self.text_repaint_at.is_some_and(|at| Instant::now() >= at);
-        if !self.visible || !(options.smoke || self.dirty.any() || self.animation || text_repaint) {
+        if !self.visible || !(options.smoke || self.dirty || self.animation || text_repaint) {
             return Ok(false);
         }
         let on_output = self.on_output(options.smoke);
@@ -1027,7 +1002,7 @@ impl Canvas {
         } else {
             return Ok(false);
         }
-        self.dirty.clear();
+        self.dirty = false;
         Ok(true)
     }
 
@@ -1273,8 +1248,7 @@ pub(super) fn failure(error: impl ToString) -> crate::appearance::Status {
 #[cfg(test)]
 mod screenshot_input_tests {
     use super::{
-        DirtyReason, DirtyReasons, KeyboardWorkArea, screenshot_input_changed, static_text_regions,
-        work_area_in_canvas,
+        KeyboardWorkArea, screenshot_input_changed, static_text_regions, work_area_in_canvas,
     };
     use egui::{Event, Rect, pos2, vec2};
 
@@ -1359,23 +1333,6 @@ mod screenshot_input_tests {
             assert_eq!(regions.len(), 2);
             assert!(regions.contains(&[16, 16, 424, 80]));
         }
-    }
-
-    #[test]
-    fn overlay_dirt_does_not_implicitly_dirty_content_or_surface() {
-        let mut flags = DirtyReasons::default();
-        assert!(!flags.any());
-        flags.mark(DirtyReason::Overlay);
-        assert_eq!(flags.0, DirtyReasons::OVERLAY);
-        flags.mark(DirtyReason::Content);
-        assert_eq!(flags.0, DirtyReasons::OVERLAY | DirtyReasons::CONTENT);
-        flags.mark(DirtyReason::Surface);
-        assert_eq!(
-            flags.0,
-            DirtyReasons::OVERLAY | DirtyReasons::CONTENT | DirtyReasons::SURFACE
-        );
-        flags.clear();
-        assert!(!flags.any());
     }
 
     #[test]
