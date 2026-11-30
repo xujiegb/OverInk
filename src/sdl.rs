@@ -1826,7 +1826,9 @@ impl Window {
         )
     }
     pub fn scale(&self) -> f32 {
-        self.query_metric(WindowMetric::DisplayScale).float().max(1.)
+        self.query_metric(WindowMetric::DisplayScale)
+            .float()
+            .max(1.)
     }
     pub fn pixel_density(&self) -> f32 {
         let density = self.query_metric(WindowMetric::PixelDensity).float();
