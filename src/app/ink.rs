@@ -1603,21 +1603,23 @@ impl StrokePainter {
         } else {
             None
         };
-        let pixel_clip = clip
-            .filter(|_| renderer.name == "software")
-            .map(|&rect| pixel_clip_rect(rect, scale));
+        // Restrict iteration to visible grid cells without moving their
+        // origins: changing the grid would change the rasterized edges.
+        let visible = if let Some(&clip) = clip.filter(|_| renderer.name == "software") {
+            let Some(visible) = pixel_intersection(rect, pixel_clip_rect(clip, scale)) else {
+                return Ok(());
+            };
+            visible
+        } else {
+            rect
+        };
+        let first_x = left + (visible.x - left) / tile_width * tile_width;
+        let first_y = top + (visible.y - top) / tile_height * tile_height;
         renderer.with_pixel_scale_and_clip(scale, clip, || {
-            for y in (top..bottom).step_by(tile_height as usize) {
-                for x in (left..right).step_by(tile_width as usize) {
-                    let w = (right - x).min(tile_width);
-                    let h = (bottom - y).min(tile_height);
-                    // Preserve the original tile grid and edge coverage. A tile
-                    // wholly outside the damage clip cannot contribute pixels.
-                    if pixel_clip.is_some_and(|clip| !intersects(clip, SDL_Rect { x, y, w, h })) {
-                        continue;
-                    }
-                    let width = w as f32;
-                    let height = h as f32;
+            for y in (first_y..visible.y + visible.h).step_by(tile_height as usize) {
+                for x in (first_x..visible.x + visible.w).step_by(tile_width as usize) {
+                    let width = (right - x).min(tile_width) as f32;
+                    let height = (bottom - y).min(tile_height) as f32;
                     let src = SDL_FRect {
                         x: 0.,
                         y: 0.,
