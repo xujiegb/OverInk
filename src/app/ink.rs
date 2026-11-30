@@ -3305,9 +3305,30 @@ mod tests {
         let canvas = TestCanvas::new([320, 160])?;
         let mut app = app();
         let mut ink = Ink::default();
-        for tool in [Tool::Pen, Tool::Pencil, Tool::Marker] {
-            commit(&mut app, tool, [80, 160, 240], &[[10., 20.], [300., 140.]]);
+        for (index, tool) in [Tool::Pen, Tool::Pencil, Tool::Marker]
+            .into_iter()
+            .cycle()
+            .take(CACHE_STROKES + 2)
+            .enumerate()
+        {
+            let count = if index < 3 { 2048 } else { 160 };
+            app.history.append(std::iter::once(Stroke {
+                tool,
+                color: InkColor::from_rgb8([80, 160, 240]),
+                width: 8.,
+                opacity: 0.5,
+                pressure_curve: 1.,
+                pressure_enabled: false,
+                points: (0..count)
+                    .map(|point| {
+                        let x = 10. + (point % 150) as f32 * 2.;
+                        let y = 20. + ((point / 150 + index) % 6) as f32 * 20.;
+                        Point::new(x, y, 1., [0.; 2])
+                    })
+                    .collect(),
+            }));
         }
+        assert!(document_needs_layer(&app));
         canvas.history(&mut ink, &mut app)?;
         assert!(ink.cached_bytes() > 0);
         canvas.renderer.clear([0.; 4])?;
