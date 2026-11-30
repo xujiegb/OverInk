@@ -286,6 +286,9 @@ impl Ink {
             return Some(deadline);
         }
         self.invalidate_layer();
+        self.painter.samples = Vec::new();
+        self.painter.mesh = Mesh::default();
+        self.painter.vertices = Vec::new();
         None
     }
 
@@ -3830,13 +3833,22 @@ mod tests {
         }
         let last = start + Duration::from_secs(1);
         ink.activity.observe(last, EXPENSIVE_REPLAY);
+        ink.painter.samples.reserve(1024);
+        ink.painter.mesh.vertices.reserve(1024);
+        ink.painter.mesh.indices.reserve(4096);
+        ink.painter.vertices.reserve(1024);
         assert_eq!(ink.activity.last_use, Some(last));
         assert_eq!(
             ink.release_idle_layer(last + CACHE_IDLE_EXPIRY - Duration::from_millis(1)),
             Some(last + CACHE_IDLE_EXPIRY)
         );
         assert_eq!(ink.activity.last_use, Some(last));
+        assert!(ink.painter.samples.capacity() >= 1024);
         assert_eq!(ink.release_idle_layer(last + CACHE_IDLE_EXPIRY), None);
+        assert_eq!(ink.painter.samples.capacity(), 0);
+        assert_eq!(ink.painter.mesh.vertices.capacity(), 0);
+        assert_eq!(ink.painter.mesh.indices.capacity(), 0);
+        assert_eq!(ink.painter.vertices.capacity(), 0);
         assert!(ink.activity.last_use.is_none());
         ink.activity
             .observe(last + CACHE_IDLE_EXPIRY, EXPENSIVE_REPLAY);

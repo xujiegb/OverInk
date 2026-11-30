@@ -2472,6 +2472,10 @@ impl GuiTexture {
         })
     }
 
+    pub(crate) fn dimensions(&self) -> [usize; 2] {
+        self.dimensions.map(|value| value as usize)
+    }
+
     pub fn update(
         &self,
         dimensions: [usize; 2],

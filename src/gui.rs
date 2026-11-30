@@ -598,18 +598,25 @@ impl Gui {
         } else {
             self.input_area = None;
         }
-        let free = std::mem::take(&mut output.textures_delta.free);
         for (id, deltas) in output.textures_delta.set.drain() {
             for delta in deltas {
                 let egui::ImageData::Color(image) = delta.image;
                 let [w, h] = image.size;
                 self.pixels.clear();
                 self.pixels
+                    .try_reserve_exact(image.pixels.len().saturating_mul(4))
+                    .map_err(|error| error.to_string())?;
+                self.pixels
                     .extend(image.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()));
                 if id == TextureId::default() {
                     color.map_atlas_rgba8(&mut self.pixels);
                 }
-                if delta.pos.is_none() {
+                if delta.pos.is_none()
+                    && self
+                        .textures
+                        .get(&id)
+                        .is_none_or(|texture| texture.dimensions() != [w, h])
+                {
                     self.textures.insert(id, GuiTexture::new(r, w, h)?);
                 }
                 let texture = self
@@ -638,7 +645,7 @@ impl Gui {
             let restored = r.set_render_scale(scale);
             drawn.and(clip).and(restored)?;
         }
-        for id in free {
+        for id in output.textures_delta.free {
             self.textures.remove(&id);
         }
         for command in output.platform_output.commands {
