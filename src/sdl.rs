@@ -2413,7 +2413,8 @@ impl SnapshotTexture {
             h: height,
         };
         let partial = first != 0 || height != self.size[1];
-        self.raw.upload(partial.then_some(&rect), pixels, self.pitch)
+        self.raw
+            .upload(partial.then_some(&rect), pixels, self.pitch)
     }
 
     pub fn draw(&self, renderer: &Renderer, destination: &SDL_FRect) -> Result<(), String> {

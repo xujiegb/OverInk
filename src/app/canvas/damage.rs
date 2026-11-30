@@ -161,29 +161,26 @@ impl Canvas {
         let ink_start = timings.as_ref().map(|_| Instant::now());
         if let Some(rect) = dirty_rect(region, screen) {
             let result = self.render.with_target(&texture, || {
-                let result = (|| {
-                    let scope = PaintScope {
-                        texture_budget: ink_budget.saturating_sub(bytes),
-                        damage: Some((rect, pixels)),
-                    };
-                    let scale = self.ink.paint(
-                        app,
-                        &self.render,
-                        &self.window,
-                        &self.color,
-                        &mut self.background,
-                        scope,
-                    )?;
-                    self.ink.paint_overlays(
-                        app,
-                        &self.render,
-                        &self.window,
-                        &self.color,
-                        scale,
-                        laser_now,
-                    )
-                })();
-                result.and(self.render.try_set_clip_rect(None))
+                let scope = PaintScope {
+                    texture_budget: ink_budget.saturating_sub(bytes),
+                    damage: Some((rect, pixels)),
+                };
+                let scale = self.ink.paint(
+                    app,
+                    &self.render,
+                    &self.window,
+                    &self.color,
+                    &mut self.background,
+                    scope,
+                )?;
+                self.ink.paint_overlays(
+                    app,
+                    &self.render,
+                    &self.window,
+                    &self.color,
+                    scale,
+                    laser_now,
+                )
             });
             if result.is_err() {
                 self.ink.invalidate_layer();

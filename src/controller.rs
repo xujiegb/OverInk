@@ -171,16 +171,21 @@ fn rectangle(canvas: &Window, toolbar: &Window) -> Option<Rect> {
     if toolbar.hidden() {
         return None;
     }
-    let bounds = crate::native::controller_bounds(canvas, toolbar)?;
-    let x = bounds[0].floor() as i32 - 2;
-    let y = bounds[1].floor() as i32 - 2;
-    Rect {
-        x,
-        y,
-        w: (bounds[0] + bounds[2]).ceil() as i32 - x + 2,
-        h: (bounds[1] + bounds[3]).ceil() as i32 - y + 2,
-    }
-    .clipped(canvas.size().map(|v| v.ceil() as i32))
+    let [x, y, w, h] = crate::native::controller_bounds(canvas, toolbar)?;
+    let [width, height] = canvas.size().map(|v| v.ceil().max(0.) as i32);
+    let edge = |v: f32, pad: f64, limit: i32| {
+        (f64::from(v) + pad).clamp(0., f64::from(limit)) as i32
+    };
+    let left = edge(x.floor(), -2., width);
+    let top = edge(y.floor(), -2., height);
+    let w = edge((x + w).ceil(), 2., width) - left;
+    let h = edge((y + h).ceil(), 2., height) - top;
+    (w > 0 && h > 0).then_some(Rect {
+        x: left,
+        y: top,
+        w,
+        h,
+    })
 }
 
 #[derive(Default)]
