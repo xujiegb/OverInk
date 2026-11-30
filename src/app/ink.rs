@@ -1413,7 +1413,8 @@ impl StrokePainter {
         let renderer = frame.renderer;
         if stroke.tool == Tool::Marker && (!self.marker_unavailable || self.marker_mask.is_some()) {
             let samples = input.borrowed_samples.unwrap_or(&self.samples);
-            let Some(rect) = marker_rect(frame, samples, stroke.width + frame.aa) else {
+            let Some(rect) = marker_rect(frame, samples, input.blocks, stroke.width + frame.aa)
+            else {
                 return Ok(());
             };
             if renderer.name == "software"
@@ -1632,15 +1633,17 @@ impl StrokePainter {
         };
         // Restrict iteration to visible grid cells without moving their
         // origins: changing the grid would change the rasterized edges.
-        let visible = if let Some(&clip) = clip.filter(|_| renderer.name == "software") {
-            let Some(visible) = pixel_intersection(rect, pixel_clip_rect(clip, scale)) else {
+        let visibility = region.or_else(|| frame.software_clip());
+        let visible = if let Some(region) = visibility {
+            let Some(visible) = pixel_rect(region.bounds, frame.pixels, frame.scale)
+                .and_then(|area| pixel_intersection(rect, area))
+            else {
                 return Ok(());
             };
             visible
         } else {
             rect
         };
-        let visibility = region.or_else(|| frame.software_clip());
         let first_x = left + (visible.x - left) / tile_width * tile_width;
         let first_y = top + (visible.y - top) / tile_height * tile_height;
         renderer.with_pixel_scale_and_clip(scale, clip, || {
@@ -1745,9 +1748,18 @@ impl StrokePainter {
     }
 }
 
-fn marker_rect(frame: &Frame<'_>, samples: &[Point], margin: f32) -> Option<SDL_Rect> {
-    let bounds = Bounds::points(samples.iter().copied())?.padded(margin);
-    pixel_rect(bounds, frame.pixels, frame.scale)
+fn marker_rect(
+    frame: &Frame<'_>,
+    samples: &[Point],
+    blocks: &[StrokeBounds],
+    margin: f32,
+) -> Option<SDL_Rect> {
+    let bounds = blocks
+        .iter()
+        .map(|block| block.path)
+        .reduce(Bounds::union)
+        .or_else(|| Bounds::points(samples.iter().copied()))?;
+    pixel_rect(bounds.padded(margin), frame.pixels, frame.scale)
 }
 
 fn set_vertices(
