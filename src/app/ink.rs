@@ -3315,7 +3315,7 @@ mod tests {
     fn direct_software_replay_culls_geometry_before_tessellation() -> TestResult {
         let canvas = TestCanvas::new([1024, 256])?;
         let mut app = app();
-        app.history.append([60., 190.].map(|y| {
+        app.history.append([60., 190.].into_iter().map(|y| {
             Stroke {
                 tool: Tool::Pen,
                 color: InkColor::default(),
