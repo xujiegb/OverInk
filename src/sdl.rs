@@ -329,13 +329,14 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 match query {
                     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
                     WindowMetric::Pointer(property) => {
+                        use NativeWindowProperty::*;
                         let key = match property {
                             #[cfg(target_os = "windows")]
-                            NativeWindowProperty::Win32Hwnd => SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+                            Win32Hwnd => SDL_PROP_WINDOW_WIN32_HWND_POINTER,
                             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                            NativeWindowProperty::WaylandSurface => SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER,
+                            WaylandSurface => SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER,
                             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                            NativeWindowProperty::WaylandDisplay => SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
+                            WaylandDisplay => SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
                         };
                         SdlNativeResult::NativePointer(NonNull::new(SDL_GetPointerProperty(
                             SDL_GetWindowProperties(native),
@@ -1889,9 +1890,7 @@ impl Window {
     #[cfg(target_os = "macos")]
     pub fn cocoa_metal_view_tag(&self) -> Option<isize> {
         let tag = self.query_metric(WindowMetric::CocoaMetalViewTag).number();
-        (tag != 0)
-            .then_some(tag)
-            .and_then(|tag| tag.try_into().ok())
+        isize::try_from(tag).ok().filter(|&tag| tag != 0)
     }
 
     /// Borrow the Wayland wl_surface from SDL for the lifetime of this window.
