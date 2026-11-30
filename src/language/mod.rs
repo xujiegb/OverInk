@@ -1,7 +1,7 @@
 //! Language detection and UI translations; all locales share one catalog.
 #![forbid(unsafe_code)]
 
-use crate::sdl::preferred_locales;
+use crate::sdl::preferred_language;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
@@ -146,10 +146,7 @@ impl Language {
         {
             return language;
         }
-        preferred_locales()
-            .into_iter()
-            .find_map(|(language, country)| Self::from_locale(&language, &country))
-            .unwrap_or_default()
+        preferred_language().unwrap_or_default()
     }
 }
 

@@ -797,36 +797,29 @@ fn bounded_sdl_count(count: i32, maximum: usize) -> Option<usize> {
     usize::try_from(count).ok().filter(|&n| n <= maximum)
 }
 
-/// Enumerate SDL preferred locales and release SDL-owned storage before return.
-pub fn preferred_locales() -> Vec<(String, String)> {
-    // SAFETY: SDL owns the returned array, whose bounded count is checked
-    // before slicing. SdlAllocation releases it after copying each locale.
+/// Select the first supported SDL locale without copying its native strings.
+pub fn preferred_language() -> Option<crate::language::Language> {
+    // SAFETY: SDL supplies a caller-owned array of locale pointers and
+    // NUL-terminated strings. The bounded array and its strings remain live
+    // through selection; only the language enum escapes the allocation.
     unsafe {
         let mut count = 0;
-        let Some(locales) = NonNull::new(SDL_GetPreferredLocales(&mut count)).map(SdlAllocation)
-        else {
-            return Vec::new();
-        };
-        let Some(count) = bounded_sdl_count(count, 256) else {
-            return Vec::new();
-        };
-        // SDL allocated the returned pointer array, and the count is now
-        // bounded before any pointer arithmetic or slice construction.
-        let entries = NonNull::slice_from_raw_parts(locales.0, count).as_ref();
-        entries
+        let locales = NonNull::new(SDL_GetPreferredLocales(&mut count)).map(SdlAllocation)?;
+        let count = bounded_sdl_count(count, 256)?;
+        NonNull::slice_from_raw_parts(locales.0, count)
+            .as_ref()
             .iter()
             .filter_map(|locale| locale.as_ref())
-            .map(|locale| {
+            .find_map(|locale| {
                 let [language, country] = [locale.language, locale.country].map(|name| {
                     if name.is_null() {
-                        String::new()
+                        ""
                     } else {
-                        CStr::from_ptr(name).to_str().unwrap_or_default().to_owned()
+                        CStr::from_ptr(name).to_str().unwrap_or_default()
                     }
                 });
-                (language, country)
+                crate::language::Language::from_locale(language, country)
             })
-            .collect()
     }
 }
 
@@ -2130,16 +2123,80 @@ fn toolbar_mask_surface(
     size: [i32; 2],
     radius: i32,
 ) -> Result<sdl3::surface::Surface<'static>, String> {
+    let [width, height] = size;
+    if width <= 0 || height <= 0 || radius <= 0 {
+        return Err("Invalid toolbar shape geometry".into());
+    }
+    let radius = radius.min(width / 2).min(height / 2);
+    if radius == 0 {
+        return Err("Toolbar window is too small for rounded corners".into());
+    }
     let mut surface = mask_surface(size)?;
     let pitch = surface.pitch() as usize;
     // ARGB32 is alpha-first in memory on both endian orders.
     surface.with_lock_mut(|pixels| {
-        paint_toolbar_mask(size, radius, |rects, alpha| {
+        let mut fill = |rects: &[SDL_Rect], alpha| {
             for &rect in rects {
                 write_mask_rect(pixels, pitch, rect, alpha);
             }
-        })
-    })?;
+        };
+        let middle = SDL_Rect {
+            x: 0,
+            y: radius,
+            w: width,
+            h: height - radius * 2,
+        };
+        if middle.h > 0 {
+            fill(&[middle], 255);
+        }
+        let radius_squared = f64::from(radius).powi(2);
+        for y in 0..radius {
+            let vertical = f64::from(radius) - (f64::from(y) + 0.5);
+            let x_edge = f64::from(radius) - (radius_squared - vertical.powi(2)).max(0.).sqrt();
+            let inset = (x_edge.ceil() as i32).clamp(0, radius);
+            let bottom = height - y - 1;
+            let top_row = SDL_Rect {
+                x: inset,
+                y,
+                w: width - inset * 2,
+                h: 1,
+            };
+            if top_row.w > 0 {
+                fill(
+                    &[
+                        top_row,
+                        SDL_Rect {
+                            y: bottom,
+                            ..top_row
+                        },
+                    ],
+                    255,
+                );
+            }
+            let edge_alpha = ((f64::from(inset) - x_edge).clamp(0., 1.) * 255.).round() as u8;
+            if inset > 0 && edge_alpha > 0 {
+                let left = SDL_Rect {
+                    x: inset - 1,
+                    y,
+                    w: 1,
+                    h: 1,
+                };
+                let right = SDL_Rect {
+                    x: width - inset,
+                    ..left
+                };
+                fill(
+                    &[
+                        left,
+                        right,
+                        SDL_Rect { y: bottom, ..left },
+                        SDL_Rect { y: bottom, ..right },
+                    ],
+                    edge_alpha,
+                );
+            }
+        }
+    });
     Ok(surface)
 }
 
@@ -2156,80 +2213,6 @@ fn canvas_mask_surface(
         }
     });
     Ok(surface)
-}
-
-/// Paint the same corner coverage into safe SDL surfaces and Cocoa panels.
-fn paint_toolbar_mask(
-    [width, height]: [i32; 2],
-    radius: i32,
-    mut fill: impl FnMut(&[SDL_Rect], u8),
-) -> Result<(), String> {
-    if width <= 0 || height <= 0 || radius <= 0 {
-        return Err("Invalid toolbar shape geometry".into());
-    }
-    let radius = radius.min(width / 2).min(height / 2);
-    if radius == 0 {
-        return Err("Toolbar window is too small for rounded corners".into());
-    }
-    let middle = SDL_Rect {
-        x: 0,
-        y: radius,
-        w: width,
-        h: height - radius * 2,
-    };
-    if middle.h > 0 {
-        fill(&[middle], 255);
-    }
-    for y in 0..radius {
-        let vertical = f64::from(radius) - (f64::from(y) + 0.5);
-        let x_edge = f64::from(radius)
-            - (f64::from(radius).powi(2) - vertical.powi(2))
-                .max(0.)
-                .sqrt();
-        let inset = (x_edge.ceil() as i32).clamp(0, radius);
-        let bottom = height - y - 1;
-        let top_row = SDL_Rect {
-            x: inset,
-            y,
-            w: width - inset * 2,
-            h: 1,
-        };
-        if top_row.w > 0 {
-            fill(
-                &[
-                    top_row,
-                    SDL_Rect {
-                        y: bottom,
-                        ..top_row
-                    },
-                ],
-                255,
-            );
-        }
-        let edge_alpha = ((f64::from(inset) - x_edge).clamp(0., 1.) * 255.).round() as u8;
-        if inset > 0 && edge_alpha > 0 {
-            let left = SDL_Rect {
-                x: inset - 1,
-                y,
-                w: 1,
-                h: 1,
-            };
-            let right = SDL_Rect {
-                x: width - inset,
-                ..left
-            };
-            fill(
-                &[
-                    left,
-                    right,
-                    SDL_Rect { y: bottom, ..left },
-                    SDL_Rect { y: bottom, ..right },
-                ],
-                edge_alpha,
-            );
-        }
-    }
-    Ok(())
 }
 
 /// SDL properties have unique caller ownership and must be destroyed even
