@@ -3383,14 +3383,14 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(calls.get(), 1);
 
-        assert!(restore_after(
+        let result = restore_after(
             || Ok(()),
             || {
                 calls.set(calls.get() + 1);
                 Ok(())
             },
-        )
-        .is_ok());
+        );
+        assert!(result.is_ok());
         assert_eq!(calls.get(), 2);
     }
 
