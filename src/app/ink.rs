@@ -213,6 +213,7 @@ impl InkBounds {
 
 #[derive(Clone, Copy)]
 struct InkClip {
+    pixels: SDL_Rect,
     bounds: Bounds,
     origin: [i32; 2],
 }
@@ -220,6 +221,7 @@ struct InkClip {
 impl InkClip {
     fn new(region: SDL_Rect, origin: [i32; 2], scale: [f32; 2]) -> Self {
         Self {
+            pixels: region,
             bounds: Bounds {
                 min: [region.x as f32 / scale[0], region.y as f32 / scale[1]],
                 max: [
@@ -1151,7 +1153,8 @@ impl StrokePainter {
             [0.; 4]
         };
         // Ink targets retain their own unit-scale view across replays.
-        let origin = if renderer.name == "software" {
+        let software = renderer.name == "software";
+        let origin = if software {
             // SDL truncates software vertices before applying the viewport.
             // Keep pixel coordinates in the full frame until that point so
             // vertices left of a tile retain the same edge coverage.
@@ -1161,6 +1164,7 @@ impl StrokePainter {
                 w: frame.pixels[0],
                 h: frame.pixels[1],
             })?;
+            renderer.try_set_clip_rect(Some(&target))?;
             [0; 2]
         } else {
             [target.x, target.y]
@@ -1188,8 +1192,7 @@ impl StrokePainter {
             let result = renderer
                 .replace_rect(&rect, clear)
                 .and_then(|()| self.history(frame, app, 0, Some(clip), white));
-            let reset_clip = renderer.try_set_clip_rect(None);
-            result.and(reset_clip)?;
+            result.and(renderer.try_set_clip_rect(software.then_some(&target)))?;
         }
         Ok(())
     }
@@ -1370,8 +1373,7 @@ impl StrokePainter {
                 return Ok(());
             };
             let visible = if let Some(region) = region {
-                pixel_rect(region.bounds, frame.pixels, frame.scale)
-                    .and_then(|area| pixel_intersection(rect, area))
+                pixel_intersection(rect, region.pixels)
             } else if renderer.name == "software" {
                 frame.clip.map_or(Some(rect), |clip| {
                     pixel_intersection(rect, pixel_clip_rect(clip, frame.scale))
@@ -1757,10 +1759,9 @@ fn submit_ribbon(
     indices: &[u32],
     queued: &mut usize,
 ) -> Result<(), String> {
-    if region.is_none()
-        && texture.is_none()
+    if texture.is_none()
         && frame.renderer.name == "software"
-        && frame.scale == [1.; 2]
+        && (region.is_some() || frame.scale == [1.; 2])
         && layer_bytes(frame.pixels, SDL_PIXELFORMAT_RGBA32) > MAX_INK_TEXTURE_BYTES / 2
     {
         let renderer = frame.renderer;
@@ -1768,7 +1769,10 @@ fn submit_ribbon(
         return renderer.with_opaque_geometry(opaque, || {
             submit_banded(
                 renderer,
-                (frame.pixels, frame.clip),
+                (
+                    frame.pixels,
+                    region.map(|region| region.pixels).or(frame.clip),
+                ),
                 vertices,
                 indices,
                 queued,
