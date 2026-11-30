@@ -882,6 +882,9 @@ jobs:
           mem: 8192
           cpu: 3
           prepare: |
+            mkdir -p /usr/local/etc/pkg/repos
+            printf '%s\n' 'FreeBSD-ports: { url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest" }' > /usr/local/etc/pkg/repos/OverInk-latest.conf
+            env ASSUME_ALWAYS_YES=yes pkg update -f
             pkg install -y curl cmake ninja pkgconf python3 libX11 libXext libXi libXrandr \
               libXcursor libXfixes libXrender libXScrnSaver libXtst libxcb libglvnd \
               wayland wayland-protocols libxkbcommon mesa-libs
@@ -1060,6 +1063,10 @@ jobs:
           envs: RUST_VERSION OVERINK_PACKAGE_VERSION CARGO_BUILD_JOBS
           mem: 8192
           cpu: 3
+          prepare: |
+            mkdir -p /usr/local/etc/pkg/repos
+            printf '%s\n' 'FreeBSD-ports: { url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest" }' > /usr/local/etc/pkg/repos/OverInk-latest.conf
+            env ASSUME_ALWAYS_YES=yes pkg update -f
           run: |
             set -eu
             export OVERINK_OUTPUT_DIR="$PWD/pkg-output"

@@ -425,11 +425,9 @@ with (root / "repos" / "anyvm.conf").open("w", encoding="ascii") as out:
 PY
                 ;;
             *)
-                channel=quarterly
-                [ "$PACKAGE_ARCH" != powerpc64le ] || channel=latest
                 cat > "$SDK/repos/OverInk.conf" <<EOF
 OverInk: {
-  url: "pkg+https://pkg.FreeBSD.org/$ABI/$channel",
+  url: "pkg+https://pkg.FreeBSD.org/$ABI/latest",
   mirror_type: "srv",
   signature_type: "fingerprints",
   fingerprints: "/usr/share/keys/pkg",
