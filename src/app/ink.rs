@@ -1415,7 +1415,7 @@ impl StrokePainter {
             let Some(visible) = visible else {
                 return Ok(());
             };
-            if self.ensure_marker_texture(frame, [rect.w, rect.h]) {
+            if self.ensure_marker_texture(renderer, [rect.w, rect.h]) {
                 return self.marker(frame, stroke, region, white, [rect, visible], input);
             }
         }
@@ -1571,23 +1571,17 @@ impl StrokePainter {
         self.paper.is_some()
     }
 
-    fn ensure_marker_texture(&mut self, frame: &Frame<'_>, required: [i32; 2]) -> bool {
-        // Limit scratch independently of the screen dimensions. On large
-        // canvases, smaller masks also bound each software triangle's blit.
-        let limit = if frame.pixels[0].max(frame.pixels[1]) >= 7680 {
-            MARKER_TILE / 2
-        } else {
-            MARKER_TILE
-        };
-        let required = required.map(|size| (size.min(limit) as u32).next_power_of_two() as i32);
+    fn ensure_marker_texture(&mut self, renderer: &Renderer, required: [i32; 2]) -> bool {
+        let required =
+            required.map(|size| (size.min(MARKER_TILE) as u32).next_power_of_two() as i32);
         let current = self
             .marker_mask
             .as_ref()
             .map_or([0; 2], Texture::dimensions);
-        let size = std::array::from_fn(|axis| current[axis].min(limit).max(required[axis]));
-        if !self.marker_unavailable && size != current {
+        if !self.marker_unavailable && (current[0] < required[0] || current[1] < required[1]) {
+            let size = std::array::from_fn(|axis| current[axis].max(required[axis]));
             match Texture::new(
-                frame.renderer,
+                renderer,
                 size,
                 SDL_TEXTUREACCESS_TARGET,
                 SDL_BLENDMODE_BLEND,
@@ -2159,13 +2153,6 @@ mod tests {
                 assert!(ink.cached_bytes() <= frame.texture_budget);
                 if scenario == "sparse" {
                     assert!(ink.cached_bytes() > 0, "Sparse ink must fit the budget");
-                }
-                if width >= 7680 {
-                    assert!(ink.painter.marker_mask.as_ref().is_none_or(|mask| {
-                        mask.dimensions()
-                            .into_iter()
-                            .all(|edge| edge <= MARKER_TILE / 2)
-                    }));
                 }
                 ink.release_unused_layer(&app);
                 if scenario == "clear" {
@@ -3329,46 +3316,6 @@ mod tests {
         canvas.history(&mut ink, &mut app)?;
         assert_eq!(canvas.pixel(64, 124)?, small);
         assert_eq!(canvas.pixel(124, 124)?, [0; 4]);
-        Ok(())
-    }
-
-    #[test]
-    fn large_canvas_marker_mask_preserves_crossing_and_tile_seams() -> TestResult {
-        let canvas = TestCanvas::new([1280, 96])?;
-        let mut app = app();
-        commit(
-            &mut app,
-            Tool::Marker,
-            [255, 200, 0],
-            &[
-                [10., 25.],
-                [1240., 25.],
-                [1240., 75.],
-                [45., 75.],
-                [45., 10.],
-            ],
-        );
-        let stroke = &app.history.strokes()[0];
-        let mut painter = StrokePainter::default();
-        canvas.renderer.clear([0.; 4])?;
-        painter.stroke(&canvas.frame(), stroke)?;
-        let expected = canvas.pixels()?;
-        canvas.renderer.clear([0.; 4])?;
-        painter.stroke(
-            &Frame {
-                pixels: [15360, 8640],
-                ..canvas.frame()
-            },
-            stroke,
-        )?;
-        assert_eq!(
-            painter
-                .marker_mask
-                .as_ref()
-                .map(|mask| mask.dimensions()[0]),
-            Some(MARKER_TILE / 2)
-        );
-        assert_eq!(canvas.pixels()?, expected);
         Ok(())
     }
 
