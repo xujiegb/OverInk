@@ -8,7 +8,6 @@ use crate::{
 use egui::{Pos2, Rect, Vec2};
 use std::time::Instant;
 
-const MAX_COMPOSITION_BYTES: usize = 32 * 1024 * 1024;
 const MIN_INK_COMPOSITION_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -26,6 +25,12 @@ pub(super) struct DamageLayer {
     texture: InkTexture,
     key: CompositionKey,
     footprint: Rect,
+}
+
+impl DamageLayer {
+    pub(super) fn bytes(&self) -> usize {
+        crate::app::ink::layer_bytes(self.key.pixels, SDL_PIXELFORMAT_RGBA32)
+    }
 }
 
 fn dirty_rect(rect: Rect, screen: Rect) -> Option<SDL_Rect> {
@@ -76,6 +81,7 @@ impl Canvas {
         &mut self,
         app: &mut App,
         laser_now: Instant,
+        ink_budget: usize,
         mut timings: Option<&mut CanvasPaintTimings>,
     ) -> Result<bool, String> {
         if self.render.name != "software"
@@ -104,7 +110,7 @@ impl Canvas {
         let bytes = crate::app::ink::layer_bytes(pixels, SDL_PIXELFORMAT_RGBA32);
         let size = self.window.size();
         if pixels.map(|value| value as f32) != size
-            || bytes.saturating_add(cached) > MAX_COMPOSITION_BYTES
+            || bytes.saturating_add(cached) > ink_budget
         {
             self.damage = None;
             return Ok(false);
@@ -159,7 +165,7 @@ impl Canvas {
             let result = self.render.with_target(&texture, || {
                 let result = (|| {
                     let scope = PaintScope {
-                        extended_budget: 0,
+                        texture_budget: ink_budget.saturating_sub(bytes),
                         damage: Some((rect, pixels)),
                     };
                     let scale = self.ink.paint(

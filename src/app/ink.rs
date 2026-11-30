@@ -25,8 +25,9 @@ const LIVE_PREFIX_BATCHES: usize = 8;
 // SDL expands indexed geometry before upload. Bound each upload, including
 // those for a large document rebuild or one unusually long stroke.
 const GEOMETRY_BATCH: usize = 24_576;
-// Extra FP16 ink targets share this allowance across displays.
-pub(super) const MAX_EXTENDED_INK_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+// Bound all retained ink and composition targets across displays, regardless
+// of pixel format. Dense HDR pages can replay directly without a second FP16 surface.
+pub(super) const MAX_INK_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
 // Cheap documents should not reserve a large render target for a few strokes.
 // Small SDR targets still benefit from incremental painting immediately.
 const MAX_EAGER_SDR_BYTES: usize = 4 * 1024 * 1024;
@@ -56,7 +57,7 @@ struct Frame<'a> {
     pixels: [i32; 2],
     scale: [f32; 2],
     aa: f32,
-    extended_budget: usize,
+    texture_budget: usize,
     clip: Option<SDL_Rect>,
     base: InkBase,
 }
@@ -70,7 +71,7 @@ impl Frame<'_> {
 }
 
 pub(super) struct PaintScope {
-    pub extended_budget: usize,
+    pub texture_budget: usize,
     pub damage: Option<(SDL_Rect, [i32; 2])>,
 }
 
@@ -298,17 +299,7 @@ impl Ink {
         // Destroy each live object before rebuilding its contents.
         self.invalidate_layer();
         self.live = LiveRibbon::default();
-        self.painter.paper = None;
-        self.painter.marker_mask = None;
-        self.painter.paper_unavailable = false;
-        self.painter.marker_unavailable = false;
-    }
-
-    pub fn extended_bytes(&self) -> usize {
-        self.layer
-            .as_ref()
-            .filter(|layer| layer.format == SDL_PIXELFORMAT_RGBA64_FLOAT)
-            .map_or(0, CommittedLayer::bytes)
+        self.painter = StrokePainter::default();
     }
 
     pub(super) fn cached_bytes(&self) -> usize {
@@ -372,7 +363,7 @@ impl Ink {
             pixels,
             scale,
             aa: antialias(scale),
-            extended_budget: scope.extended_budget,
+            texture_budget: scope.texture_budget,
             clip: scope.damage.map(|(rect, _)| rect),
             base: if background.frozen && !app.pass {
                 InkBase::Other
@@ -418,9 +409,6 @@ impl Ink {
         }
         if !live_used && self.live.style.is_some() {
             self.live = LiveRibbon::default();
-        }
-        if !app.has_contacts() && self.painter.samples.capacity() > 128_000 {
-            self.painter.samples = Vec::new();
         }
         Ok(scale)
     }
@@ -487,7 +475,7 @@ impl Ink {
                 pixels: window.pixel_size(),
                 scale,
                 aa: antialias(scale),
-                extended_budget: 0,
+                texture_budget: 0,
                 clip: None,
                 base: InkBase::Other,
             };
@@ -513,6 +501,15 @@ impl Ink {
             self.painter.mesh = Mesh::default();
             self.painter.vertices = Vec::new();
             self.live = LiveRibbon::default();
+        } else if app.history.active.is_none() && !app.input.has_contacts() {
+            self.live = LiveRibbon::default();
+            // Long pencil subdivisions are scratch, not document state.
+            // Release oversized samples once the committed layer owns the ink.
+            if self.painter.samples.capacity() > 128_000
+                || self.layer.is_some() && self.painter.samples.capacity() > 16_384
+            {
+                self.painter.samples = Vec::new();
+            }
         }
         if self.activity.last_use.is_none()
             && self
@@ -617,13 +614,12 @@ impl Ink {
                 (slot.insert(LayerPlan { key, tiles }), true)
             }
         };
-        if renderer.extended
-            && plan
-                .tiles
-                .iter()
-                .map(|tile| layer_bytes([tile.w, tile.h], format))
-                .sum::<usize>()
-                > frame.extended_budget
+        if plan
+            .tiles
+            .iter()
+            .map(|tile| layer_bytes([tile.w, tile.h], format))
+            .sum::<usize>()
+            > frame.texture_budget
         {
             self.layer = None;
             self.activity = ReplayActivity::default();
@@ -1843,7 +1839,7 @@ mod tests {
                 pixels: self.pixels,
                 scale: [1.; 2],
                 aa: 0.8,
-                extended_budget: MAX_EXTENDED_INK_TEXTURE_BYTES,
+                texture_budget: MAX_INK_TEXTURE_BYTES,
                 clip: None,
                 base: InkBase::Other,
             }
@@ -3305,6 +3301,35 @@ mod tests {
     }
 
     #[test]
+    fn dense_mixed_ink_replays_when_texture_budget_is_exhausted() -> TestResult {
+        let canvas = TestCanvas::new([320, 160])?;
+        let mut app = app();
+        let mut ink = Ink::default();
+        for tool in [Tool::Pen, Tool::Pencil, Tool::Marker] {
+            commit(
+                &mut app,
+                tool,
+                [80, 160, 240],
+                &[[10., 20.], [300., 140.]],
+            );
+        }
+        canvas.history(&mut ink, &mut app)?;
+        assert!(ink.cached_bytes() > 0);
+        canvas.renderer.clear([0.; 4])?;
+        let frame = Frame {
+            texture_budget: 0,
+            ..canvas.frame()
+        };
+        ink.committed(&frame, &mut app)?;
+        assert_eq!(ink.cached_bytes(), 0);
+        let actual = canvas.pixels()?;
+        canvas.renderer.clear([0.; 4])?;
+        StrokePainter::default().history(&frame, &app, 0, None, 1.)?;
+        assert_eq!(actual, canvas.pixels()?);
+        Ok(())
+    }
+
+    #[test]
     fn small_extended_cache_releases_its_layer_after_erase() -> TestResult {
         let canvas = TestCanvas::new([320, 160])?;
         let mut app = app();
@@ -3326,7 +3351,7 @@ mod tests {
             layer.format = SDL_PIXELFORMAT_RGBA64_FLOAT;
             ink.release_unused_layer(&app);
             assert_eq!(
-                ink.extended_bytes(),
+                ink.cached_bytes(),
                 layer_bytes([320, 128], SDL_PIXELFORMAT_RGBA64_FLOAT)
             );
 
@@ -3338,7 +3363,7 @@ mod tests {
             assert!(!document_needs_layer(&app));
             ink.release_unused_layer(&app);
             assert!(ink.layer.is_none());
-            assert_eq!(ink.extended_bytes(), 0);
+            assert_eq!(ink.cached_bytes(), 0);
         }
 
         let style = app.stroke(Tool::Pen);

@@ -3069,12 +3069,12 @@ fn run_inner(options: Options) -> Result<(), String> {
             let refresh_stack = !options.smoke
                 && !file_dialog.pending()
                 && (overlay_order_lost || mode_changed || controller_bounds_changed);
-            let mut extended_ink_bytes: usize = canvases
+            let mut ink_texture_bytes: usize = canvases
                 .iter()
-                .map(canvas::Canvas::extended_ink_bytes)
+                .map(canvas::Canvas::ink_texture_bytes)
                 .sum();
             for (index, canvas) in canvases.iter_mut().enumerate() {
-                extended_ink_bytes -= canvas.extended_ink_bytes();
+                ink_texture_bytes -= canvas.ink_texture_bytes();
                 let screenshot = app.screenshot.targets(canvas.window.id);
                 let mouse = mouse && !screenshot;
                 // The native chooser owns interaction while pending. Even a
@@ -3138,7 +3138,7 @@ fn run_inner(options: Options) -> Result<(), String> {
                             keep_editor_open,
                         },
                         theme,
-                        ink::MAX_EXTENDED_INK_TEXTURE_BYTES.saturating_sub(extended_ink_bytes),
+                        ink::MAX_INK_TEXTURE_BYTES.saturating_sub(ink_texture_bytes),
                         performance.as_ref().map(|_| &mut breakdown),
                     )?;
                     presented |= painted;
@@ -3161,7 +3161,6 @@ fn run_inner(options: Options) -> Result<(), String> {
                     if screenshot && painted {
                         app.screenshot.presented();
                     }
-                    extended_ink_bytes += canvas.extended_ink_bytes();
                     toolbar_dirty |= frozen != canvas.background.frozen;
                     toolbar_dirty |= history_before != app.history_buttons();
                     toolbar_dirty |= selection_before != app.input.text.selected;
@@ -3174,6 +3173,7 @@ fn run_inner(options: Options) -> Result<(), String> {
                         break;
                     }
                 }
+                ink_texture_bytes += canvas.ink_texture_bytes();
             }
             if unsafe_layer {
                 restore_toolbar_focus |= app.screenshot.active();
