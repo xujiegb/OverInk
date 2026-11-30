@@ -204,6 +204,12 @@ jobs:
           git -C "$RUNNER_TEMP/FlameGraph" checkout 41fee1f99f9276008b7cd112fca19dc3ea84ac32
           perl "$RUNNER_TEMP/FlameGraph/stackcollapse-perf.pl" "$RUNNER_TEMP/overink-stacks.txt" > profile/stacks.folded
           perl "$RUNNER_TEMP/FlameGraph/flamegraph.pl" --countname ns profile/stacks.folded > profile/flamegraph.svg
+          "$perf_bin" record -e cpu-clock:u -F 99 --call-graph fp -o profile/8k-perf.data -- \
+            "$OVERINK_PROFILE_BINARY" --exact app::ink::tests::profile_software_8k --ignored --nocapture
+          "$perf_bin" report --stdio --no-children -i profile/8k-perf.data > profile/8k-cpu-hotspots.txt
+          "$perf_bin" script --no-inline -i profile/8k-perf.data > "$RUNNER_TEMP/overink-8k-stacks.txt"
+          perl "$RUNNER_TEMP/FlameGraph/stackcollapse-perf.pl" "$RUNNER_TEMP/overink-8k-stacks.txt" > profile/8k-stacks.folded
+          perl "$RUNNER_TEMP/FlameGraph/flamegraph.pl" --countname ns profile/8k-stacks.folded > profile/8k-flamegraph.svg
       - name: Upload measured profiles
         if: always()
         uses: actions/upload-artifact@v7
