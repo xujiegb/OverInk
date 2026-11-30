@@ -482,17 +482,16 @@ impl Ink {
     pub(super) fn release_unused_layer(&mut self, app: &App) {
         let idle = app.history.active.is_none() && !app.input.has_contacts();
         if idle {
-            self.live = LiveRibbon::default();
             if app.history.strokes().is_empty()
                 && app.input.pending_erasures.is_empty()
                 && app.input.laser.is_empty()
             {
-                self.painter = StrokePainter::default();
-                self.invalidate_layer();
+                self.reset_textures();
                 return;
             }
-            let limit = if self.layer.is_some() { 16_384 } else { 128_000 };
-            if self.painter.samples.capacity() > limit {
+            self.live = LiveRibbon::default();
+            let capacity = self.painter.samples.capacity();
+            if capacity > 128_000 || self.layer.is_some() && capacity > 16_384 {
                 self.painter.samples = Vec::new();
             }
         }
@@ -1582,8 +1581,8 @@ impl StrokePainter {
         let [left, top, right, bottom] = [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h];
         let margin = stroke.width + frame.aa;
         mask.set_modulation(rgb, stroke.opacity)?;
-        let (origin, scale, clip) =
-            region.map_or(([0; 2], frame.scale, frame.clip.as_ref()), |region| {
+        let (origin, scale, clip) = region
+            .map_or(([0; 2], frame.scale, frame.clip.as_ref()), |region| {
                 (region.origin, [1.; 2], None)
             });
         // Restrict iteration to visible grid cells without moving their
@@ -1825,7 +1824,14 @@ fn submit_banded(
     };
     let opaque = renderer.name == "software" && vertices.iter().all(|vertex| vertex.color.a == 1.);
     let mut submit = |indices: &[u32]| {
-        submit_geometry(renderer, GeometryTexture::Solid, vertices, indices, opaque, queued)
+        submit_geometry(
+            renderer,
+            GeometryTexture::Solid,
+            vertices,
+            indices,
+            opaque,
+            queued,
+        )
     };
     let mut first = 0;
     for (index, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
