@@ -407,7 +407,7 @@ impl Ink {
             } else {
                 None
             };
-            if matches!(stroke.tool, Tool::Pen | Tool::Pencil) {
+            if matches!(stroke.tool, Tool::Pen | Tool::Pencil | Tool::Marker) {
                 // App::append already merged neighboring points for pointer
                 // and touch input. Pressure updates leave coordinates intact.
                 self.painter
@@ -1271,7 +1271,7 @@ impl StrokePainter {
                                 )
                             })
                         {
-                            result = self.path(frame, style, points, region, white, None);
+                            result = self.path(frame, style, points, region, white);
                         }
                     },
                 )
@@ -1357,7 +1357,6 @@ impl StrokePainter {
                 PointSpan::new(&stroke.points),
                 region,
                 white,
-                None,
             );
         }
         let mut outline = [Point::EMPTY; Stroke::OUTLINE_POINTS];
@@ -1367,7 +1366,6 @@ impl StrokePainter {
             PointSpan::new(stroke.polyline(&mut outline)),
             region,
             white,
-            None,
         )
     }
 
@@ -1378,7 +1376,6 @@ impl StrokePainter {
         points: PointSpan<'_>,
         region: Option<InkClip>,
         white: f32,
-        live: Option<&mut LiveRibbon>,
     ) -> Result<(), String> {
         if points.is_empty() || stroke.opacity <= 0. {
             return Ok(());
@@ -1395,7 +1392,7 @@ impl StrokePainter {
                 paper: use_paper,
                 ..RibbonInput::default()
             },
-            live,
+            None,
         )
     }
 
@@ -2171,6 +2168,36 @@ mod tests {
         replay.queued = 0;
         replay.history(&frame, &app, 0, None, 1.)?;
         assert_eq!(canvas.pixel(56, 52)?[3], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn active_marker_borrows_merged_input_samples() -> TestResult {
+        let direct = TestCanvas::new([128, 96])?;
+        let borrowed = TestCanvas::new([128, 96])?;
+        let mut stroke = Stroke {
+            tool: Tool::Marker,
+            color: InkColor::from_rgb8([80, 160, 240]),
+            width: 9.,
+            opacity: 0.4,
+            pressure_curve: 1.,
+            pressure_enabled: true,
+            points: Vec::new(),
+        };
+        for i in 0..100 {
+            App::append(
+                &mut stroke,
+                Point::new(8. + i as f32 * 0.8, 32., 0.7, [0.; 2]),
+                true,
+            );
+        }
+        direct.renderer.clear([0.; 4])?;
+        borrowed.renderer.clear([0.; 4])?;
+        StrokePainter::default().stroke(&direct.frame(), &stroke)?;
+        let mut painter = StrokePainter::default();
+        painter.distinct_path(&borrowed.frame(), &stroke, None, 1., &[], None)?;
+        assert!(painter.samples.is_empty());
+        assert_eq!(borrowed.pixels()?, direct.pixels()?);
         Ok(())
     }
 
