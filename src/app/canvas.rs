@@ -784,7 +784,13 @@ impl Canvas {
                 let output = gui
                     .ctx
                     .run_ui(input, |ui| app.static_text_ui(ui, selected, destination));
-                gui.paint_region(&self.render, &self.window, &self.color, output, Some(region))
+                gui.paint_region(
+                    &self.render,
+                    &self.window,
+                    &self.color,
+                    output,
+                    Some(region),
+                )
             });
             if paint.is_err() {
                 return StaticTextPaint::Uncached;
