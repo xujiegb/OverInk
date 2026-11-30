@@ -1428,7 +1428,7 @@ impl StrokePainter {
         };
         let skip = visibility
             .filter(|_| stroke.tool != Tool::Arrow)
-            .map(|region| segment_skip(region.bounds, samples, input.blocks, margin));
+            .map(|region| segment_skip(region.bounds, samples, input.blocks, margin, |_| {}));
         let scale = region.map_or([1.; 2], |_| frame.scale);
         if let Some(cache) = &mut live {
             let [r, g, b] = rgb;
@@ -1612,7 +1612,13 @@ impl StrokePainter {
                         h: local.h as f32,
                     };
                     let tile = InkClip::new(covered, [x, y], frame.scale).bounds;
-                    let skip = segment_skip(tile, samples, input.blocks, margin);
+                    let painted = std::cell::Cell::new(None::<Bounds>);
+                    let skip = segment_skip(tile, samples, input.blocks, margin, |bounds| {
+                        if software {
+                            painted
+                                .set(Some(painted.get().map_or(bounds, |area| area.union(bounds))));
+                        }
+                    });
                     let mut ranges =
                         geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, Some(skip)).peekable();
                     if ranges.peek().is_none() {
@@ -1665,6 +1671,18 @@ impl StrokePainter {
                         }
                     })?;
                     self.queued = 0;
+                    // Reuse the segment bounds to avoid blending untouched mask pixels.
+                    let draw = painted
+                        .get()
+                        .and_then(|area| pixel_rect(area, frame.pixels, frame.scale))
+                        .and_then(|area| pixel_intersection(draw, area))
+                        .unwrap_or(draw);
+                    let src = SDL_FRect {
+                        x: (draw.x - x) as f32,
+                        y: (draw.y - y) as f32,
+                        w: draw.w as f32,
+                        h: draw.h as f32,
+                    };
                     let dst = SDL_FRect {
                         x: (draw.x - origin[0]) as f32,
                         y: (draw.y - origin[1]) as f32,
@@ -1684,6 +1702,7 @@ fn segment_skip<'a>(
     samples: &'a [Point],
     blocks: &'a [StrokeBounds],
     margin: f32,
+    accepted: impl Fn(Bounds) + 'a,
 ) -> impl Fn(usize) -> usize + 'a {
     move |segment| {
         if segment.is_multiple_of(STROKE_BLOCK_SEGMENTS)
@@ -1694,7 +1713,12 @@ fn segment_skip<'a>(
             return STROKE_BLOCK_SEGMENTS;
         }
         let segment = Bounds::between(samples[segment], samples[segment + 1]).padded(margin);
-        usize::from(!bounds.intersects(segment))
+        if bounds.intersects(segment) {
+            accepted(segment);
+            0
+        } else {
+            1
+        }
     }
 }
 

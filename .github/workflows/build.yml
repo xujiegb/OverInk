@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 env:
   CARGO_TERM_COLOR: always
-  RUST_VERSION: '1.100.0'
+  RUST_VERSION: '1.100.1'
 
 jobs:
   prepare:
@@ -1031,7 +1031,7 @@ jobs:
 
   package-freebsd:
     needs: prepare
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     name: FreeBSD PKG · ${{ matrix.arch }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -1052,7 +1052,6 @@ jobs:
         with:
           submodules: recursive
       - uses: vmactions/freebsd-vm@v1
-        if: github.event_name != 'pull_request' || matrix.arch == 'i386'
         with:
           arch: x86_64
           release: '15.1'
@@ -1073,7 +1072,6 @@ jobs:
             tar -xOf "$1" +COMPACT_MANIFEST | jq -e --arg abi '${{ matrix.abi }}' '.abi == $abi'
             cp "$1" dist/
       - uses: actions/upload-artifact@v7
-        if: github.event_name != 'pull_request' || matrix.arch == 'i386'
         with:
           name: OverInk-pkg-freebsd-${{ matrix.arch }}
           path: dist/*.pkg

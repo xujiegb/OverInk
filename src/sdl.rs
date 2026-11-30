@@ -1279,7 +1279,6 @@ pub struct Window {
     owner: Option<sdl3::video::Window>,
 }
 impl Window {
-    /// Resolve an ID just returned by an SDL window constructor.
     /// Copy only a known numeric SDL window property; never expose a
     /// property handle or unchecked key to higher-level callers.
     fn query_number(&self, query: WindowNumberQuery) -> i64 {
