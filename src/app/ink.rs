@@ -1695,7 +1695,8 @@ fn segment_skip<'a>(
         let segment = Bounds::between(samples[segment], samples[segment + 1]).padded(margin);
         let visible = bounds.intersects(segment);
         if let Some(painted) = painted.filter(|_| visible) {
-            painted.set(Some(painted.get().map_or(segment, |area| area.union(segment))));
+            let area = painted.get().map_or(segment, |area| area.union(segment));
+            painted.set(Some(area));
         }
         usize::from(!visible)
     }
