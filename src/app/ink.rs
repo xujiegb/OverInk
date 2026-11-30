@@ -1577,7 +1577,7 @@ impl StrokePainter {
         let samples = input.borrowed_samples.unwrap_or(&self.samples);
         let rgb = frame.color.map(stroke.color.output_rgb(renderer.extended));
         let mask = self.marker_mask.as_ref().ok_or("Missing marker mask")?;
-        let [tile_width, tile_height] = mask.dimensions();
+        let size @ [tile_width, tile_height] = mask.dimensions();
         let [left, top, right, bottom] = [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h];
         let margin = stroke.width + frame.aa;
         mask.set_modulation(rgb, stroke.opacity)?;
@@ -1585,8 +1585,7 @@ impl StrokePainter {
             .map_or(([0; 2], frame.scale, frame.clip.as_ref()), |region| {
                 (region.origin, [1.; 2], None)
             });
-        // Restrict iteration to visible grid cells without moving their
-        // origins: changing the grid would change the rasterized edges.
+        // Preserve grid origins to keep rasterized edges unchanged.
         let visibility = region.or_else(|| frame.software_clip());
         let software = renderer.name == "software";
         let first_x = left + (visible.x - left) / tile_width * tile_width;
@@ -1600,17 +1599,39 @@ impl StrokePainter {
                         w: (right - x).min(tile_width),
                         h: (bottom - y).min(tile_height),
                     };
+                    let mut tile = InkClip::new(cell, [x, y], frame.scale).bounds;
+                    if let Some(region) = visibility {
+                        if !region.intersects(tile) {
+                            continue;
+                        }
+                        // Intersect the clips once per tile.
+                        for axis in 0..2 {
+                            tile.min[axis] = tile.min[axis].max(region.bounds.min[axis]);
+                            tile.max[axis] = tile.max[axis].min(region.bounds.max[axis]);
+                        }
+                    }
+                    let skip = segment_skip(tile, samples, input.blocks, margin);
+                    let mut ranges =
+                        geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, Some(&skip)).peekable();
+                    if ranges.peek().is_none() {
+                        continue;
+                    }
                     let draw = if software {
-                        let Some(draw) = pixel_intersection(cell, visible) else {
+                        let bounds = Bounds::points(
+                            geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, Some(&skip))
+                                .flat_map(|range| samples[range].iter().copied()),
+                        );
+                        let Some(draw) = bounds
+                            .and_then(|bounds| dirty_rect(frame, bounds.padded(stroke.width)))
+                            .and_then(|bounds| pixel_intersection(bounds, cell))
+                            .and_then(|bounds| pixel_intersection(bounds, visible))
+                        else {
                             continue;
                         };
                         draw
                     } else {
                         cell
                     };
-                    // Preserve the original mask grid and vertex origin.
-                    // On software, rasterize and composite only the visible
-                    // portion of the cell rather than clearing/blitting it all.
                     let local = SDL_Rect {
                         x: draw.x - x,
                         y: draw.y - y,
@@ -1622,29 +1643,8 @@ impl StrokePainter {
                         w: local.w as f32,
                         h: local.h as f32,
                     };
-                    let mut tile = InkClip::new(cell, [x, y], frame.scale).bounds;
-                    if let Some(region) = visibility {
-                        if !region.intersects(tile) {
-                            continue;
-                        }
-                        // Intersect the two axis-aligned clips once per tile,
-                        // rather than testing both for every ribbon segment.
-                        for axis in 0..2 {
-                            tile.min[axis] = tile.min[axis].max(region.bounds.min[axis]);
-                            tile.max[axis] = tile.max[axis].min(region.bounds.max[axis]);
-                        }
-                    }
-                    let skip = segment_skip(tile, samples, input.blocks, margin);
-                    let mut ranges =
-                        geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, Some(skip)).peekable();
-                    if ranges.peek().is_none() {
-                        continue;
-                    }
-                    // The mask accumulates coverage at full opacity. Tint it and
-                    // apply the marker's opacity only once, after intersections.
+                    // Accumulate full coverage in the unit-scale mask; tint and apply opacity once.
                     self.queued = 0;
-                    // SDL retains a separate view for each texture. This
-                    // private mask always uses its initial unit scale.
                     renderer.with_target(mask, || {
                         let clear = [1., 1., 1., 0.];
                         let cropped = software
@@ -1678,6 +1678,7 @@ impl StrokePainter {
                                 }
                                 submit_marker(
                                     renderer,
+                                    (size, cropped.then_some(local)),
                                     &self.vertices,
                                     &mut self.mesh.indices,
                                     &mut self.queued,
@@ -1685,11 +1686,11 @@ impl StrokePainter {
                             }
                             Ok(())
                         })();
-                        if cropped {
-                            result.and(renderer.try_set_clip_rect(None))
+                        result.and(if cropped {
+                            renderer.try_set_clip_rect(None)
                         } else {
-                            result
-                        }
+                            Ok(())
+                        })
                     })?;
                     self.queued = 0;
                     let dst = SDL_FRect {
@@ -1822,17 +1823,13 @@ fn submit_banded(
     let Some(visible) = clip.map_or(Some(surface), |clip| pixel_intersection(surface, clip)) else {
         return Ok(());
     };
-    let opaque = renderer.name == "software" && vertices.iter().all(|vertex| vertex.color.a == 1.);
-    let mut submit = |indices: &[u32]| {
-        submit_geometry(
-            renderer,
-            GeometryTexture::Solid,
-            vertices,
-            indices,
-            opaque,
-            queued,
-        )
-    };
+    let opaque = vertices.iter().all(|vertex| vertex.color.a == 1.);
+    let texture = GeometryTexture::Solid;
+    let mut submit =
+        |indices: &[u32]| submit_geometry(renderer, texture, vertices, indices, opaque, queued);
+    if opaque || rect_area(visible) <= limit {
+        return submit(indices);
+    }
     let mut first = 0;
     for (index, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
         let [a, b, c] = std::array::from_fn(|i| vertices[triangle[i] as usize].position);
@@ -1850,9 +1847,7 @@ fn submit_banded(
         }
         let offset = index * 3;
         submit(&indices[first..offset])?;
-        // SDL truncates software vertex coordinates before rasterization.
-        // Intersect those same integer triangle edges with the strip;
-        // expand the horizontal bounds by one pixel for rounding.
+        // SDL truncates vertices; intersect integer edges and pad for rounding.
         let points = [a, b, c].map(|p| [f64::from(p.x as i32), f64::from(p.y as i32)]);
         let rows = ((bottom - top) / 4).clamp(1, SOFTWARE_TRIANGLE_BAND_ROWS);
         let result = (|| {
@@ -1917,7 +1912,6 @@ fn submit(
     if indices.is_empty() {
         return Ok(());
     }
-    // Never split antialiased ribbons into many tiny SDL submissions.
     // Only a wholly opaque, untextured mesh can skip source-over.
     let opaque = texture.is_none()
         && renderer.name == "software"
@@ -1933,6 +1927,7 @@ fn submit(
 /// the mask, so opaque triangles may be painted last.
 fn submit_marker(
     renderer: &Renderer,
+    (size, clip): ([i32; 2], Option<SDL_Rect>),
     vertices: &[SDL_Vertex],
     indices: &mut [u32],
     queued: &mut usize,
@@ -1940,30 +1935,22 @@ fn submit_marker(
     if renderer.name != "software" {
         return submit(renderer, None, vertices, indices, queued);
     }
+    let (triangles, _) = indices.as_chunks_mut::<3>();
     let mut edge_count = 0;
-    for first in (0..indices.len()).step_by(3) {
-        if indices[first..first + 3]
+    for i in 0..triangles.len() {
+        if triangles[i]
             .iter()
             .any(|&index| vertices[index as usize].color.a != 1.)
         {
-            for offset in 0..3 {
-                indices.swap(edge_count + offset, first + offset);
-            }
-            edge_count += 3;
+            triangles.swap(edge_count, i);
+            edge_count += 1;
         }
     }
-    let (edges, core) = indices.split_at(edge_count);
-    for (indices, opaque) in [(edges, false), (core, true)] {
-        submit_geometry(
-            renderer,
-            GeometryTexture::Solid,
-            vertices,
-            indices,
-            opaque,
-            queued,
-        )?;
-    }
-    Ok(())
+    let (edges, core) = indices.split_at(edge_count * 3);
+    let limit = SOFTWARE_TRIANGLE_PIXELS;
+    submit_banded(renderer, size, clip, vertices, edges, queued, limit)?;
+    let texture = GeometryTexture::Solid;
+    submit_geometry(renderer, texture, vertices, core, true, queued)
 }
 
 fn submit_geometry(
@@ -2565,7 +2552,8 @@ mod tests {
             .geometry(GeometryTexture::Solid, &vertices, &mesh.indices)?;
         let expected = canvas.pixels()?;
         canvas.renderer.clear([1., 1., 1., 0.])?;
-        submit_marker(&canvas.renderer, &vertices, &mut mesh.indices, &mut 0)?;
+        let target = (canvas.pixels, None);
+        submit_marker(&canvas.renderer, target, &vertices, &mut mesh.indices, &mut 0)?;
         assert_eq!(canvas.pixels()?, expected);
         Ok(())
     }
