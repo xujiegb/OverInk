@@ -102,7 +102,6 @@ impl Rect {
             h: bottom.saturating_sub(y),
         }
     }
-    #[cfg(not(target_os = "windows"))]
     pub fn sdl(self) -> SDL_Rect {
         SDL_Rect {
             x: self.x,
