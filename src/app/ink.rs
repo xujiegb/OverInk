@@ -1783,15 +1783,18 @@ fn submit_ribbon(
         && frame.scale == [1.; 2]
         && layer_bytes(frame.pixels, SDL_PIXELFORMAT_RGBA32) > MAX_INK_TEXTURE_BYTES / 2
     {
-        return submit_banded(
-            frame.renderer,
-            (frame.pixels, frame.clip),
-            vertices,
-            indices,
-            queued,
-            SOFTWARE_TRIANGLE_PIXELS,
-            vertices.iter().all(|vertex| vertex.color.a == 1.),
-        );
+        let renderer = frame.renderer;
+        let opaque = vertices.iter().all(|vertex| vertex.color.a == 1.);
+        return renderer.with_opaque_geometry(opaque, || {
+            submit_banded(
+                renderer,
+                (frame.pixels, frame.clip),
+                vertices,
+                indices,
+                queued,
+                SOFTWARE_TRIANGLE_PIXELS,
+            )
+        });
     }
     submit(frame.renderer, texture, vertices, indices, queued)
 }
@@ -1803,8 +1806,10 @@ fn submit_banded(
     indices: &[u32],
     queued: &mut usize,
     limit: i64,
-    opaque: bool,
 ) -> Result<(), String> {
+    if indices.is_empty() {
+        return Ok(());
+    }
     let surface = SDL_Rect {
         x: 0,
         y: 0,
@@ -1814,9 +1819,9 @@ fn submit_banded(
     let Some(visible) = clip.map_or(Some(surface), |clip| pixel_intersection(surface, clip)) else {
         return Ok(());
     };
-    let texture = GeometryTexture::Solid;
-    let mut submit =
-        |indices: &[u32]| submit_geometry(renderer, texture, vertices, indices, opaque, queued);
+    let mut submit = |indices: &[u32]| {
+        submit_geometry(renderer, GeometryTexture::Solid, vertices, indices, queued)
+    };
     if rect_area(visible) <= limit {
         return submit(indices);
     }
@@ -1907,7 +1912,9 @@ fn submit(
         && renderer.name == "software"
         && vertices.iter().all(|vertex| vertex.color.a == 1.);
     let texture = texture.map_or(GeometryTexture::Solid, GeometryTexture::Ink);
-    submit_geometry(renderer, texture, vertices, indices, opaque, queued)
+    renderer.with_opaque_geometry(opaque, || {
+        submit_geometry(renderer, texture, vertices, indices, queued)
+    })
 }
 
 /// The software marker mask is white throughout. Opaque white triangles
@@ -1938,16 +1945,17 @@ fn submit_marker(
     }
     let (edges, core) = indices.split_at(edge_count * 3);
     let texture = GeometryTexture::Solid;
-    submit_geometry(renderer, texture, vertices, edges, false, queued)?;
-    submit_banded(
-        renderer,
-        target,
-        vertices,
-        core,
-        queued,
-        SOFTWARE_TRIANGLE_PIXELS / 4,
-        true,
-    )
+    submit_geometry(renderer, texture, vertices, edges, queued)?;
+    renderer.with_opaque_geometry(!core.is_empty(), || {
+        submit_banded(
+            renderer,
+            target,
+            vertices,
+            core,
+            queued,
+            SOFTWARE_TRIANGLE_PIXELS / 4,
+        )
+    })
 }
 
 fn submit_geometry(
@@ -1955,7 +1963,6 @@ fn submit_geometry(
     texture: GeometryTexture<'_>,
     vertices: &[SDL_Vertex],
     indices: &[u32],
-    opaque: bool,
     queued: &mut usize,
 ) -> Result<(), String> {
     for batch in indices.chunks(GEOMETRY_BATCH) {
@@ -1963,11 +1970,7 @@ fn submit_geometry(
             renderer.flush()?;
             *queued = 0;
         }
-        if opaque {
-            renderer.geometry_opaque(vertices, batch)?;
-        } else {
-            renderer.geometry(texture, vertices, batch)?;
-        }
+        renderer.geometry(texture, vertices, batch)?;
         *queued += batch.len();
     }
     Ok(())
@@ -2502,7 +2505,6 @@ mod tests {
                 &mesh.indices,
                 &mut 0,
                 4096,
-                false,
             )?;
             assert_eq!(canvas.pixels()?, expected);
             // Drawing after banded submission must still use the original clip.

@@ -150,13 +150,7 @@ macro_rules! result_value {
 }
 
 impl SdlNativeResult {
-    fn properties(self) -> Option<SDL_PropertiesID> {
-        if let Self::Properties(id) = self {
-            Some(id)
-        } else {
-            None
-        }
-    }
+    result_value!(properties, Properties, SDL_PropertiesID, SDL_PropertiesID(0));
 
     fn succeeded(self) -> bool {
         matches!(self, Self::Success(true))
@@ -1605,10 +1599,7 @@ impl Window {
                     }
                     let id = SDL_WindowID(id);
                     let raw = Self::lookup_created(id)?;
-                    // SDL infers the flag from Cocoa's nonactivating panel style.
-                    let native = raw.as_ptr();
-                    SDL_SetWindowBordered(native, false);
-                    SDL_SetWindowTitle(native, title.as_ptr());
+                    SDL_SetWindowTitle(raw.as_ptr(), title.as_ptr());
                     return Ok(Self {
                         raw,
                         id,
@@ -2200,9 +2191,7 @@ impl OwnedProperties {
     fn new() -> Result<Self, String> {
         // No caller can construct a property ID except the SDL lifecycle
         // boundary. The unique owner frees it through Drop.
-        let id = sdl_native(SdlNativeAction::CreateProperties)
-            .properties()
-            .ok_or_else(error)?;
+        let id = sdl_native(SdlNativeAction::CreateProperties).properties();
         if id.0 == 0 {
             return Err(error());
         }
@@ -2680,12 +2669,9 @@ impl Renderer {
                 RenderCommand::DrawBlend(blend) => check(SDL_SetRenderDrawBlendMode(native, blend)),
                 RenderCommand::ReplaceRects(rects, [r, g, b, a]) => {
                     check(SDL_SetRenderDrawColorFloat(native, r, g, b, a))?;
-                    check(SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_NONE))?;
-                    let draw = rects
+                    rects
                         .iter()
-                        .try_for_each(|rect| check(SDL_RenderFillRect(native, rect)));
-                    let restore = check(SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_BLEND));
-                    draw.and(restore)
+                        .try_for_each(|rect| check(SDL_RenderFillRect(native, rect)))
                 }
                 RenderCommand::Clip(clip) => check(SDL_SetRenderClipRect(
                     native,
@@ -2953,7 +2939,9 @@ impl Renderer {
         if rects.is_empty() {
             return Ok(());
         }
-        self.run_command(RenderCommand::ReplaceRects(rects, color))
+        self.with_opaque_geometry(true, || {
+            self.run_command(RenderCommand::ReplaceRects(rects, color))
+        })
     }
 
     pub fn set_render_scale(&self, scale: [f32; 2]) -> Result<(), String> {
@@ -3085,16 +3073,26 @@ impl Renderer {
             index_count,
         ))
     }
-    /// Solid software geometry whose vertices all have full opacity.
-    pub(crate) fn geometry_opaque(
+    /// Submit opaque geometry without switching blend state for each batch or strip.
+    pub(crate) fn with_opaque_geometry(
         &self,
-        vertices: &[SDL_Vertex],
-        indices: &[u32],
+        opaque: bool,
+        draw: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
+        if !opaque {
+            return draw();
+        }
         self.run_command(RenderCommand::DrawBlend(SDL_BLENDMODE_NONE))?;
-        let result = self.geometry(GeometryTexture::Solid, vertices, indices);
-        let restore = self.run_command(RenderCommand::DrawBlend(SDL_BLENDMODE_BLEND));
-        result.and(restore)
+        let restore = || self.run_command(RenderCommand::DrawBlend(SDL_BLENDMODE_BLEND));
+        let mut guard = RestoreOnDrop::new(|| {
+            let _ = restore();
+        });
+        let result = draw();
+        let restored = restore();
+        if restored.is_ok() {
+            guard.disarm();
+        }
+        result.and(restored)
     }
 
     pub fn present(&self) -> Result<(), String> {
