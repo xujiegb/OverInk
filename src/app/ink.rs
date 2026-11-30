@@ -61,6 +61,14 @@ struct Frame<'a> {
     base: InkBase,
 }
 
+impl Frame<'_> {
+    fn software_clip(&self) -> Option<InkClip> {
+        self.clip
+            .filter(|_| self.renderer.name == "software")
+            .map(|rect| InkClip::new(pixel_clip_rect(rect, self.scale), [0; 2], self.scale))
+    }
+}
+
 pub(super) struct PaintScope {
     pub extended_budget: usize,
     pub damage: Option<(SDL_Rect, [i32; 2])>,
@@ -1231,13 +1239,14 @@ impl StrokePainter {
         let strokes = app.history.strokes();
         let pending_erasures = &app.input.pending_erasures;
         let has_erasures = !pending_erasures.is_empty();
+        let visibility = region.or_else(|| frame.software_clip());
         // Use the stroke index to borrow distinct samples directly. SDL
         // must rasterize these meshes anyway; keep only the reusable scratch
         // vectors, not a second retained mesh for every committed stroke.
         let paths = app.history.stroke_index();
         for (index, stroke) in strokes.iter().enumerate().skip(first) {
             let stroke_bounds = paths.bounds()[index];
-            if let Some(region) = region
+            if let Some(region) = visibility
                 && stroke_bounds.is_none_or(|bounds| {
                     !region.intersects(bounds.path.padded(stroke.max_radius() * 2. + frame.aa))
                 })
@@ -1253,7 +1262,7 @@ impl StrokePainter {
                     &app.history,
                     |style, points, bounds| {
                         if result.is_ok()
-                            && region.is_none_or(|region| {
+                            && visibility.is_none_or(|region| {
                                 region.intersects(
                                     bounds.path.padded(style.max_radius() * 2. + frame.aa),
                                 )
@@ -1430,7 +1439,14 @@ impl StrokePainter {
         let use_paper = input.paper;
         let samples = input.borrowed_samples.unwrap_or(&self.samples);
         let margin = stroke.max_radius() * 2. + frame.aa;
-        let skip = region.filter(|_| stroke.tool != Tool::Arrow).map(|region| {
+        // Direct software redraws can also cull geometry before tessellation.
+        // Keep live prefix batches independent of the current damage clip.
+        let visibility = if live.is_none() {
+            region.or_else(|| frame.software_clip())
+        } else {
+            region
+        };
+        let skip = visibility.filter(|_| stroke.tool != Tool::Arrow).map(|region| {
             move |segment: usize| {
                 if segment.is_multiple_of(STROKE_BLOCK_SEGMENTS)
                     && input
@@ -3290,6 +3306,57 @@ mod tests {
         compare(&mut app)?;
         app.history.redo();
         compare(&mut app)?;
+        Ok(())
+    }
+
+    #[test]
+    fn direct_software_replay_culls_geometry_before_tessellation() -> TestResult {
+        let canvas = TestCanvas::new([1024, 256])?;
+        let mut app = app();
+        app.history.append([60., 190.].map(|y| Stroke {
+            tool: Tool::Pen,
+            color: InkColor::default(),
+            width: 4.,
+            opacity: 0.8,
+            pressure_curve: 1.,
+            pressure_enabled: false,
+            points: (0..500)
+                .map(|i| Point::new(10. + 2. * i as f32, y, 1., [0.; 2]))
+                .collect(),
+        }));
+        let mut frame = canvas.frame();
+        let mut painter = StrokePainter::default();
+        canvas.renderer.clear([0.; 4])?;
+        painter.history(&frame, &app, 0, None, 1.)?;
+        let full = canvas.pixels()?;
+        let full_indices = std::mem::take(&mut painter.submitted_indices);
+        let clip = SDL_Rect {
+            x: 480,
+            y: 40,
+            w: 32,
+            h: 40,
+        };
+        frame.clip = Some(clip);
+        canvas.renderer.clear([0.; 4])?;
+        canvas.renderer.try_set_clip_rect(Some(&clip))?;
+        painter.history(&frame, &app, 0, None, 1.)?;
+        let clipped = canvas.pixels()?;
+        assert!(painter.submitted_indices > 0);
+        assert!(painter.submitted_indices < full_indices / 10);
+        let mut visible = false;
+        for (index, (&actual, &original)) in clipped.iter().zip(&full).enumerate() {
+            let (x, y) = ((index % 1024) as i32, (index / 1024) as i32);
+            let expected = if (clip.x..clip.x + clip.w).contains(&x)
+                && (clip.y..clip.y + clip.h).contains(&y)
+            {
+                original
+            } else {
+                [0; 4]
+            };
+            visible |= expected[3] != 0;
+            assert_eq!(actual, expected);
+        }
+        assert!(visible);
         Ok(())
     }
 
