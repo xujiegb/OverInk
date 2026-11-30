@@ -8,7 +8,7 @@ use crate::{
 };
 use egui::{Context, Event, Key, Modifiers, RawInput, TextureId};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     time::{Duration, Instant},
 };
 /// The single source of application UI scaling, read from the owning SDL
@@ -611,18 +611,18 @@ impl Gui {
                 if id == TextureId::default() {
                     color.map_atlas_rgba8(&mut self.pixels);
                 }
-                if delta.pos.is_none()
-                    && self
-                        .textures
-                        .get(&id)
-                        .is_none_or(|texture| texture.dimensions() != [w, h])
-                {
-                    self.textures.insert(id, GuiTexture::new(r, w, h)?);
-                }
-                let texture = self
-                    .textures
-                    .get(&id)
-                    .ok_or("Missing partial egui texture")?;
+                let texture = match self.textures.entry(id) {
+                    Entry::Occupied(mut entry) => {
+                        if delta.pos.is_none() && entry.get().dimensions() != [w, h] {
+                            entry.insert(GuiTexture::new(r, w, h)?);
+                        }
+                        entry.into_mut()
+                    }
+                    Entry::Vacant(entry) if delta.pos.is_none() => {
+                        entry.insert(GuiTexture::new(r, w, h)?)
+                    }
+                    Entry::Vacant(_) => return Err("Missing partial egui texture".into()),
+                };
                 let rect = delta.pos.map(|pos| SDL_Rect {
                     x: pos[0] as i32,
                     y: pos[1] as i32,

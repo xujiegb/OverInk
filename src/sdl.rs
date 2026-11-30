@@ -1400,8 +1400,11 @@ impl Window {
                             return Ok(());
                         }
                         #[cfg(target_os = "windows")]
-                        if !keyboard && !self.hidden() && self.win32_hwnd().is_some() {
-                            return crate::native::raise_win32_overlay(self);
+                        if !keyboard
+                            && SDL_GetWindowFlags(native) & SDL_WINDOW_HIDDEN == 0
+                            && let Some(result) = crate::native::raise_win32_overlay(self)
+                        {
+                            return result;
                         }
                         let _ = keyboard;
                         SDL_RaiseWindow(window);
@@ -2300,67 +2303,63 @@ impl SnapshotTexture {
             return Err("Invalid snapshot image dimensions".into());
         }
         let size = [w, h];
-        if !linear {
-            let raw = OwnedTexture::create(
+        let raw = if !linear {
+            OwnedTexture::create(
                 renderer,
                 SDL_PIXELFORMAT_RGBA32,
                 SDL_TEXTUREACCESS_STATIC,
                 size,
                 SDL_BLENDMODE_NONE,
                 SDL_SCALEMODE_LINEAR,
-            )?;
-            return Ok(Self {
-                raw,
-                size,
-                pitch,
-                linear,
-            });
-        }
-        if !renderer.extended {
-            return Err("The renderer cannot display the captured HDR range".into());
-        }
-        let renderer = renderer.raw.ok_or("Renderer has been destroyed")?;
-        // SAFETY: The live renderer, properties and texture each have
-        // one Rust owner through native configuration.
-        unsafe {
-            let props = OwnedProperties::new()?;
-            check(SDL_SetNumberProperty(
-                props.id(),
-                SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
-                SDL_PIXELFORMAT_RGBA64_FLOAT.0 as i64,
-            ))?;
-            check(SDL_SetNumberProperty(
-                props.id(),
-                SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
-                SDL_COLORSPACE_SRGB_LINEAR.0 as i64,
-            ))?;
-            check(SDL_SetNumberProperty(
-                props.id(),
-                SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER,
-                width as i64,
-            ))?;
-            check(SDL_SetNumberProperty(
-                props.id(),
-                SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER,
-                height as i64,
-            ))?;
-            // A display snapshot is already mapped. Do not tone-map it again.
-            check(SDL_SetFloatProperty(
-                props.id(),
-                SDL_PROP_TEXTURE_CREATE_HDR_HEADROOM_FLOAT,
-                0.,
-            ))?;
-            let raw = SDL_CreateTextureWithProperties(renderer.as_ptr(), props.id());
-            let texture = OwnedTexture(NonNull::new(raw).ok_or_else(error)?);
-            check(SDL_SetTextureBlendMode(raw, SDL_BLENDMODE_NONE))?;
-            check(SDL_SetTextureScaleMode(raw, SDL_SCALEMODE_LINEAR))?;
-            Ok(Self {
-                raw: texture,
-                size,
-                pitch,
-                linear,
-            })
-        }
+            )?
+        } else {
+            if !renderer.extended {
+                return Err("The renderer cannot display the captured HDR range".into());
+            }
+            let renderer = renderer.raw.ok_or("Renderer has been destroyed")?;
+            // SAFETY: The live renderer, properties and texture each have
+            // one Rust owner through native configuration.
+            unsafe {
+                let props = OwnedProperties::new()?;
+                check(SDL_SetNumberProperty(
+                    props.id(),
+                    SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                    SDL_PIXELFORMAT_RGBA64_FLOAT.0 as i64,
+                ))?;
+                check(SDL_SetNumberProperty(
+                    props.id(),
+                    SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
+                    SDL_COLORSPACE_SRGB_LINEAR.0 as i64,
+                ))?;
+                check(SDL_SetNumberProperty(
+                    props.id(),
+                    SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER,
+                    width as i64,
+                ))?;
+                check(SDL_SetNumberProperty(
+                    props.id(),
+                    SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER,
+                    height as i64,
+                ))?;
+                // A display snapshot is already mapped. Do not tone-map it again.
+                check(SDL_SetFloatProperty(
+                    props.id(),
+                    SDL_PROP_TEXTURE_CREATE_HDR_HEADROOM_FLOAT,
+                    0.,
+                ))?;
+                let raw = SDL_CreateTextureWithProperties(renderer.as_ptr(), props.id());
+                let texture = OwnedTexture(NonNull::new(raw).ok_or_else(error)?);
+                check(SDL_SetTextureBlendMode(raw, SDL_BLENDMODE_NONE))?;
+                check(SDL_SetTextureScaleMode(raw, SDL_SCALEMODE_LINEAR))?;
+                texture
+            }
+        };
+        Ok(Self {
+            raw,
+            size,
+            pitch,
+            linear,
+        })
     }
 
     pub fn update_rows(&self, first: usize, pixels: &[u8]) -> Result<(), String> {

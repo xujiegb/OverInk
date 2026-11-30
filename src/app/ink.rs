@@ -1936,8 +1936,11 @@ fn submit_marker(
         }
     }
     let (edges, core) = indices.split_at(edge_count * 3);
-    for (indices, opaque) in [(edges, false), (core, true)] {
-        renderer.with_opaque_geometry(opaque && !indices.is_empty(), || {
+    for (indices, opaque) in [(edges, false), (core, true)]
+        .into_iter()
+        .filter(|(indices, _)| !indices.is_empty())
+    {
+        renderer.with_opaque_geometry(opaque, || {
             submit_banded(
                 renderer,
                 target,
