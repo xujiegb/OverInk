@@ -10,10 +10,10 @@ pub use sdl3_sys::{
     mouse::*, pen::*, pixels::*, properties::*, rect::*, render::*, stdinc::*, surface::*,
     touch::*, video::*,
 };
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
-use std::marker::PhantomData;
 #[cfg(any(target_os = "macos", test))]
 use std::ffi::CString;
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+use std::marker::PhantomData;
 use std::{
     ffi::{CStr, c_void},
     ptr::{self, NonNull},
