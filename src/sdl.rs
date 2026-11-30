@@ -2166,22 +2166,55 @@ impl OwnedProperties {
 /// newly created native texture before returning to the caller.
 struct OwnedTexture(NonNull<SDL_Texture>);
 
+enum TextureSource {
+    Standard(SDL_PixelFormat, SDL_TextureAccess),
+    LinearSnapshot,
+}
+
 impl OwnedTexture {
     fn create(
         renderer: &Renderer,
-        format: SDL_PixelFormat,
-        access: SDL_TextureAccess,
+        source: TextureSource,
         size: [i32; 2],
         blend: SDL_BlendMode,
         scale: SDL_ScaleMode,
     ) -> Result<Self, String> {
         let [width, height] = size;
         let renderer = renderer.raw.ok_or("Renderer has been destroyed")?;
-        // SAFETY: SDL_CreateTexture yields a unique, caller-owned handle on
-        // the SDL thread. The NonNull guard releases it if configuration
-        // fails, and only one OwnedTexture takes ownership on success.
+        // SAFETY: Both constructors yield a unique caller-owned texture on
+        // the SDL thread. Properties live through construction; the texture
+        // guard destroys the result if configuration fails.
         unsafe {
-            let raw = SDL_CreateTexture(renderer.as_ptr(), format, access, width, height);
+            let renderer = renderer.as_ptr();
+            let raw = match source {
+                TextureSource::Standard(format, access) => {
+                    SDL_CreateTexture(renderer, format, access, width, height)
+                }
+                TextureSource::LinearSnapshot => {
+                    let props = OwnedProperties::new()?;
+                    for (key, value) in [
+                        (
+                            SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                            SDL_PIXELFORMAT_RGBA64_FLOAT.0 as i64,
+                        ),
+                        (
+                            SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
+                            SDL_COLORSPACE_SRGB_LINEAR.0 as i64,
+                        ),
+                        (SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, i64::from(width)),
+                        (SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, i64::from(height)),
+                    ] {
+                        check(SDL_SetNumberProperty(props.id(), key, value))?;
+                    }
+                    // The captured desktop is already mapped; do not tone-map again.
+                    check(SDL_SetFloatProperty(
+                        props.id(),
+                        SDL_PROP_TEXTURE_CREATE_HDR_HEADROOM_FLOAT,
+                        0.,
+                    ))?;
+                    SDL_CreateTextureWithProperties(renderer, props.id())
+                }
+            };
             let texture = Self(NonNull::new(raw).ok_or_else(error)?);
             check(SDL_SetTextureBlendMode(raw, blend))?;
             check(SDL_SetTextureScaleMode(raw, scale))?;
@@ -2230,8 +2263,7 @@ impl InkTexture {
         }
         let raw = OwnedTexture::create(
             renderer,
-            format,
-            access,
+            TextureSource::Standard(format, access),
             [width, height],
             blend,
             SDL_SCALEMODE_NEAREST,
@@ -2303,57 +2335,21 @@ impl SnapshotTexture {
             return Err("Invalid snapshot image dimensions".into());
         }
         let size = [w, h];
-        let raw = if !linear {
-            OwnedTexture::create(
-                renderer,
-                SDL_PIXELFORMAT_RGBA32,
-                SDL_TEXTUREACCESS_STATIC,
-                size,
-                SDL_BLENDMODE_NONE,
-                SDL_SCALEMODE_LINEAR,
-            )?
-        } else {
+        let source = if linear {
             if !renderer.extended {
                 return Err("The renderer cannot display the captured HDR range".into());
             }
-            let renderer = renderer.raw.ok_or("Renderer has been destroyed")?;
-            // SAFETY: The live renderer, properties and texture each have
-            // one Rust owner through native configuration.
-            unsafe {
-                let props = OwnedProperties::new()?;
-                check(SDL_SetNumberProperty(
-                    props.id(),
-                    SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
-                    SDL_PIXELFORMAT_RGBA64_FLOAT.0 as i64,
-                ))?;
-                check(SDL_SetNumberProperty(
-                    props.id(),
-                    SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
-                    SDL_COLORSPACE_SRGB_LINEAR.0 as i64,
-                ))?;
-                check(SDL_SetNumberProperty(
-                    props.id(),
-                    SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER,
-                    width as i64,
-                ))?;
-                check(SDL_SetNumberProperty(
-                    props.id(),
-                    SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER,
-                    height as i64,
-                ))?;
-                // A display snapshot is already mapped. Do not tone-map it again.
-                check(SDL_SetFloatProperty(
-                    props.id(),
-                    SDL_PROP_TEXTURE_CREATE_HDR_HEADROOM_FLOAT,
-                    0.,
-                ))?;
-                let raw = SDL_CreateTextureWithProperties(renderer.as_ptr(), props.id());
-                let texture = OwnedTexture(NonNull::new(raw).ok_or_else(error)?);
-                check(SDL_SetTextureBlendMode(raw, SDL_BLENDMODE_NONE))?;
-                check(SDL_SetTextureScaleMode(raw, SDL_SCALEMODE_LINEAR))?;
-                texture
-            }
+            TextureSource::LinearSnapshot
+        } else {
+            TextureSource::Standard(SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC)
         };
+        let raw = OwnedTexture::create(
+            renderer,
+            source,
+            size,
+            SDL_BLENDMODE_NONE,
+            SDL_SCALEMODE_LINEAR,
+        )?;
         Ok(Self {
             raw,
             size,
@@ -2444,8 +2440,7 @@ impl GuiTexture {
         }
         let raw = OwnedTexture::create(
             renderer,
-            SDL_PIXELFORMAT_RGBA32,
-            SDL_TEXTUREACCESS_STATIC,
+            TextureSource::Standard(SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC),
             [w, h],
             SDL_BLENDMODE_BLEND,
             SDL_SCALEMODE_LINEAR,

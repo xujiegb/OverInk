@@ -329,18 +329,16 @@ fn win32_overlay(command: Win32Overlay<'_>) -> Result<(), String> {
     // output structures are initialized and remain live for the queries.
     unsafe {
         match command {
-            Win32Overlay::Raise(handle) => {
-                SetWindowPos(
-                    handle.as_hwnd(),
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                )
-                .map_err(|error| error.to_string())
-            }
+            Win32Overlay::Raise(handle) => SetWindowPos(
+                handle.as_hwnd(),
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+            .map_err(|error| error.to_string()),
             Win32Overlay::Watch(owners) => {
                 for (owner, event) in owners
                     .iter_mut()
