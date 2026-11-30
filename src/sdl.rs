@@ -12,8 +12,10 @@ pub use sdl3_sys::{
 };
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
 use std::marker::PhantomData;
+#[cfg(any(target_os = "macos", test))]
+use std::ffi::CString;
 use std::{
-    ffi::{CStr, CString, c_void},
+    ffi::{CStr, c_void},
     ptr::{self, NonNull},
     sync::Arc,
 };
@@ -497,7 +499,8 @@ fn without_nuls(value: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-pub fn cstring(v: &str) -> CString {
+#[cfg(any(target_os = "macos", test))]
+fn cstring(v: &str) -> CString {
     CString::new(v).unwrap_or_else(|error| {
         let mut bytes = error.into_vec();
         bytes.retain(|&byte| byte != 0);
