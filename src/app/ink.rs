@@ -1611,45 +1611,40 @@ impl StrokePainter {
                         let clear = [1., 1., 1., 0.];
                         let cropped = software
                             && (local.x != 0 || local.y != 0 || [local.w, local.h] != size);
-                        if cropped {
-                            renderer.try_set_clip_rect(Some(&local))?;
+                        // SDL stores each target's clip independently. Set it
+                        // on entry; switching targets restores the parent view.
+                        if software {
+                            renderer.try_set_clip_rect(cropped.then_some(&local))?;
                         }
-                        let result = (|| {
-                            if cropped {
-                                renderer.replace_rect(&src, clear)?;
-                            } else {
-                                renderer.clear(clear)?;
-                            }
-                            for range in ranges {
-                                self.mesh.update(stroke, samples, range, frame.aa, false);
-                                set_vertices(
-                                    &self.mesh,
-                                    &mut self.vertices,
-                                    [1.; 3],
-                                    1.,
-                                    frame.scale,
-                                    [x, y],
-                                    false,
-                                );
-                                #[cfg(test)]
-                                {
-                                    self.submitted_indices += self.mesh.indices.len();
-                                }
-                                submit_marker(
-                                    renderer,
-                                    (size, cropped.then_some(local)),
-                                    &self.vertices,
-                                    &mut self.mesh.indices,
-                                    &mut self.queued,
-                                )?;
-                            }
-                            Ok(())
-                        })();
                         if cropped {
-                            result.and(renderer.try_set_clip_rect(None))
+                            renderer.replace_rect(&src, clear)?;
                         } else {
-                            result
+                            renderer.clear(clear)?;
                         }
+                        for range in ranges {
+                            self.mesh.update(stroke, samples, range, frame.aa, false);
+                            set_vertices(
+                                &self.mesh,
+                                &mut self.vertices,
+                                [1.; 3],
+                                1.,
+                                frame.scale,
+                                [x, y],
+                                false,
+                            );
+                            #[cfg(test)]
+                            {
+                                self.submitted_indices += self.mesh.indices.len();
+                            }
+                            submit_marker(
+                                renderer,
+                                (size, cropped.then_some(local)),
+                                &self.vertices,
+                                &mut self.mesh.indices,
+                                &mut self.queued,
+                            )?;
+                        }
+                        Ok(())
                     })?;
                     self.queued = 0;
                     // Reuse the segment bounds to avoid blending untouched mask pixels.
