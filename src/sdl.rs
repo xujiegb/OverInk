@@ -150,11 +150,14 @@ macro_rules! result_value {
 }
 
 impl SdlNativeResult {
-    result_value!(properties, Properties, SDL_PropertiesID, SDL_PropertiesID(0));
+    result_value!(
+        properties,
+        Properties,
+        SDL_PropertiesID,
+        SDL_PropertiesID(0)
+    );
 
-    fn succeeded(self) -> bool {
-        matches!(self, Self::Success(true))
-    }
+    result_value!(succeeded, Success, bool, false);
 
     result_value!(text, Text, Option<String>, None);
 
@@ -2725,12 +2728,10 @@ impl Renderer {
     /// Release this renderer once, including when macOS recreates the Metal
     /// output. Drop uses the same path to avoid accidental double-destruction.
     fn destroy_native(&mut self) {
-        let Some(raw) = self.raw.take() else {
-            return;
-        };
-        // Taking this handle preserves single ownership and prevents a
-        // second release during renderer or Metal output recreation.
-        let _ = sdl_native(SdlNativeAction::DestroyRenderer(raw));
+        // Take ownership once, including during Metal output recreation.
+        if let Some(raw) = self.raw.take() {
+            let _ = sdl_native(SdlNativeAction::DestroyRenderer(raw));
+        }
     }
 
     pub fn new(window: &Window, force_sdr: bool) -> Result<Self, String> {
@@ -2756,8 +2757,7 @@ impl Renderer {
                 SDL_PROP_RENDERER_CREATE_WINDOW_POINTER,
                 window.raw.as_ptr().cast(),
             ) {
-                let message = error();
-                return Err(message);
+                return Err(error());
             }
             let mut raw = None;
             // Windows uses D3D11's legacy blit swap chain for transparent
