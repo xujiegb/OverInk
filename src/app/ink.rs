@@ -213,6 +213,7 @@ impl InkBounds {
 
 #[derive(Clone, Copy)]
 struct InkClip {
+    pixels: SDL_Rect,
     bounds: Bounds,
     origin: [i32; 2],
 }
@@ -220,6 +221,7 @@ struct InkClip {
 impl InkClip {
     fn new(region: SDL_Rect, origin: [i32; 2], scale: [f32; 2]) -> Self {
         Self {
+            pixels: region,
             bounds: Bounds {
                 min: [region.x as f32 / scale[0], region.y as f32 / scale[1]],
                 max: [
@@ -260,7 +262,7 @@ impl ReplayActivity {
 pub(super) struct Ink {
     layer: Option<CommittedLayer>,
     plan: Option<LayerPlan>,
-    unavailable_at: Option<([i32; 2], SDL_PixelFormat)>,
+    unavailable_format: Option<SDL_PixelFormat>,
     painter: StrokePainter,
     live: LiveRibbon,
     activity: ReplayActivity,
@@ -272,7 +274,7 @@ impl Ink {
     pub fn invalidate_layer(&mut self) {
         self.layer = None;
         self.plan = None;
-        self.unavailable_at = None;
+        self.unavailable_format = None;
         self.activity = ReplayActivity::default();
         self.bounds = InkBounds::default();
         self.window_rgb8 = None;
@@ -335,15 +337,7 @@ impl Ink {
             // Retained software composition only uses 1:1 canvases.
             renderer.set_render_scale([1.; 2])?;
             renderer.try_set_clip_rect(Some(&rect))?;
-            renderer.replace_rect(
-                &SDL_FRect {
-                    x: rect.x as f32,
-                    y: rect.y as f32,
-                    w: rect.w as f32,
-                    h: rect.h as f32,
-                },
-                bg,
-            )?;
+            renderer.replace_rect(&float_rect(rect), bg)?;
             (pixels, [1.; 2])
         } else {
             renderer.begin(window, bg)?
@@ -511,7 +505,7 @@ impl Ink {
             && (self.layer.is_some() || app.history.strokes().is_empty())
             && app.input.pending_erasures.is_empty()
         {
-            self.painter.marker_mask = None;
+            self.painter.marker_unavailable &= self.painter.marker_mask.take().is_none();
         }
     }
 
@@ -566,8 +560,6 @@ impl Ink {
             return Ok(());
         };
         let region = cache_region(frame.pixels, coverage);
-        let size = [region.w, region.h];
-        let target = (size, format);
         let key = LayerPlanKey {
             surface: frame.pixels,
             scale: frame.scale,
@@ -592,22 +584,23 @@ impl Ink {
                         tiles = bands;
                     }
                 }
-                self.unavailable_at = None;
+                self.unavailable_format = None;
                 (slot.insert(LayerPlan { key, tiles }), true)
             }
         };
         if plan
             .tiles
             .iter()
-            .map(|tile| layer_bytes([tile.w, tile.h], format))
-            .sum::<usize>()
-            > frame.texture_budget
+            .try_fold(frame.texture_budget, |left, tile| {
+                left.checked_sub(layer_bytes([tile.w, tile.h], format))
+            })
+            .is_none()
         {
             self.layer = None;
             self.activity = ReplayActivity::default();
             return self.painter.history(frame, app, 0, None, 1.);
         }
-        if self.unavailable_at == Some(target) {
+        if self.unavailable_format == Some(format) {
             return self.painter.history(frame, app, 0, None, 1.);
         }
         // On byte-precision software targets, blending over black alpha 1
@@ -642,7 +635,7 @@ impl Ink {
         if layout_changed && layer.resize(renderer, &plan.tiles).is_err() {
             self.layer = None;
             self.activity = ReplayActivity::default();
-            self.unavailable_at = Some(target);
+            self.unavailable_format = Some(format);
             return self.painter.history(frame, app, 0, None, 1.);
         }
         layer.region = region;
@@ -686,7 +679,10 @@ impl Ink {
                 .iter_mut()
                 .try_for_each(|tile| -> Result<(), String> {
                     let tile_rebuild = rebuild || tile.fresh;
-                    if !tile_rebuild && changed.is_none_or(|area| !intersects(area, tile.region)) {
+                    if !tile_rebuild
+                        && changed
+                            .is_none_or(|area| pixel_intersection(area, tile.region).is_none())
+                    {
                         return Ok(());
                     }
                     renderer.with_target(&tile.texture, || {
@@ -712,8 +708,9 @@ impl Ink {
                 });
             self.painter.queued = 0;
             if result.is_err() {
-                self.invalidate_layer();
-                self.unavailable_at = Some(target);
+                self.layer = None;
+                self.activity = ReplayActivity::default();
+                self.unavailable_format = Some(format);
                 return self.painter.history(frame, app, 0, None, 1.);
             }
             layer.revision = Some(revision);
@@ -739,12 +736,8 @@ impl Ink {
                     .tiles
                     .iter()
                     .filter_map(|tile| {
-                        let area = if software {
-                            pixel_intersection(tile.region, visible)
-                        } else {
-                            intersects(tile.region, visible).then_some(tile.region)
-                        };
-                        area.map(|area| (tile, area))
+                        pixel_intersection(tile.region, visible)
+                            .map(|area| (tile, if software { area } else { tile.region }))
                     })
                     .try_for_each(|(tile, area)| tile.draw(renderer, area))
             })
@@ -754,13 +747,8 @@ impl Ink {
 
 impl InkTile {
     fn draw(&self, renderer: &Renderer, draw: SDL_Rect) -> Result<(), String> {
-        let SDL_Rect { x, y, w, h } = draw;
-        let destination = SDL_FRect {
-            x: x as f32,
-            y: y as f32,
-            w: w as f32,
-            h: h as f32,
-        };
+        let SDL_Rect { x, y, .. } = draw;
+        let destination = float_rect(draw);
         let source = (draw != self.region).then(|| SDL_FRect {
             x: (x - self.region.x) as f32,
             y: (y - self.region.y) as f32,
@@ -826,15 +814,17 @@ fn uses_adaptive_cache(pixels: [i32; 2], format: SDL_PixelFormat) -> bool {
     format == SDL_PIXELFORMAT_RGBA64_FLOAT || layer_bytes(pixels, format) > MAX_EAGER_SDR_BYTES
 }
 
-fn intersects(a: SDL_Rect, b: SDL_Rect) -> bool {
-    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
-}
-
 fn pixel_intersection(a: SDL_Rect, b: SDL_Rect) -> Option<SDL_Rect> {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
-    let w = (a.x + a.w).min(b.x.saturating_add(b.w)).saturating_sub(x);
-    let h = (a.y + a.h).min(b.y.saturating_add(b.h)).saturating_sub(y);
+    let w =
+        a.x.saturating_add(a.w)
+            .min(b.x.saturating_add(b.w))
+            .saturating_sub(x);
+    let h =
+        a.y.saturating_add(a.h)
+            .min(b.y.saturating_add(b.h))
+            .saturating_sub(y);
     (w > 0 && h > 0).then_some(SDL_Rect { x, y, w, h })
 }
 
@@ -962,11 +952,24 @@ fn visit_ink_regions(
 }
 
 fn occupied_tiles(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec<SDL_Rect> {
-    if rect_area(region) <= i64::from(INK_TILE_EDGE).pow(2) {
+    let area = rect_area(region);
+    if area <= i64::from(INK_TILE_EDGE).pow(2) {
         return vec![region];
     }
+    let tile = |(row, column): (i32, i32)| {
+        pixel_intersection(
+            region,
+            SDL_Rect {
+                x: column * INK_TILE_EDGE,
+                y: row * INK_TILE_EDGE,
+                w: INK_TILE_EDGE,
+                h: INK_TILE_EDGE,
+            },
+        )
+    };
     let mut occupied = [(0, 0); MAX_INK_TILES];
     let mut count = 0;
+    let mut tiled_pixels = 0;
     let fits = visit_ink_regions(frame, history, |rect| {
         for row in rect.y / INK_TILE_EDGE..=(rect.y + rect.h - 1) / INK_TILE_EDGE {
             for column in rect.x / INK_TILE_EDGE..=(rect.x + rect.w - 1) / INK_TILE_EDGE {
@@ -974,6 +977,12 @@ fn occupied_tiles(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec
                 if let Err(index) = occupied[..count].binary_search(&key) {
                     if count == occupied.len() {
                         return false;
+                    }
+                    if let Some(rect) = tile(key) {
+                        tiled_pixels += rect_area(rect);
+                        if tiled_pixels * 4 >= area * 3 {
+                            return false;
+                        }
                     }
                     occupied.copy_within(index..count, index + 1);
                     occupied[index] = key;
@@ -983,31 +992,10 @@ fn occupied_tiles(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec
         }
         true
     });
-    if !fits {
-        return vec![region];
-    }
-    let tiles: Vec<_> = occupied[..count]
-        .iter()
-        .copied()
-        .map(|(row, column)| {
-            let x = column * INK_TILE_EDGE;
-            let y = row * INK_TILE_EDGE;
-            let left = x.max(region.x);
-            let top = y.max(region.y);
-            SDL_Rect {
-                x: left,
-                y: top,
-                w: (x + INK_TILE_EDGE).min(region.x + region.w) - left,
-                h: (y + INK_TILE_EDGE).min(region.y + region.h) - top,
-            }
-        })
-        .filter(|tile| tile.w > 0 && tile.h > 0)
-        .collect();
-    let tiled_pixels = tiles.iter().copied().map(rect_area).sum::<i64>();
-    if tiles.is_empty() || tiled_pixels * 4 >= rect_area(region) * 3 {
+    if !fits || tiled_pixels == 0 {
         vec![region]
     } else {
-        tiles
+        occupied[..count].iter().copied().filter_map(tile).collect()
     }
 }
 
@@ -1116,17 +1104,20 @@ fn pixel_rect(bounds: Bounds, pixels: [i32; 2], scale: [f32; 2]) -> Option<SDL_R
     })
 }
 
+fn float_rect(rect: SDL_Rect) -> SDL_FRect {
+    SDL_FRect {
+        x: rect.x as f32,
+        y: rect.y as f32,
+        w: rect.w as f32,
+        h: rect.h as f32,
+    }
+}
+
 fn clear_hole(renderer: &Renderer, rect: Rect, scale: [f32; 2]) -> Result<(), String> {
     // Match the native input hole's outward-rounded pixel edges. SDL's
     // software renderer truncates a scaled fill's origin and size separately.
-    let Rect { x, y, w, h } = rect.scaled(scale);
     renderer.with_pixel_scale(scale, || {
-        renderer.clear_rect_transparent(&SDL_FRect {
-            x: x as f32,
-            y: y as f32,
-            w: w as f32,
-            h: h as f32,
-        })
+        renderer.clear_rect_transparent(&float_rect(rect.scaled(scale).sdl()))
     })
 }
 
@@ -1161,7 +1152,8 @@ impl StrokePainter {
             [0.; 4]
         };
         // Ink targets retain their own unit-scale view across replays.
-        let origin = if renderer.name == "software" {
+        let software = renderer.name == "software";
+        let origin = if software {
             // SDL truncates software vertices before applying the viewport.
             // Keep pixel coordinates in the full frame until that point so
             // vertices left of a tile retain the same edge coverage.
@@ -1171,6 +1163,7 @@ impl StrokePainter {
                 w: frame.pixels[0],
                 h: frame.pixels[1],
             })?;
+            renderer.try_set_clip_rect(Some(&target))?;
             [0; 2]
         } else {
             [target.x, target.y]
@@ -1193,18 +1186,12 @@ impl StrokePainter {
                 ..region
             };
             renderer.try_set_clip_rect(Some(&local))?;
-            let rect = SDL_FRect {
-                x: local.x as f32,
-                y: local.y as f32,
-                w: local.w as f32,
-                h: local.h as f32,
-            };
+            let rect = float_rect(local);
             let clip = InkClip::new(region, origin, frame.scale);
             let result = renderer
                 .replace_rect(&rect, clear)
                 .and_then(|()| self.history(frame, app, 0, Some(clip), white));
-            let reset_clip = renderer.try_set_clip_rect(None);
-            result.and(reset_clip)?;
+            result.and(renderer.try_set_clip_rect(software.then_some(&target)))?;
         }
         Ok(())
     }
@@ -1385,8 +1372,7 @@ impl StrokePainter {
                 return Ok(());
             };
             let visible = if let Some(region) = region {
-                pixel_rect(region.bounds, frame.pixels, frame.scale)
-                    .and_then(|area| pixel_intersection(rect, area))
+                pixel_intersection(rect, region.pixels)
             } else if renderer.name == "software" {
                 frame.clip.map_or(Some(rect), |clip| {
                     pixel_intersection(rect, pixel_clip_rect(clip, frame.scale))
@@ -1428,7 +1414,7 @@ impl StrokePainter {
         };
         let skip = visibility
             .filter(|_| stroke.tool != Tool::Arrow)
-            .map(|region| segment_skip(region.bounds, samples, input.blocks, margin));
+            .map(|region| segment_skip(region.bounds, samples, input.blocks, margin, None));
         let scale = region.map_or([1.; 2], |_| frame.scale);
         if let Some(cache) = &mut live {
             let [r, g, b] = rgb;
@@ -1605,14 +1591,16 @@ impl StrokePainter {
                         y: draw.y - y,
                         ..draw
                     };
-                    let src = SDL_FRect {
-                        x: local.x as f32,
-                        y: local.y as f32,
-                        w: local.w as f32,
-                        h: local.h as f32,
-                    };
+                    let src = float_rect(local);
                     let tile = InkClip::new(covered, [x, y], frame.scale).bounds;
-                    let skip = segment_skip(tile, samples, input.blocks, margin);
+                    let painted = std::cell::Cell::new(None);
+                    let skip = segment_skip(
+                        tile,
+                        samples,
+                        input.blocks,
+                        margin,
+                        software.then_some(&painted),
+                    );
                     let mut ranges =
                         geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, Some(skip)).peekable();
                     if ranges.peek().is_none() {
@@ -1624,47 +1612,53 @@ impl StrokePainter {
                         let clear = [1., 1., 1., 0.];
                         let cropped = software
                             && (local.x != 0 || local.y != 0 || [local.w, local.h] != size);
-                        if cropped {
-                            renderer.try_set_clip_rect(Some(&local))?;
+                        // SDL stores each target's clip independently. Set it
+                        // on entry; switching targets restores the parent view.
+                        if software {
+                            renderer.try_set_clip_rect(cropped.then_some(&local))?;
                         }
-                        let result = (|| {
-                            if cropped {
-                                renderer.replace_rect(&src, clear)?;
-                            } else {
-                                renderer.clear(clear)?;
-                            }
-                            for range in ranges {
-                                self.mesh.update(stroke, samples, range, frame.aa, false);
-                                set_vertices(
-                                    &self.mesh,
-                                    &mut self.vertices,
-                                    [1.; 3],
-                                    1.,
-                                    frame.scale,
-                                    [x, y],
-                                    false,
-                                );
-                                #[cfg(test)]
-                                {
-                                    self.submitted_indices += self.mesh.indices.len();
-                                }
-                                submit_marker(
-                                    renderer,
-                                    (size, cropped.then_some(local)),
-                                    &self.vertices,
-                                    &mut self.mesh.indices,
-                                    &mut self.queued,
-                                )?;
-                            }
-                            Ok(())
-                        })();
                         if cropped {
-                            result.and(renderer.try_set_clip_rect(None))
+                            renderer.replace_rect(&src, clear)?;
                         } else {
-                            result
+                            renderer.clear(clear)?;
                         }
+                        for range in ranges {
+                            self.mesh.update(stroke, samples, range, frame.aa, false);
+                            set_vertices(
+                                &self.mesh,
+                                &mut self.vertices,
+                                [1.; 3],
+                                1.,
+                                frame.scale,
+                                [x, y],
+                                false,
+                            );
+                            #[cfg(test)]
+                            {
+                                self.submitted_indices += self.mesh.indices.len();
+                            }
+                            submit_marker(
+                                renderer,
+                                (size, cropped.then_some(local)),
+                                &self.vertices,
+                                &mut self.mesh.indices,
+                                &mut self.queued,
+                            )?;
+                        }
+                        Ok(())
                     })?;
                     self.queued = 0;
+                    // Reuse the segment bounds to avoid blending untouched mask pixels.
+                    let draw = painted
+                        .get()
+                        .and_then(|area| pixel_rect(area, frame.pixels, frame.scale))
+                        .and_then(|area| pixel_intersection(draw, area))
+                        .unwrap_or(draw);
+                    let src = float_rect(SDL_Rect {
+                        x: draw.x - x,
+                        y: draw.y - y,
+                        ..draw
+                    });
                     let dst = SDL_FRect {
                         x: (draw.x - origin[0]) as f32,
                         y: (draw.y - origin[1]) as f32,
@@ -1684,6 +1678,7 @@ fn segment_skip<'a>(
     samples: &'a [Point],
     blocks: &'a [StrokeBounds],
     margin: f32,
+    painted: Option<&'a std::cell::Cell<Option<Bounds>>>,
 ) -> impl Fn(usize) -> usize + 'a {
     move |segment| {
         if segment.is_multiple_of(STROKE_BLOCK_SEGMENTS)
@@ -1694,7 +1689,12 @@ fn segment_skip<'a>(
             return STROKE_BLOCK_SEGMENTS;
         }
         let segment = Bounds::between(samples[segment], samples[segment + 1]).padded(margin);
-        usize::from(!bounds.intersects(segment))
+        let visible = bounds.intersects(segment);
+        if let Some(painted) = painted.filter(|_| visible) {
+            let area = painted.get().map_or(segment, |area| area.union(segment));
+            painted.set(Some(area));
+        }
+        usize::from(!visible)
     }
 }
 
@@ -1758,10 +1758,9 @@ fn submit_ribbon(
     indices: &[u32],
     queued: &mut usize,
 ) -> Result<(), String> {
-    if region.is_none()
-        && texture.is_none()
+    if texture.is_none()
         && frame.renderer.name == "software"
-        && frame.scale == [1.; 2]
+        && (region.is_some() || frame.scale == [1.; 2])
         && layer_bytes(frame.pixels, SDL_PIXELFORMAT_RGBA32) > MAX_INK_TEXTURE_BYTES / 2
     {
         let renderer = frame.renderer;
@@ -1769,7 +1768,10 @@ fn submit_ribbon(
         return renderer.with_opaque_geometry(opaque, || {
             submit_banded(
                 renderer,
-                (frame.pixels, frame.clip),
+                (
+                    frame.pixels,
+                    region.map(|region| region.pixels).or(frame.clip),
+                ),
                 vertices,
                 indices,
                 queued,
@@ -1808,9 +1810,14 @@ fn submit_banded(
     }
     let mut first = 0;
     for (index, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
-        let [a, b, c] = triangle.map(|index| vertices[index as usize].position);
-        // Leave SDL's rectangle-pair fast path intact.
-        if (a.x == b.x || b.x == c.x || c.x == a.x) && (a.y == b.y || b.y == c.y || c.y == a.y) {
+        let [a, b, c] = triangle.map(|index| &vertices[index as usize]);
+        // SDL only merges uniformly colored rectangle pairs.
+        let uniform = a.color.a == b.color.a && b.color.a == c.color.a;
+        let [a, b, c] = [a.position, b.position, c.position];
+        if uniform
+            && (a.x == b.x || b.x == c.x || c.x == a.x)
+            && (a.y == b.y || b.y == c.y || c.y == a.y)
+        {
             continue;
         }
         let left = (a.x.min(b.x).min(c.x) as i32).clamp(visible.x, visible.x + visible.w);
@@ -1824,7 +1831,9 @@ fn submit_banded(
         submit(&indices[first..offset])?;
         // SDL truncates vertices; intersect integer edges and pad for rounding.
         let points = [a, b, c].map(|p| [f64::from(p.x as i32), f64::from(p.y as i32)]);
-        let rows = ((bottom - top) / 4).clamp(1, SOFTWARE_TRIANGLE_BAND_ROWS);
+        let max_rows = (limit / i64::from(right - left))
+            .clamp(1, i64::from(SOFTWARE_TRIANGLE_BAND_ROWS)) as i32;
+        let rows = ((bottom - top) / 4).clamp(1, max_rows);
         let result = (|| {
             for y in (top..bottom).step_by(rows as usize) {
                 let end = (y + rows).min(bottom);
@@ -1932,7 +1941,7 @@ fn submit_marker(
                 vertices,
                 indices,
                 queued,
-                SOFTWARE_TRIANGLE_PIXELS / if opaque { 4 } else { 8 },
+                SOFTWARE_TRIANGLE_PIXELS / 4,
             )
         })?;
     }
@@ -2449,6 +2458,8 @@ mod tests {
                 [310.75, 193.5],
                 [15.25, 185.75],
                 [303.5, 10.25],
+                [15.25, 10.25],
+                [15.25, 185.75],
             ]
             .map(|[x, y]| Point::new(x, y, 1., [0.; 2]))
             .to_vec(),

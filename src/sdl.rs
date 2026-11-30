@@ -96,7 +96,6 @@ enum SdlNativeAction<'a> {
     DestroyTexture(NonNull<SDL_Texture>),
     DestroyRenderer(NonNull<SDL_Renderer>),
     DestroyWindow(SDL_WindowID, NonNull<SDL_Window>),
-    LookupWindow(SDL_WindowID),
     TextureModulation(&'a OwnedTexture, [f32; 3], f32),
     TextureUpload(&'a OwnedTexture, Option<&'a SDL_Rect>, &'a [u8], i32),
     RendererColorProperty(&'a Renderer, RendererPropertyQuery),
@@ -128,7 +127,6 @@ enum SdlNativeResult {
     Properties(SDL_PropertiesID),
     Success(bool),
     Text(Option<String>),
-    Window(Option<NonNull<SDL_Window>>),
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     NativePointer(Option<NonNull<c_void>>),
     Number(i64),
@@ -160,7 +158,6 @@ impl SdlNativeResult {
     result_value!(succeeded, Success, bool, false);
 
     result_value!(text, Text, Option<String>, None);
-    result_value!(window, Window, Option<NonNull<SDL_Window>>, None);
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     result_value!(native_pointer, NativePointer, Option<NonNull<c_void>>, None);
@@ -234,9 +231,6 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                     SDL_DestroyWindow(native);
                 }
                 SdlNativeResult::Done
-            }
-            SdlNativeAction::LookupWindow(id) => {
-                SdlNativeResult::Window(NonNull::new(SDL_GetWindowFromID(id)))
             }
             SdlNativeAction::TextureModulation(texture, rgb, alpha) => {
                 let raw = texture.0.as_ptr();
@@ -316,7 +310,7 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                     .map(SdlAllocation);
                 if profile.is_none() {
                     // A missing ICC profile is normal; clear SDL's stale error.
-                    SDL_ClearError();
+                    sdl3::clear_error();
                 }
                 let bytes = profile
                     .as_ref()
@@ -1285,13 +1279,6 @@ pub struct Window {
     owner: Option<sdl3::video::Window>,
 }
 impl Window {
-    /// Resolve an ID just returned by an SDL window constructor.
-    fn lookup_created(id: SDL_WindowID) -> Result<NonNull<SDL_Window>, String> {
-        sdl_native(SdlNativeAction::LookupWindow(id))
-            .window()
-            .ok_or_else(|| format!("SDL could not find the window it just created: {}", error()))
-    }
-
     /// Copy only a known numeric SDL window property; never expose a
     /// property handle or unchecked key to higher-level callers.
     fn query_number(&self, query: WindowNumberQuery) -> i64 {
@@ -1307,37 +1294,21 @@ impl Window {
             let native = self.raw.as_ptr();
             match query {
                 WindowBooleanQuery::Size(in_pixels, output) => {
-                    let (mut width, mut height) = (0, 0);
-                    let success = if in_pixels {
-                        SDL_GetWindowSizeInPixels(native, &mut width, &mut height)
+                    let [width, height] = output;
+                    if in_pixels {
+                        SDL_GetWindowSizeInPixels(native, width, height)
                     } else {
-                        SDL_GetWindowSize(native, &mut width, &mut height)
-                    };
-                    if success {
-                        *output = [width, height];
+                        SDL_GetWindowSize(native, width, height)
                     }
-                    success
                 }
                 WindowBooleanQuery::Position(output) => {
-                    let (mut x, mut y) = (0, 0);
-                    let success = SDL_GetWindowPosition(native, &mut x, &mut y);
-                    if success {
-                        *output = [x, y];
-                    }
-                    success
+                    let [x, y] = output;
+                    SDL_GetWindowPosition(native, x, y)
                 }
                 #[cfg(not(target_os = "windows"))]
                 WindowBooleanQuery::Borders(output) => {
-                    let (mut top, mut left, mut bottom, mut right) = (0, 0, 0, 0);
-                    let success = SDL_GetWindowBordersSize(
-                        native,
-                        &mut top,
-                        &mut left,
-                        &mut bottom,
-                        &mut right,
-                    );
-                    *output = [top, left, bottom, right];
-                    success
+                    let [top, left, bottom, right] = output;
+                    SDL_GetWindowBordersSize(native, top, left, bottom, right)
                 }
                 WindowBooleanQuery::TextInputActive => SDL_TextInputActive(native),
                 WindowBooleanQuery::InputFocused => {
@@ -1423,7 +1394,7 @@ impl Window {
                 WindowCommand::SetPosition([x, y]) => check(SDL_SetWindowPosition(native, x, y)),
                 WindowCommand::SyncWindow(clear_error) => {
                     if clear_error {
-                        SDL_ClearError();
+                        sdl3::clear_error();
                     }
                     check(SDL_SyncWindow(native))
                 }
@@ -1457,7 +1428,7 @@ impl Window {
                     Ok(())
                 }
                 WindowCommand::Show(show) => {
-                    SDL_ClearError();
+                    sdl3::clear_error();
                     check(if show {
                         SDL_ShowWindow(native)
                     } else {
@@ -1593,8 +1564,9 @@ impl Window {
                         ));
                     }
                     let id = SDL_WindowID(id);
-                    let raw = Self::lookup_created(id)?;
-                    SDL_SetWindowTitle(raw.as_ptr(), title.as_ptr());
+                    let native = SDL_GetWindowFromID(id);
+                    let raw = NonNull::new(native).ok_or_else(error)?;
+                    SDL_SetWindowTitle(native, title.as_ptr());
                     return Ok(Self {
                         raw,
                         id,
@@ -1676,7 +1648,7 @@ impl Window {
             return Err(format!("SDL did not assign a window ID: {}", error()));
         }
         Ok(Self {
-            raw: Self::lookup_created(id)?,
+            raw: NonNull::new(owner.raw()).ok_or_else(error)?,
             id,
             owner: Some(owner),
         })
@@ -2228,6 +2200,10 @@ impl OwnedTexture {
             Ok(texture)
         }
     }
+
+    fn upload(&self, rect: Option<&SDL_Rect>, pixels: &[u8], pitch: i32) -> Result<(), String> {
+        check(sdl_native(SdlNativeAction::TextureUpload(self, rect, pixels, pitch)).succeeded())
+    }
 }
 
 impl Drop for OwnedTexture {
@@ -2298,12 +2274,7 @@ impl InkTexture {
         }
         // The dimensions, pitch, and byte count were validated above; the
         // native dispatcher synchronously borrows the owned texture and pixels.
-        check(
-            sdl_native(SdlNativeAction::TextureUpload(
-                &self.raw, None, pixels, pitch,
-            ))
-            .succeeded(),
-        )
+        self.raw.upload(None, pixels, pitch)
     }
 
     pub fn set_modulation(&self, rgb: [f32; 3], alpha: f32) -> Result<(), String> {
@@ -2426,15 +2397,8 @@ impl SnapshotTexture {
             h: height,
         };
         let partial = first != 0 || height != self.size[1];
-        check(
-            sdl_native(SdlNativeAction::TextureUpload(
-                &self.raw,
-                partial.then_some(&rect),
-                pixels,
-                self.pitch,
-            ))
-            .succeeded(),
-        )
+        self.raw
+            .upload(partial.then_some(&rect), pixels, self.pitch)
     }
 
     pub fn draw(&self, renderer: &Renderer, destination: &SDL_FRect) -> Result<(), String> {
@@ -2519,9 +2483,8 @@ impl GuiTexture {
             .checked_mul(4)
             .and_then(|n| i32::try_from(n).ok())
             .ok_or("egui texture row is too wide")?;
-        let bytes = width
+        let bytes = (pitch as usize)
             .checked_mul(height)
-            .and_then(|n| n.checked_mul(4))
             .ok_or("egui texture is too large")?;
         if rgba.len() != bytes {
             return Err("egui texture pixel buffer size mismatch".into());
@@ -2535,7 +2498,7 @@ impl GuiTexture {
         }
         // SDL receives only the checked borrowed region and the exact RGBA
         // payload through the existing native operation dispatcher.
-        check(sdl_native(SdlNativeAction::TextureUpload(&self.raw, rect, rgba, pitch)).succeeded())
+        self.raw.upload(rect, rgba, pitch)
     }
 
     pub fn geometry(
@@ -2554,18 +2517,6 @@ struct RestoreOnDrop<F: FnOnce()> {
     cleanup: Option<F>,
 }
 
-impl<F: FnOnce()> RestoreOnDrop<F> {
-    fn new(cleanup: F) -> Self {
-        Self {
-            cleanup: Some(cleanup),
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.cleanup = None;
-    }
-}
-
 impl<F: FnOnce()> Drop for RestoreOnDrop<F> {
     fn drop(&mut self) {
         if let Some(cleanup) = self.cleanup.take() {
@@ -2579,13 +2530,15 @@ fn restore_after(
     draw: impl FnOnce() -> Result<(), String>,
     restore: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut guard = RestoreOnDrop::new(|| {
-        let _ = restore();
-    });
+    let mut guard = RestoreOnDrop {
+        cleanup: Some(|| {
+            let _ = restore();
+        }),
+    };
     let result = draw();
     let restored = restore();
     if restored.is_ok() {
-        guard.disarm();
+        guard.cleanup = None;
     }
     result.and(restored)
 }
@@ -2781,7 +2734,7 @@ impl Renderer {
                     SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER,
                     SDL_COLORSPACE_SRGB_LINEAR.0 as i64,
                 );
-                SDL_ClearError();
+                sdl3::clear_error();
                 raw = NonNull::new(SDL_CreateRendererWithProperties(props.id()));
                 #[cfg(target_os = "macos")]
                 if raw.is_none() {
@@ -2794,7 +2747,7 @@ impl Renderer {
                     SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER,
                     SDL_COLORSPACE_SRGB.0 as i64,
                 );
-                SDL_ClearError();
+                sdl3::clear_error();
                 raw = NonNull::new(SDL_CreateRendererWithProperties(props.id()));
             }
             let Some(raw) = raw else {
@@ -3404,17 +3357,26 @@ mod tests {
 
         let calls = Cell::new(0);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let _restore = RestoreOnDrop::new(|| calls.set(calls.get() + 1));
-            panic!("simulated rendering callback failure");
+            let _ = restore_after(
+                || panic!("simulated rendering callback failure"),
+                || {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                },
+            );
         }));
         assert!(result.is_err());
         assert_eq!(calls.get(), 1);
 
-        {
-            let mut restore = RestoreOnDrop::new(|| calls.set(calls.get() + 1));
-            restore.disarm();
-        }
-        assert_eq!(calls.get(), 1);
+        let result = restore_after(
+            || Ok(()),
+            || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
