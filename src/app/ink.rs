@@ -1662,6 +1662,19 @@ impl StrokePainter {
                             tile.max[axis] = tile.max[axis].min(region.bounds.max[axis]);
                         }
                     }
+                    let skip = |segment: usize| {
+                        // Include the ribbon's miter and antialias coverage.
+                        let bounds =
+                            Bounds::between(self.samples[segment], self.samples[segment + 1])
+                                .padded(margin);
+                        usize::from(!tile.intersects(bounds))
+                    };
+                    let mut ranges =
+                        geometry::mesh_ranges(self.samples.len(), MESH_SEGMENTS, Some(skip))
+                            .peekable();
+                    if ranges.peek().is_none() {
+                        continue;
+                    }
                     // The mask accumulates coverage at full opacity. Tint it and
                     // apply the marker's opacity only once, after intersections.
                     self.queued = 0;
@@ -1675,17 +1688,7 @@ impl StrokePainter {
                         } else {
                             renderer.clear(clear)?;
                         }
-                        let skip = |segment: usize| {
-                            // Include the ribbon's miter and antialias coverage.
-                            // Only tessellate segments that can reach this tile.
-                            let bounds =
-                                Bounds::between(self.samples[segment], self.samples[segment + 1])
-                                    .padded(margin);
-                            usize::from(!tile.intersects(bounds))
-                        };
-                        for range in
-                            geometry::mesh_ranges(self.samples.len(), MESH_SEGMENTS, Some(skip))
-                        {
+                        for range in ranges {
                             self.mesh
                                 .update(stroke, &self.samples, range, frame.aa, false);
                             set_vertices(
