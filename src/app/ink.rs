@@ -1406,16 +1406,21 @@ impl StrokePainter {
             else {
                 return Ok(());
             };
-            if renderer.name == "software"
-                && region.is_none()
-                && frame
-                    .clip
-                    .is_some_and(|clip| !intersects(rect, pixel_clip_rect(clip, frame.scale)))
-            {
+            let visible = if let Some(region) = region {
+                pixel_rect(region.bounds, frame.pixels, frame.scale)
+                    .and_then(|area| pixel_intersection(rect, area))
+            } else if renderer.name == "software" {
+                frame.clip.map_or(Some(rect), |clip| {
+                    pixel_intersection(rect, pixel_clip_rect(clip, frame.scale))
+                })
+            } else {
+                Some(rect)
+            };
+            let Some(visible) = visible else {
                 return Ok(());
-            }
+            };
             if self.ensure_marker_texture(renderer, [rect.w, rect.h]) {
-                return self.marker(frame, stroke, region, white, rect, input);
+                return self.marker(frame, stroke, region, white, [rect, visible], input);
             }
         }
         let rgb = frame.color.map(stroke.color.output_rgb(renderer.extended));
@@ -1598,7 +1603,7 @@ impl StrokePainter {
         stroke: &Stroke,
         region: Option<InkClip>,
         white: f32,
-        rect: SDL_Rect,
+        [rect, visible]: [SDL_Rect; 2],
         input: RibbonInput<'_>,
     ) -> Result<(), String> {
         let renderer = frame.renderer;
@@ -1623,16 +1628,6 @@ impl StrokePainter {
         // Restrict iteration to visible grid cells without moving their
         // origins: changing the grid would change the rasterized edges.
         let visibility = region.or_else(|| frame.software_clip());
-        let visible = if let Some(region) = visibility {
-            let Some(visible) = pixel_rect(region.bounds, frame.pixels, frame.scale)
-                .and_then(|area| pixel_intersection(rect, area))
-            else {
-                return Ok(());
-            };
-            visible
-        } else {
-            rect
-        };
         let first_x = left + (visible.x - left) / tile_width * tile_width;
         let first_y = top + (visible.y - top) / tile_height * tile_height;
         renderer.with_pixel_scale_and_clip(scale, clip, || {
