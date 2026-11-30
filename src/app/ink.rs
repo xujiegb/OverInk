@@ -2266,15 +2266,23 @@ mod tests {
             erase: 0,
         };
         layer.resize(&canvas.renderer, &regions[..2])?;
-        for (tile, color) in layer.tiles.iter_mut().zip([[1., 0., 0., 1.], [0., 1., 0., 1.]]) {
-            canvas.renderer.with_target(&tile.texture, || {
-                canvas.renderer.clear(color)
-            })?;
+        for (tile, color) in layer
+            .tiles
+            .iter_mut()
+            .zip([[1., 0., 0., 1.], [0., 1., 0., 1.]])
+        {
+            canvas
+                .renderer
+                .with_target(&tile.texture, || canvas.renderer.clear(color))?;
             tile.fresh = false;
         }
         layer.resize(&canvas.renderer, &[regions[1], regions[2], regions[0]])?;
         assert_eq!(
-            layer.tiles.iter().map(|tile| tile.region).collect::<Vec<_>>(),
+            layer
+                .tiles
+                .iter()
+                .map(|tile| tile.region)
+                .collect::<Vec<_>>(),
             [regions[1], regions[2], regions[0]]
         );
         assert!(!layer.tiles[0].fresh);
