@@ -2216,6 +2216,10 @@ impl OwnedTexture {
             Ok(texture)
         }
     }
+
+    fn upload(&self, rect: Option<&SDL_Rect>, pixels: &[u8], pitch: i32) -> Result<(), String> {
+        check(sdl_native(SdlNativeAction::TextureUpload(self, rect, pixels, pitch)).succeeded())
+    }
 }
 
 impl Drop for OwnedTexture {
@@ -2286,12 +2290,7 @@ impl InkTexture {
         }
         // The dimensions, pitch, and byte count were validated above; the
         // native dispatcher synchronously borrows the owned texture and pixels.
-        check(
-            sdl_native(SdlNativeAction::TextureUpload(
-                &self.raw, None, pixels, pitch,
-            ))
-            .succeeded(),
-        )
+        self.raw.upload(None, pixels, pitch)
     }
 
     pub fn set_modulation(&self, rgb: [f32; 3], alpha: f32) -> Result<(), String> {
@@ -2414,15 +2413,7 @@ impl SnapshotTexture {
             h: height,
         };
         let partial = first != 0 || height != self.size[1];
-        check(
-            sdl_native(SdlNativeAction::TextureUpload(
-                &self.raw,
-                partial.then_some(&rect),
-                pixels,
-                self.pitch,
-            ))
-            .succeeded(),
-        )
+        self.raw.upload(partial.then_some(&rect), pixels, self.pitch)
     }
 
     pub fn draw(&self, renderer: &Renderer, destination: &SDL_FRect) -> Result<(), String> {
@@ -2507,9 +2498,8 @@ impl GuiTexture {
             .checked_mul(4)
             .and_then(|n| i32::try_from(n).ok())
             .ok_or("egui texture row is too wide")?;
-        let bytes = width
+        let bytes = (pitch as usize)
             .checked_mul(height)
-            .and_then(|n| n.checked_mul(4))
             .ok_or("egui texture is too large")?;
         if rgba.len() != bytes {
             return Err("egui texture pixel buffer size mismatch".into());
@@ -2523,7 +2513,7 @@ impl GuiTexture {
         }
         // SDL receives only the checked borrowed region and the exact RGBA
         // payload through the existing native operation dispatcher.
-        check(sdl_native(SdlNativeAction::TextureUpload(&self.raw, rect, rgba, pitch)).succeeded())
+        self.raw.upload(rect, rgba, pitch)
     }
 
     pub fn geometry(
@@ -2542,18 +2532,6 @@ struct RestoreOnDrop<F: FnOnce()> {
     cleanup: Option<F>,
 }
 
-impl<F: FnOnce()> RestoreOnDrop<F> {
-    fn new(cleanup: F) -> Self {
-        Self {
-            cleanup: Some(cleanup),
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.cleanup = None;
-    }
-}
-
 impl<F: FnOnce()> Drop for RestoreOnDrop<F> {
     fn drop(&mut self) {
         if let Some(cleanup) = self.cleanup.take() {
@@ -2567,13 +2545,15 @@ fn restore_after(
     draw: impl FnOnce() -> Result<(), String>,
     restore: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut guard = RestoreOnDrop::new(|| {
-        let _ = restore();
-    });
+    let mut guard = RestoreOnDrop {
+        cleanup: Some(|| {
+            let _ = restore();
+        }),
+    };
     let result = draw();
     let restored = restore();
     if restored.is_ok() {
-        guard.disarm();
+        guard.cleanup = None;
     }
     result.and(restored)
 }
@@ -3392,17 +3372,26 @@ mod tests {
 
         let calls = Cell::new(0);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let _restore = RestoreOnDrop::new(|| calls.set(calls.get() + 1));
-            panic!("simulated rendering callback failure");
+            let _ = restore_after(
+                || panic!("simulated rendering callback failure"),
+                || {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                },
+            );
         }));
         assert!(result.is_err());
         assert_eq!(calls.get(), 1);
 
-        {
-            let mut restore = RestoreOnDrop::new(|| calls.set(calls.get() + 1));
-            restore.disarm();
-        }
-        assert_eq!(calls.get(), 1);
+        assert!(restore_after(
+            || Ok(()),
+            || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+        )
+        .is_ok());
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
