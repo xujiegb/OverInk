@@ -37,7 +37,7 @@ const CACHE_ALIGNMENT: i32 = 128;
 const INK_TILE_EDGE: i32 = 512;
 const MAX_INK_TILES: usize = 32;
 const INK_BAND_HEIGHT: i32 = u32::BITS as i32;
-const MAX_INK_BANDS: usize = 256;
+const MAX_INK_BANDS: usize = 512;
 const REPLAY_WINDOW: Duration = Duration::from_millis(900);
 const EXPENSIVE_REPLAY: Duration = Duration::from_micros(500);
 const CACHE_IDLE_EXPIRY: Duration = Duration::from_secs(20);
@@ -1415,7 +1415,7 @@ impl StrokePainter {
             let Some(visible) = visible else {
                 return Ok(());
             };
-            if self.ensure_marker_texture(renderer, [rect.w, rect.h]) {
+            if self.ensure_marker_texture(frame, [rect.w, rect.h]) {
                 return self.marker(frame, stroke, region, white, [rect, visible], input);
             }
         }
@@ -1571,17 +1571,24 @@ impl StrokePainter {
         self.paper.is_some()
     }
 
-    fn ensure_marker_texture(&mut self, renderer: &Renderer, required: [i32; 2]) -> bool {
+    fn ensure_marker_texture(&mut self, frame: &Frame<'_>, required: [i32; 2]) -> bool {
+        // Limit scratch independently of the screen dimensions. On large
+        // canvases, smaller masks also bound each software triangle's blit.
+        let limit = if frame.pixels[0].max(frame.pixels[1]) >= 7680 {
+            MARKER_TILE / 2
+        } else {
+            MARKER_TILE
+        };
         let required =
-            required.map(|size| (size.min(MARKER_TILE) as u32).next_power_of_two() as i32);
+            required.map(|size| (size.min(limit) as u32).next_power_of_two() as i32);
         let current = self
             .marker_mask
             .as_ref()
             .map_or([0; 2], Texture::dimensions);
-        if !self.marker_unavailable && (current[0] < required[0] || current[1] < required[1]) {
-            let size = std::array::from_fn(|axis| current[axis].max(required[axis]));
+        let size = std::array::from_fn(|axis| current[axis].min(limit).max(required[axis]));
+        if !self.marker_unavailable && size != current {
             match Texture::new(
-                renderer,
+                frame.renderer,
                 size,
                 SDL_TEXTUREACCESS_TARGET,
                 SDL_BLENDMODE_BLEND,
@@ -1912,14 +1919,24 @@ mod tests {
         })
     }
 
+    fn profile_sizes() -> &'static [[i32; 2]] {
+        match std::env::var("OVERINK_PROFILE_SIZE").as_deref() {
+            Ok("1080p") => &[[1920, 1080]],
+            Ok("4k") => &[[3840, 2160]],
+            Ok("8k") => &[[7680, 4320]],
+            Ok("16k") => &[[15360, 8640]],
+            _ => &[[1920, 1080], [3840, 2160]],
+        }
+    }
+
     // Opt-in CPU profiling fixture. Compare direct and indexed replay with
     // the production committed-ink cache on the same software surface.
     // Timed frames include SDL submission/present, but not fixture creation.
     #[test]
     #[ignore = "software renderer profiling workload"]
     fn profile_software_ink() -> TestResult {
-        const FRAMES: u32 = 90;
-        for [width, height] in [[1920, 1080], [3840, 2160]] {
+        for &[width, height] in profile_sizes() {
+            let frames: u32 = if width >= 7680 { 12 } else { 90 };
             let canvas = TestCanvas::new([width, height])?;
             let mut app = app();
             let scale = width as f32 / 1920.;
@@ -1966,7 +1983,7 @@ mod tests {
                 let mut slowest = Duration::ZERO;
                 let mut first_frame = Duration::ZERO;
                 // Warm the index and the committed texture.
-                for i in 0..FRAMES + 2 {
+                for i in 0..frames + 2 {
                     let started = Instant::now();
                     canvas.renderer.clear(background)?;
                     ink.painter.queued = 0;
@@ -1995,42 +2012,56 @@ mod tests {
                     if i >= 2 {
                         total += elapsed;
                         slowest = slowest.max(elapsed);
-                    } else if matches!(scenario, "cached" | "ordinary_blend" | "ordinary")
+                    } else if width < 7680
+                        && matches!(scenario, "cached" | "ordinary_blend" | "ordinary")
                         && ink.layer.is_none()
                     {
                         return Err("The software renderer did not create the ink cache".into());
                     }
                 }
                 println!(
-                    "PROFILE,{width},{height},{scenario},{FRAMES},{:.3},{:.3},{:.3}",
-                    total.as_secs_f64() * 1000. / f64::from(FRAMES),
+                    "PROFILE,{width},{height},{scenario},{frames},{:.3},{:.3},{:.3}",
+                    total.as_secs_f64() * 1000. / f64::from(frames),
                     slowest.as_secs_f64() * 1000.,
                     first_frame.as_secs_f64() * 1000.,
                 );
+                assert!(ink.cached_bytes() <= frame.texture_budget);
+                println!("INK_BYTES,{width},{height},{scenario},{}", ink.cached_bytes());
             }
         }
         Ok(())
     }
 
     #[test]
-    #[ignore = "8K software renderer profiling workload"]
-    fn profile_software_8k() -> TestResult {
-        let [width, height] = [7680, 4320];
+    #[ignore = "software surface baseline"]
+    fn profile_software_surface() -> TestResult {
+        let canvas = TestCanvas::new(profile_sizes()[0])?;
+        canvas.renderer.clear([0.; 4])?;
+        canvas.renderer.present()?;
+        std::hint::black_box(canvas);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "large software renderer profiling workload"]
+    fn profile_software_stress() -> TestResult {
+        let [width, height] = profile_sizes()[0];
+        let scale = width as f32 / 7680.;
         let canvas = TestCanvas::new([width, height])?;
         let frame = canvas.frame();
         let mut app = app();
-        // Spread thin strokes across the entire 8K surface, including the
-        // bottom rows that previously exceeded the band planner's limit.
+        // Spread thin strokes over the entire surface, including the bottom
+        // rows that previously exceeded the band planner's limit.
         for (row, mut stroke) in profiled_pen_strokes(1.).enumerate() {
             for point in &mut stroke.points {
-                point.x *= 6.;
-                point.y = (row as f32 + 0.5) * 180. + (point.y % 8.);
+                point.x *= 6. * scale;
+                point.y = (row as f32 + 0.5) * height as f32 / 24. + (point.y % 8.);
             }
             app.history.append(std::iter::once(stroke));
         }
-        for scenario in ["sparse_8k", "dense_mixed_8k", "long_active_8k"] {
-            let frames = if scenario == "sparse_8k" { 30 } else { 12 };
-            if scenario == "dense_mixed_8k" {
+        for scenario in ["sparse", "dense_mixed", "long_active"] {
+            let frames = if scenario == "sparse" { 30 } else { 12 };
+            if scenario == "dense_mixed" {
                 for tool in [Tool::Pen, Tool::Pencil, Tool::Marker] {
                     app.history.append(std::iter::once(Stroke {
                         tool,
@@ -2043,13 +2074,13 @@ mod tests {
                             .map(|i| {
                                 let x = 64. + (i % 128) as f32 * 59.;
                                 let y = 64. + (i / 128) as f32 * 270.;
-                                Point::new(x, y, 1., [0.; 2])
+                                Point::new(x * scale, y * scale, 1., [0.; 2])
                             })
                             .collect(),
                     }));
                 }
             }
-            if scenario == "long_active_8k" {
+            if scenario == "long_active" {
                 app.history.active = Some(Stroke {
                     tool: Tool::Pencil,
                     color: InkColor::from_rgb8([180, 80, 140]),
@@ -2061,7 +2092,7 @@ mod tests {
                         .map(|i| {
                             let x = 64. + (i % 256) as f32 * 29.;
                             let y = 100. + (i / 256) as f32 * 250.;
-                            Point::new(x, y, 1., [0.; 2])
+                            Point::new(x * scale, y * scale, 1., [0.; 2])
                         })
                         .collect(),
                 });
@@ -2095,8 +2126,13 @@ mod tests {
                     slowest = slowest.max(elapsed);
                 }
                 assert!(ink.cached_bytes() <= frame.texture_budget);
-                if scenario == "sparse_8k" {
-                    assert!(ink.cached_bytes() > 0, "Sparse 8K ink must fit the budget");
+                if scenario == "sparse" {
+                    assert!(ink.cached_bytes() > 0, "Sparse ink must fit the budget");
+                }
+                if width >= 7680 {
+                    assert!(ink.painter.marker_mask.as_ref().is_none_or(|mask| {
+                        mask.dimensions().into_iter().all(|edge| edge <= MARKER_TILE / 2)
+                    }));
                 }
             }
             println!(
@@ -2105,7 +2141,7 @@ mod tests {
                 slowest.as_secs_f64() * 1000.,
                 first.as_secs_f64() * 1000.,
             );
-            println!("INK_BYTES,{scenario},{}", ink.cached_bytes());
+            println!("INK_BYTES,{width},{height},{scenario},{}", ink.cached_bytes());
         }
         Ok(())
     }
@@ -2113,9 +2149,9 @@ mod tests {
     #[test]
     #[ignore = "software marker profiling workload"]
     fn profile_software_marker() -> TestResult {
-        const FRAMES: u32 = 90;
-        for size @ [width, height] in [[1920, 1080], [3840, 2160]] {
-            let canvas = TestCanvas::new(size)?;
+        for &[width, height] in profile_sizes() {
+            let frames: u32 = if width >= 7680 { 12 } else { 90 };
+            let canvas = TestCanvas::new([width, height])?;
             let scale = width as f32 / 1920.;
             let mut stroke = profiled_pen_strokes(scale)
                 .next()
@@ -2128,7 +2164,7 @@ mod tests {
                 let mut total = Duration::ZERO;
                 let mut slowest = Duration::ZERO;
                 let mut first_frame = Duration::ZERO;
-                for i in 0..FRAMES + 2 {
+                for i in 0..frames + 2 {
                     let started = Instant::now();
                     canvas.renderer.clear([0.; 4])?;
                     painter.queued = 0;
@@ -2148,8 +2184,8 @@ mod tests {
                     }
                 }
                 println!(
-                    "PROFILE,{width},{height},{scenario},{FRAMES},{:.3},{:.3},{:.3}",
-                    total.as_secs_f64() * 1000. / f64::from(FRAMES),
+                    "PROFILE,{width},{height},{scenario},{frames},{:.3},{:.3},{:.3}",
+                    total.as_secs_f64() * 1000. / f64::from(frames),
                     slowest.as_secs_f64() * 1000.,
                     first_frame.as_secs_f64() * 1000.,
                 );
