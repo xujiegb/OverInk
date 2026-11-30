@@ -271,8 +271,10 @@ impl Wayland {
         // wl_region coordinates are surface-local logical units, not
         // physical pixels like XShape rectangles. Compute and validate
         // the region entirely in safe Rust before crossing the FFI boundary.
-        let size = w.size().map(|v| v.ceil() as i32);
-        let hole = hole.and_then(|area| area.clipped(size));
+        let hole = hole.and_then(|area| {
+            let size = w.size().map(|v| v.ceil() as i32);
+            area.clipped(size).map(|hole| (hole, size))
+        });
         // SAFETY: The Wayland display, compositor and wl_surface are owned
         // by live SDL/Wayland objects. All protocol function pointers were
         // loaded from libwayland-client and are used on the SDL thread.
@@ -293,13 +295,14 @@ impl Wayland {
                 // wl_region, released by this guard after the surface commit.
                 let region = OwnedWaylandRegion::from_native(p, self.marshal, self.version)
                     .ok_or("Cannot create input region")?;
-                if let Some(hole) = hole {
+                if let Some((hole, size)) = hole {
                     // wl_region.add = opcode 1; wl_region.subtract = opcode 2.
+                    let version = (self.version)(region.raw);
                     (self.marshal)(
                         region.raw,
                         1,
                         None,
-                        (self.version)(region.raw),
+                        version,
                         0,
                         0_i32,
                         0_i32,
@@ -310,7 +313,7 @@ impl Wayland {
                         region.raw,
                         2,
                         None,
-                        (self.version)(region.raw),
+                        version,
                         0,
                         hole.x,
                         hole.y,
@@ -325,21 +328,10 @@ impl Wayland {
             let region_ptr = region
                 .as_ref()
                 .map_or(ptr::null_mut(), |region| region.raw.as_ptr());
-            (self.marshal)(
-                surface.as_non_null(),
-                5,
-                None,
-                (self.version)(surface.as_non_null()),
-                0,
-                region_ptr,
-            ); // wl_surface.set_input_region
-            (self.marshal)(
-                surface.as_non_null(),
-                6,
-                None,
-                (self.version)(surface.as_non_null()),
-                0,
-            ); // wl_surface.commit
+            let surface = surface.as_non_null();
+            let version = (self.version)(surface);
+            (self.marshal)(surface, 5, None, version, 0, region_ptr); // wl_surface.set_input_region
+            (self.marshal)(surface, 6, None, version, 0); // wl_surface.commit
             // The region is destroyed through RAII, even if a Rust unwind
             // occurs between creation and the surface commit.
         }
