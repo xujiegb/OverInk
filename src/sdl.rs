@@ -310,7 +310,7 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                     .map(SdlAllocation);
                 if profile.is_none() {
                     // A missing ICC profile is normal; clear SDL's stale error.
-                    SDL_ClearError();
+                    sdl3::clear_error();
                 }
                 let bytes = profile
                     .as_ref()
@@ -1394,7 +1394,7 @@ impl Window {
                 WindowCommand::SetPosition([x, y]) => check(SDL_SetWindowPosition(native, x, y)),
                 WindowCommand::SyncWindow(clear_error) => {
                     if clear_error {
-                        SDL_ClearError();
+                        sdl3::clear_error();
                     }
                     check(SDL_SyncWindow(native))
                 }
@@ -1428,7 +1428,7 @@ impl Window {
                     Ok(())
                 }
                 WindowCommand::Show(show) => {
-                    SDL_ClearError();
+                    sdl3::clear_error();
                     check(if show {
                         SDL_ShowWindow(native)
                     } else {
@@ -2734,7 +2734,7 @@ impl Renderer {
                     SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER,
                     SDL_COLORSPACE_SRGB_LINEAR.0 as i64,
                 );
-                SDL_ClearError();
+                sdl3::clear_error();
                 raw = NonNull::new(SDL_CreateRendererWithProperties(props.id()));
                 #[cfg(target_os = "macos")]
                 if raw.is_none() {
@@ -2747,7 +2747,7 @@ impl Renderer {
                     SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER,
                     SDL_COLORSPACE_SRGB.0 as i64,
                 );
-                SDL_ClearError();
+                sdl3::clear_error();
                 raw = NonNull::new(SDL_CreateRendererWithProperties(props.id()));
             }
             let Some(raw) = raw else {

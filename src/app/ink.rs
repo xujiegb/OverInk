@@ -952,11 +952,24 @@ fn visit_ink_regions(
 }
 
 fn occupied_tiles(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec<SDL_Rect> {
-    if rect_area(region) <= i64::from(INK_TILE_EDGE).pow(2) {
+    let area = rect_area(region);
+    if area <= i64::from(INK_TILE_EDGE).pow(2) {
         return vec![region];
     }
+    let tile = |(row, column): (i32, i32)| {
+        pixel_intersection(
+            region,
+            SDL_Rect {
+                x: column * INK_TILE_EDGE,
+                y: row * INK_TILE_EDGE,
+                w: INK_TILE_EDGE,
+                h: INK_TILE_EDGE,
+            },
+        )
+    };
     let mut occupied = [(0, 0); MAX_INK_TILES];
     let mut count = 0;
+    let mut tiled_pixels = 0;
     let fits = visit_ink_regions(frame, history, |rect| {
         for row in rect.y / INK_TILE_EDGE..=(rect.y + rect.h - 1) / INK_TILE_EDGE {
             for column in rect.x / INK_TILE_EDGE..=(rect.x + rect.w - 1) / INK_TILE_EDGE {
@@ -964,6 +977,12 @@ fn occupied_tiles(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec
                 if let Err(index) = occupied[..count].binary_search(&key) {
                     if count == occupied.len() {
                         return false;
+                    }
+                    if let Some(rect) = tile(key) {
+                        tiled_pixels += rect_area(rect);
+                        if tiled_pixels * 4 >= area * 3 {
+                            return false;
+                        }
                     }
                     occupied.copy_within(index..count, index + 1);
                     occupied[index] = key;
@@ -973,31 +992,10 @@ fn occupied_tiles(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec
         }
         true
     });
-    if !fits {
-        return vec![region];
-    }
-    let tiles: Vec<_> = occupied[..count]
-        .iter()
-        .copied()
-        .map(|(row, column)| {
-            let x = column * INK_TILE_EDGE;
-            let y = row * INK_TILE_EDGE;
-            let left = x.max(region.x);
-            let top = y.max(region.y);
-            SDL_Rect {
-                x: left,
-                y: top,
-                w: (x + INK_TILE_EDGE).min(region.x + region.w) - left,
-                h: (y + INK_TILE_EDGE).min(region.y + region.h) - top,
-            }
-        })
-        .filter(|tile| tile.w > 0 && tile.h > 0)
-        .collect();
-    let tiled_pixels = tiles.iter().copied().map(rect_area).sum::<i64>();
-    if tiles.is_empty() || tiled_pixels * 4 >= rect_area(region) * 3 {
+    if !fits || tiled_pixels == 0 {
         vec![region]
     } else {
-        tiles
+        occupied[..count].iter().copied().filter_map(tile).collect()
     }
 }
 
