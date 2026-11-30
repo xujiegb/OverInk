@@ -1450,7 +1450,7 @@ impl Window {
                 }
                 WindowCommand::RaiseIfCurrent { keyboard } => {
                     let window = SDL_GetWindowFromID(self.id);
-                    if !window.is_null() && window == native {
+                    if window == native {
                         #[cfg(target_os = "macos")]
                         if crate::native::macos::overink_macos_raise_overlay(self.id.0, keyboard) {
                             return Ok(());
@@ -2582,6 +2582,22 @@ impl<F: FnOnce()> Drop for RestoreOnDrop<F> {
     }
 }
 
+/// Restore SDL state after a successful, failed, or unwinding draw.
+fn restore_after(
+    draw: impl FnOnce() -> Result<(), String>,
+    restore: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut guard = RestoreOnDrop::new(|| {
+        let _ = restore();
+    });
+    let result = draw();
+    let restored = restore();
+    if restored.is_ok() {
+        guard.disarm();
+    }
+    result.and(restored)
+}
+
 /// One of the only legal sources for a geometry texture. The native pointer
 /// cannot outlive the borrowed Rust texture.
 #[derive(Clone, Copy)]
@@ -2908,16 +2924,13 @@ impl Renderer {
         // Draw and panic-safe restoration now happen entirely in safe Rust.
         let mut previous = None;
         self.run_command(RenderCommand::ReadTarget(&mut previous))?;
-        let mut unwind_restore = RestoreOnDrop::new(|| {
-            let _ = self.run_command(RenderCommand::SetTarget(RenderTarget::Previous(previous)));
-        });
-        self.run_command(RenderCommand::SetTarget(RenderTarget::Ink(target)))?;
-        let result = draw();
-        let restore = self.run_command(RenderCommand::SetTarget(RenderTarget::Previous(previous)));
-        if restore.is_ok() {
-            unwind_restore.disarm();
-        }
-        result.and(restore)
+        restore_after(
+            || {
+                self.run_command(RenderCommand::SetTarget(RenderTarget::Ink(target)))?;
+                draw()
+            },
+            || self.run_command(RenderCommand::SetTarget(RenderTarget::Previous(previous))),
+        )
     }
     /// Query the renderer's SDR reference white, keeping SDL properties internal.
     pub fn sdr_white_point(&self) -> f32 {
@@ -2972,18 +2985,15 @@ impl Renderer {
             let clip_result = clip.map_or(Ok(()), |rect| self.try_set_clip_rect(Some(rect)));
             clip_result.and(self.set_render_scale(previous))
         };
-        let mut unwind_restore = RestoreOnDrop::new(|| {
-            let _ = restore();
-        });
-        if let Some(&rect) = clip {
-            self.try_set_clip_rect(Some(&pixel_clip_rect(rect, previous)))?;
-        }
-        let result = draw();
-        let restored = restore();
-        if restored.is_ok() {
-            unwind_restore.disarm();
-        }
-        result.and(restored)
+        restore_after(
+            || {
+                if let Some(&rect) = clip {
+                    self.try_set_clip_rect(Some(&pixel_clip_rect(rect, previous)))?;
+                }
+                draw()
+            },
+            restore,
+        )
     }
 
     /// Set a clip region and return failures (unlike the UI's best-effort clip).
@@ -3032,15 +3042,9 @@ impl Renderer {
             return draw();
         }
         self.run_command(RenderCommand::SetColorScale(target))?;
-        let mut unwind_restore = RestoreOnDrop::new(|| {
-            let _ = self.run_command(RenderCommand::SetColorScale(previous));
-        });
-        let result = draw();
-        let restore = self.run_command(RenderCommand::SetColorScale(previous));
-        if restore.is_ok() {
-            unwind_restore.disarm();
-        }
-        result.and(restore)
+        restore_after(draw, || {
+            self.run_command(RenderCommand::SetColorScale(previous))
+        })
     }
 
     pub fn flush(&self) -> Result<(), String> {
@@ -3083,16 +3087,9 @@ impl Renderer {
             return draw();
         }
         self.run_command(RenderCommand::DrawBlend(SDL_BLENDMODE_NONE))?;
-        let restore = || self.run_command(RenderCommand::DrawBlend(SDL_BLENDMODE_BLEND));
-        let mut guard = RestoreOnDrop::new(|| {
-            let _ = restore();
-        });
-        let result = draw();
-        let restored = restore();
-        if restored.is_ok() {
-            guard.disarm();
-        }
-        result.and(restored)
+        restore_after(draw, || {
+            self.run_command(RenderCommand::DrawBlend(SDL_BLENDMODE_BLEND))
+        })
     }
 
     pub fn present(&self) -> Result<(), String> {
