@@ -505,7 +505,7 @@ impl Ink {
             && (self.layer.is_some() || app.history.strokes().is_empty())
             && app.input.pending_erasures.is_empty()
         {
-            self.painter.marker_mask = None;
+            self.painter.marker_unavailable &= self.painter.marker_mask.take().is_none();
         }
     }
 
@@ -735,12 +735,8 @@ impl Ink {
                     .tiles
                     .iter()
                     .filter_map(|tile| {
-                        let area = if software {
-                            pixel_intersection(tile.region, visible)
-                        } else {
-                            pixel_intersection(tile.region, visible).map(|_| tile.region)
-                        };
-                        area.map(|area| (tile, area))
+                        pixel_intersection(tile.region, visible)
+                            .map(|area| (tile, if software { area } else { tile.region }))
                     })
                     .try_for_each(|(tile, area)| tile.draw(renderer, area))
             })
@@ -1823,11 +1819,16 @@ fn submit_banded(
         let right = (a.x.max(b.x).max(c.x) as i32).clamp(visible.x, visible.x + visible.w);
         let top = (a.y.min(b.y).min(c.y) as i32).clamp(visible.y, visible.y + visible.h);
         let bottom = (a.y.max(b.y).max(c.y) as i32).clamp(visible.y, visible.y + visible.h);
-        if i64::from(right - left) * i64::from(bottom - top) <= limit {
+        let area = i64::from(right - left) * i64::from(bottom - top);
+        if (1..=limit).contains(&area) {
             continue;
         }
         let offset = index * 3;
         submit(&indices[first..offset])?;
+        first = offset + 3;
+        if area == 0 {
+            continue;
+        }
         // SDL truncates vertices; intersect integer edges and pad for rounding.
         let points = [a, b, c].map(|p| [f64::from(p.x as i32), f64::from(p.y as i32)]);
         let max_rows = (limit / i64::from(right - left))
@@ -1850,7 +1851,6 @@ fn submit_banded(
             Ok(())
         })();
         result.and(renderer.try_set_clip_rect(clip.as_ref()))?;
-        first = offset + 3;
     }
     submit(&indices[first..])
 }

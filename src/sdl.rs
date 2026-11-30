@@ -1580,8 +1580,9 @@ impl Window {
                         ));
                     }
                     let id = SDL_WindowID(id);
-                    let raw = NonNull::new(SDL_GetWindowFromID(id)).ok_or_else(error)?;
-                    SDL_SetWindowTitle(raw.as_ptr(), title.as_ptr());
+                    let native = SDL_GetWindowFromID(id);
+                    let raw = NonNull::new(native).ok_or_else(error)?;
+                    SDL_SetWindowTitle(native, title.as_ptr());
                     return Ok(Self {
                         raw,
                         id,
