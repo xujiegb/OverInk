@@ -1811,9 +1811,14 @@ fn submit_banded(
     }
     let mut first = 0;
     for (index, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
-        let [a, b, c] = triangle.map(|index| vertices[index as usize].position);
-        // Leave SDL's rectangle-pair fast path intact.
-        if (a.x == b.x || b.x == c.x || c.x == a.x) && (a.y == b.y || b.y == c.y || c.y == a.y) {
+        let [a, b, c] = triangle.map(|index| &vertices[index as usize]);
+        // SDL only merges uniformly colored rectangle pairs.
+        let uniform = a.color.a == b.color.a && b.color.a == c.color.a;
+        let [a, b, c] = [a.position, b.position, c.position];
+        if uniform
+            && (a.x == b.x || b.x == c.x || c.x == a.x)
+            && (a.y == b.y || b.y == c.y || c.y == a.y)
+        {
             continue;
         }
         let left = (a.x.min(b.x).min(c.x) as i32).clamp(visible.x, visible.x + visible.w);
@@ -1827,7 +1832,9 @@ fn submit_banded(
         submit(&indices[first..offset])?;
         // SDL truncates vertices; intersect integer edges and pad for rounding.
         let points = [a, b, c].map(|p| [f64::from(p.x as i32), f64::from(p.y as i32)]);
-        let rows = ((bottom - top) / 4).clamp(1, SOFTWARE_TRIANGLE_BAND_ROWS);
+        let max_rows = (limit / i64::from(right - left))
+            .clamp(1, i64::from(SOFTWARE_TRIANGLE_BAND_ROWS)) as i32;
+        let rows = ((bottom - top) / 4).clamp(1, max_rows);
         let result = (|| {
             for y in (top..bottom).step_by(rows as usize) {
                 let end = (y + rows).min(bottom);
@@ -2452,6 +2459,8 @@ mod tests {
                 [310.75, 193.5],
                 [15.25, 185.75],
                 [303.5, 10.25],
+                [15.25, 10.25],
+                [15.25, 185.75],
             ]
             .map(|[x, y]| Point::new(x, y, 1., [0.; 2]))
             .to_vec(),
