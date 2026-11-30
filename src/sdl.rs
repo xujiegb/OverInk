@@ -1238,7 +1238,7 @@ enum WindowBooleanQuery<'a> {
     HdrEnabled,
     // Typed output borrows are valid for the synchronous SDL queries.
     Size(bool, &'a mut [i32; 2]),
-    Position(&'a mut [i32; 4]),
+    Position(&'a mut [i32; 2]),
     #[cfg(not(target_os = "windows"))]
     Borders(&'a mut [i32; 4]),
 }
@@ -1250,13 +1250,6 @@ enum WindowNumberQuery {
     CocoaMetalViewTag,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     X11Window,
-}
-
-/// Coordinate outputs share one audited SDL boundary.
-enum WindowCoordinateQuery {
-    Position,
-    #[cfg(not(target_os = "windows"))]
-    Borders,
 }
 
 /// Window floating-point metrics are read using one constrained SDL boundary.
@@ -1349,26 +1342,6 @@ impl Window {
         sdl_native(SdlNativeAction::WindowNumber(self, query)).number()
     }
 
-    /// Copy initialized coordinate outputs from the already-audited native
-    /// Window query boundary. Position failures remain errors; unsupported
-    /// decorations still return the zero defaults.
-    fn query_coordinates(&self, query: WindowCoordinateQuery) -> Result<[i32; 4], String> {
-        if !is_main_thread() {
-            return Err("SDL window position query requires the main thread".into());
-        }
-        let mut output = [0; 4];
-        match query {
-            WindowCoordinateQuery::Position => {
-                check(self.query_bool(WindowBooleanQuery::Position(&mut output)))?;
-            }
-            #[cfg(not(target_os = "windows"))]
-            WindowCoordinateQuery::Borders => {
-                let _ = self.query_bool(WindowBooleanQuery::Borders(&mut output));
-            }
-        }
-        Ok(output)
-    }
-
     /// Read native Window state or checked, synchronous output coordinates.
     /// An existing unsafe FFI block handles all SDL_Window pointer queries.
     fn query_bool(&self, query: WindowBooleanQuery<'_>) -> bool {
@@ -1393,7 +1366,7 @@ impl Window {
                     let (mut x, mut y) = (0, 0);
                     let success = SDL_GetWindowPosition(native, &mut x, &mut y);
                     if success {
-                        *output = [x, y, 0, 0];
+                        *output = [x, y];
                     }
                     success
                 }
@@ -1809,12 +1782,9 @@ impl Window {
     pub fn tooltip(parent: &Self, x: i32, y: i32, w: i32, h: i32) -> Result<Self, String> {
         Self::construct(WindowCreation::Tooltip(parent, [x, y, w, h]))
     }
-    /// Read either window geometry in one audited FFI boundary. Each call
-    /// performs exactly one SDL query, preserving the rendering fast path.
+    /// Window is confined to its creating SDL thread, like Runtime.
+    /// Query dimensions without another native thread-identity check.
     fn query_size(&self, in_pixels: bool) -> Option<[i32; 2]> {
-        if !is_main_thread() {
-            return None;
-        }
         let mut output = [0; 2];
         self.query_bool(WindowBooleanQuery::Size(in_pixels, &mut output))
             .then_some(output)
@@ -1935,13 +1905,15 @@ impl Window {
     /// decoration. Preserve the undecorated default in that case.
     #[cfg(not(target_os = "windows"))]
     pub fn border_size(&self) -> [i32; 4] {
-        self.query_coordinates(WindowCoordinateQuery::Borders)
-            .unwrap_or([0; 4])
+        let mut borders = [0; 4];
+        let _ = self.query_bool(WindowBooleanQuery::Borders(&mut borders));
+        borders
     }
 
     pub fn position(&self) -> Result<[i32; 2], String> {
-        let [x, y, _, _] = self.query_coordinates(WindowCoordinateQuery::Position)?;
-        Ok([x, y])
+        let mut position = [0; 2];
+        check(self.query_bool(WindowBooleanQuery::Position(&mut position)))?;
+        Ok(position)
     }
     pub fn pixel_size(&self) -> [i32; 2] {
         let [width, height] = self.query_size(true).unwrap_or([0, 0]);
