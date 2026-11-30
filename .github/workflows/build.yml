@@ -583,7 +583,12 @@ jobs:
 
           for fname, checksum in files:
               deb_path = debs_dir / os.path.basename(fname)
-              if not deb_path.exists(): urllib.request.urlretrieve(f"{repo}/{fname}", deb_path)
+              if not deb_path.exists():
+                  subprocess.run([
+                      "curl", "-fsSL", "--retry", "3", "--retry-all-errors",
+                      "--connect-timeout", "30", "--max-time", "120",
+                      "-o", str(deb_path), f"{repo}/{fname}",
+                  ], check=True)
               if hashlib.sha256(deb_path.read_bytes()).hexdigest() != checksum: raise RuntimeError(f"Bad SHA256: {fname}")
               extract_deb(deb_path, sysroot)
 
