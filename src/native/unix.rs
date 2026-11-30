@@ -299,26 +299,10 @@ impl Wayland {
                     // wl_region.add = opcode 1; wl_region.subtract = opcode 2.
                     let version = (self.version)(region.raw);
                     (self.marshal)(
-                        region.raw,
-                        1,
-                        None,
-                        version,
-                        0,
-                        0_i32,
-                        0_i32,
-                        size[0],
-                        size[1],
+                        region.raw, 1, None, version, 0, 0_i32, 0_i32, size[0], size[1],
                     );
                     (self.marshal)(
-                        region.raw,
-                        2,
-                        None,
-                        version,
-                        0,
-                        hole.x,
-                        hole.y,
-                        hole.w,
-                        hole.h,
+                        region.raw, 2, None, version, 0, hole.x, hole.y, hole.w, hole.h,
                     );
                 }
                 Some(region)
