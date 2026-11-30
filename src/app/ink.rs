@@ -1272,7 +1272,7 @@ impl StrokePainter {
                     },
                 )
             {
-                if matches!(stroke.tool, Tool::Pen | Tool::Pencil)
+                if matches!(stroke.tool, Tool::Pen | Tool::Pencil | Tool::Marker)
                     && stroke.opacity > 0.
                     && stroke_bounds.is_some_and(StrokeBounds::samples_are_distinct)
                 {
@@ -1315,23 +1315,18 @@ impl StrokePainter {
                 live,
             );
         }
-        let rgb = frame
-            .color
-            .map(stroke.color.output_rgb(frame.renderer.extended));
-        frame.renderer.with_color_scale(white, || {
-            self.draw_ribbon(
-                frame,
-                stroke,
-                rgb,
-                region,
-                RibbonInput {
-                    paper,
-                    borrowed_samples: Some(&stroke.points),
-                    blocks,
-                },
-                live,
-            )
-        })
+        self.paint_prepared(
+            frame,
+            stroke,
+            region,
+            white,
+            RibbonInput {
+                paper,
+                borrowed_samples: Some(&stroke.points),
+                blocks,
+            },
+            live,
+        )
     }
 
     fn paint_laser_segment(
@@ -1392,11 +1387,33 @@ impl StrokePainter {
         }
         let renderer = frame.renderer;
         let use_paper = stroke.tool == Tool::Pencil && self.ensure_paper_texture(renderer);
-        let vertex_grain = !use_paper;
-        geometry::prepare_samples(stroke, points, vertex_grain, &mut self.samples);
-        let rgb = frame.color.map(stroke.color.output_rgb(renderer.extended));
+        geometry::prepare_samples(stroke, points, !use_paper, &mut self.samples);
+        self.paint_prepared(
+            frame,
+            stroke,
+            region,
+            white,
+            RibbonInput {
+                paper: use_paper,
+                ..RibbonInput::default()
+            },
+            live,
+        )
+    }
+
+    fn paint_prepared(
+        &mut self,
+        frame: &Frame<'_>,
+        stroke: &Stroke,
+        region: Option<InkClip>,
+        white: f32,
+        input: RibbonInput<'_>,
+        live: Option<&mut LiveRibbon>,
+    ) -> Result<(), String> {
+        let renderer = frame.renderer;
         if stroke.tool == Tool::Marker && (!self.marker_unavailable || self.marker_mask.is_some()) {
-            let Some(rect) = marker_rect(frame, &self.samples, stroke.width + frame.aa) else {
+            let samples = input.borrowed_samples.unwrap_or(&self.samples);
+            let Some(rect) = marker_rect(frame, samples, stroke.width + frame.aa) else {
                 return Ok(());
             };
             if renderer.name == "software"
@@ -1408,21 +1425,12 @@ impl StrokePainter {
                 return Ok(());
             }
             if self.ensure_marker_texture(renderer, [rect.w, rect.h]) {
-                return self.marker(frame, rgb, stroke, region, white, rect);
+                return self.marker(frame, stroke, region, white, rect, input);
             }
         }
+        let rgb = frame.color.map(stroke.color.output_rgb(renderer.extended));
         renderer.with_color_scale(white, || {
-            self.draw_ribbon(
-                frame,
-                stroke,
-                rgb,
-                region,
-                RibbonInput {
-                    paper: use_paper,
-                    ..RibbonInput::default()
-                },
-                live,
-            )
+            self.draw_ribbon(frame, stroke, rgb, region, input, live)
         })
     }
 
@@ -1597,13 +1605,15 @@ impl StrokePainter {
     fn marker(
         &mut self,
         frame: &Frame<'_>,
-        rgb: [f32; 3],
         stroke: &Stroke,
         region: Option<InkClip>,
         white: f32,
         rect: SDL_Rect,
+        input: RibbonInput<'_>,
     ) -> Result<(), String> {
         let renderer = frame.renderer;
+        let samples = input.borrowed_samples.unwrap_or(&self.samples);
+        let rgb = frame.color.map(stroke.color.output_rgb(renderer.extended));
         let mask = self.marker_mask.as_ref().ok_or("Missing marker mask")?;
         let [tile_width, tile_height] = mask.dimensions();
         let [left, top, right, bottom] = [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h];
@@ -1664,13 +1674,20 @@ impl StrokePainter {
                     }
                     let skip = |segment: usize| {
                         // Include the ribbon's miter and antialias coverage.
-                        let bounds =
-                            Bounds::between(self.samples[segment], self.samples[segment + 1])
-                                .padded(margin);
+                        if segment.is_multiple_of(STROKE_BLOCK_SEGMENTS)
+                            && input
+                                .blocks
+                                .get(segment / STROKE_BLOCK_SEGMENTS)
+                                .is_some_and(|block| !tile.intersects(block.path.padded(margin)))
+                        {
+                            return STROKE_BLOCK_SEGMENTS;
+                        }
+                        let bounds = Bounds::between(samples[segment], samples[segment + 1])
+                            .padded(margin);
                         usize::from(!tile.intersects(bounds))
                     };
                     let mut ranges =
-                        geometry::mesh_ranges(self.samples.len(), MESH_SEGMENTS, Some(skip))
+                        geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, Some(skip))
                             .peekable();
                     if ranges.peek().is_none() {
                         continue;
@@ -1690,7 +1707,7 @@ impl StrokePainter {
                         }
                         for range in ranges {
                             self.mesh
-                                .update(stroke, &self.samples, range, frame.aa, false);
+                                .update(stroke, samples, range, frame.aa, false);
                             set_vertices(
                                 &self.mesh,
                                 &mut self.vertices,
@@ -2149,7 +2166,7 @@ mod tests {
     }
 
     #[test]
-    fn history_matches_prepared_pen_samples_with_and_without_merges() -> TestResult {
+    fn history_matches_prepared_samples_with_and_without_merges() -> TestResult {
         let direct = TestCanvas::new([128, 96])?;
         let replay = TestCanvas::new([128, 96])?;
         let region = Some(InkClip::new(
@@ -2162,7 +2179,12 @@ mod tests {
             [0; 2],
             [1.; 2],
         ));
-        for close_samples in [false, true] {
+        for (tool, close_samples) in [
+            (Tool::Pen, false),
+            (Tool::Pen, true),
+            (Tool::Marker, false),
+            (Tool::Marker, true),
+        ] {
             let mut app = app();
             let mut points: Vec<_> = (0..1024)
                 .map(|i| {
@@ -2182,7 +2204,7 @@ mod tests {
                 points.insert(512, Point::new(point.x - 0.02, point.y, 0.9, [0.; 2]));
             }
             app.history.active = Some(Stroke {
-                tool: Tool::Pen,
+                tool,
                 color: InkColor::from_rgb8([80, 160, 240]),
                 width: 4.,
                 opacity: 0.6,
