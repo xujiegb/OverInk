@@ -281,16 +281,11 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             }
             SdlNativeAction::ClipboardRead => {
                 // SDL owns the returned allocation until the RAII guard drops.
-                let text = if let Some(raw) = NonNull::new(SDL_GetClipboardText()) {
-                    let owned = SdlAllocation(raw);
-                    Some(
-                        CStr::from_ptr(owned.0.as_ptr())
-                            .to_string_lossy()
-                            .into_owned(),
-                    )
-                } else {
-                    None
-                };
+                let text = SDL_GetClipboardText();
+                let text = NonNull::new(text).map(|raw| {
+                    let _owned = SdlAllocation(raw);
+                    CStr::from_ptr(text).to_string_lossy().into_owned()
+                });
                 SdlNativeResult::Text(text)
             }
             SdlNativeAction::ReadError => {

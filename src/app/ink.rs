@@ -1808,17 +1808,16 @@ fn submit_banded(
     }
     let mut first = 0;
     for (index, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
-        let [a, b, c] = std::array::from_fn(|i| vertices[triangle[i] as usize].position);
+        let [a, b, c] = triangle.map(|index| vertices[index as usize].position);
+        // Leave SDL's rectangle-pair fast path intact.
+        if (a.x == b.x || b.x == c.x || c.x == a.x) && (a.y == b.y || b.y == c.y || c.y == a.y) {
+            continue;
+        }
         let left = (a.x.min(b.x).min(c.x) as i32).clamp(visible.x, visible.x + visible.w);
         let right = (a.x.max(b.x).max(c.x) as i32).clamp(visible.x, visible.x + visible.w);
         let top = (a.y.min(b.y).min(c.y) as i32).clamp(visible.y, visible.y + visible.h);
         let bottom = (a.y.max(b.y).max(c.y) as i32).clamp(visible.y, visible.y + visible.h);
-        if i64::from(right - left) * i64::from(bottom - top) <= limit
-            // Two triangles may be coalesced into an SDL rectangle only
-            // when both an X and a Y coordinate match within each triangle.
-            || (a.x == b.x || b.x == c.x || c.x == a.x)
-                && (a.y == b.y || b.y == c.y || c.y == a.y)
-        {
+        if i64::from(right - left) * i64::from(bottom - top) <= limit {
             continue;
         }
         let offset = index * 3;
@@ -1933,7 +1932,7 @@ fn submit_marker(
                 vertices,
                 indices,
                 queued,
-                SOFTWARE_TRIANGLE_PIXELS / 4,
+                SOFTWARE_TRIANGLE_PIXELS / if opaque { 4 } else { 8 },
             )
         })?;
     }
