@@ -585,18 +585,13 @@ enum DisplayBoundsKind {
     Full,
     Usable,
 }
-enum NativeDisplayQuery {
-    Bounds(u32, DisplayBoundsKind),
+enum NativeDisplayQuery<'a> {
+    Bounds(u32, DisplayBoundsKind, &'a mut [i32; 4]),
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    DesktopMode(u32),
-}
-enum NativeDisplayResult {
-    Bounds([i32; 4]),
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    DesktopMode([i32; 2], f32),
+    DesktopMode(u32, &'a mut ([i32; 2], f32)),
 }
 
-fn native_display_query(query: NativeDisplayQuery) -> Result<NativeDisplayResult, String> {
+fn native_display_query(query: NativeDisplayQuery<'_>) -> Result<(), String> {
     if !is_main_thread() {
         return Err("SDL display query requires the main thread".into());
     }
@@ -605,37 +600,31 @@ fn native_display_query(query: NativeDisplayQuery) -> Result<NativeDisplayResult
     // desktop-mode storage, and copy all scalar fields before returning.
     unsafe {
         match query {
-            NativeDisplayQuery::Bounds(id, kind) => {
+            NativeDisplayQuery::Bounds(id, kind, output) => {
                 let mut bounds = SDL_Rect::default();
                 let display = SDL_DisplayID(id);
                 check(match kind {
                     DisplayBoundsKind::Full => SDL_GetDisplayBounds(display, &mut bounds),
                     DisplayBoundsKind::Usable => SDL_GetDisplayUsableBounds(display, &mut bounds),
                 })?;
-                Ok(NativeDisplayResult::Bounds([
-                    bounds.x, bounds.y, bounds.w, bounds.h,
-                ]))
+                *output = [bounds.x, bounds.y, bounds.w, bounds.h];
             }
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            NativeDisplayQuery::DesktopMode(id) => {
+            NativeDisplayQuery::DesktopMode(id, output) => {
                 let mode = SDL_GetDesktopDisplayMode(SDL_DisplayID(id))
                     .as_ref()
                     .ok_or_else(error)?;
-                Ok(NativeDisplayResult::DesktopMode(
-                    [mode.w, mode.h],
-                    mode.pixel_density,
-                ))
+                *output = ([mode.w, mode.h], mode.pixel_density);
             }
         }
     }
+    Ok(())
 }
 
 fn query_display_bounds(id: u32, kind: DisplayBoundsKind) -> Result<[i32; 4], String> {
-    match native_display_query(NativeDisplayQuery::Bounds(id, kind))? {
-        NativeDisplayResult::Bounds(bounds) => Ok(bounds),
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        NativeDisplayResult::DesktopMode(..) => Err("Unexpected SDL display query result".into()),
-    }
+    let mut bounds = [0; 4];
+    native_display_query(NativeDisplayQuery::Bounds(id, kind, &mut bounds))?;
+    Ok(bounds)
 }
 
 /// Return usable display bounds only when SDL provides them.
@@ -646,10 +635,9 @@ pub fn usable_display_bounds(id: u32) -> Option<[i32; 4]> {
 /// Read the native mode's logical dimensions and pixel density.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn desktop_display_mode(id: u32) -> Option<([i32; 2], f32)> {
-    match native_display_query(NativeDisplayQuery::DesktopMode(id)).ok()? {
-        NativeDisplayResult::DesktopMode(size, density) => Some((size, density)),
-        NativeDisplayResult::Bounds(_) => None,
-    }
+    let mut mode = ([0; 2], 0.);
+    native_display_query(NativeDisplayQuery::DesktopMode(id, &mut mode)).ok()?;
+    Some(mode)
 }
 
 // Consolidate the checked SDL_Event union reads in one audited boundary.
@@ -931,23 +919,24 @@ fn event_text(
     window: SDL_WindowID,
     kind: EventTextKind,
 ) -> Option<(String, u64, i32, i32)> {
-    let (pointer, timestamp, start, length, null_is_empty) = match kind {
+    let (id, pointer, timestamp, start, length, null_is_empty) = match kind {
         EventTextKind::Input => {
             let input = tagged_event!(event, text, SDL_EVENT_TEXT_INPUT)?;
-            if input.windowID != window {
-                return None;
-            }
-            (input.text, input.timestamp, 0, 0, false)
+            (input.windowID, input.text, input.timestamp, 0, 0, false)
         }
         EventTextKind::Editing => {
             let edit = tagged_event!(event, edit, SDL_EVENT_TEXT_EDITING)?;
-            if edit.windowID != window {
-                return None;
-            }
-            (edit.text, edit.timestamp, edit.start, edit.length, true)
+            (
+                edit.windowID,
+                edit.text,
+                edit.timestamp,
+                edit.start,
+                edit.length,
+                true,
+            )
         }
     };
-    if pointer.is_null() && !null_is_empty {
+    if id != window || pointer.is_null() && !null_is_empty {
         return None;
     }
     let text = if pointer.is_null() {
@@ -1186,9 +1175,7 @@ pub fn wait_for_event(event: &mut SDL_Event, timeout_ms: i32) -> bool {
 /// Boolean window queries return owned scalars rather than native flags.
 enum WindowBooleanQuery<'a> {
     TextInputActive,
-    InputFocused,
-    Hidden,
-    Transparent,
+    Flags(SDL_WindowFlags),
     HdrEnabled,
     // Typed output borrows are valid for the synchronous SDL queries.
     Size(bool, &'a mut [i32; 2]),
@@ -1311,13 +1298,7 @@ impl Window {
                     SDL_GetWindowBordersSize(native, top, left, bottom, right)
                 }
                 WindowBooleanQuery::TextInputActive => SDL_TextInputActive(native),
-                WindowBooleanQuery::InputFocused => {
-                    SDL_GetWindowFlags(native) & SDL_WINDOW_INPUT_FOCUS != 0
-                }
-                WindowBooleanQuery::Hidden => SDL_GetWindowFlags(native) & SDL_WINDOW_HIDDEN != 0,
-                WindowBooleanQuery::Transparent => {
-                    SDL_GetWindowFlags(native) & SDL_WINDOW_TRANSPARENT != 0
-                }
+                WindowBooleanQuery::Flags(flags) => SDL_GetWindowFlags(native) & flags == flags,
                 WindowBooleanQuery::HdrEnabled => {
                     SDL_GetBooleanProperty(
                         SDL_GetWindowProperties(native),
@@ -1508,16 +1489,16 @@ impl Window {
     }
 
     pub fn input_focused(&self) -> bool {
-        self.query_bool(WindowBooleanQuery::InputFocused)
+        self.query_bool(WindowBooleanQuery::Flags(SDL_WINDOW_INPUT_FOCUS))
     }
 
     pub fn hidden(&self) -> bool {
-        self.query_bool(WindowBooleanQuery::Hidden)
+        self.query_bool(WindowBooleanQuery::Flags(SDL_WINDOW_HIDDEN))
     }
 
     /// Read the actual SDL window transparency flag.
     pub fn transparent(&self) -> bool {
-        self.query_bool(WindowBooleanQuery::Transparent)
+        self.query_bool(WindowBooleanQuery::Flags(SDL_WINDOW_TRANSPARENT))
     }
 
     /// Protect the controller from canvas input, or clear the canvas mask.
@@ -1868,7 +1849,11 @@ impl Window {
     }
     pub fn show(&self, show: bool) -> Result<(), String> {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if show && self.hidden() && self.transparent() {
+        if show
+            && self.query_bool(WindowBooleanQuery::Flags(
+                SDL_WINDOW_HIDDEN | SDL_WINDOW_TRANSPARENT,
+            ))
+        {
             // The renderer may have recreated the native window after the
             // constructor. Apply the explicit no-bypass policy to its live XID.
             self.keep_x11_composited()?;
@@ -2503,15 +2488,6 @@ impl GuiTexture {
         // SDL receives only the checked borrowed region and the exact RGBA
         // payload through the existing native operation dispatcher.
         self.raw.upload(rect, rgba, pitch)
-    }
-
-    pub fn geometry(
-        &self,
-        renderer: &Renderer,
-        vertices: &[SDL_Vertex],
-        indices: &[u32],
-    ) -> Result<(), String> {
-        renderer.geometry(GeometryTexture::Gui(self), vertices, indices)
     }
 }
 

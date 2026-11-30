@@ -645,7 +645,7 @@ impl Gui {
             let restored = r.set_render_scale(scale);
             drawn.and(clip).and(restored)?;
         }
-        for id in output.textures_delta.free {
+        for id in output.textures_delta.free.drain() {
             self.textures.remove(&id);
         }
         for command in output.platform_output.commands {
@@ -731,7 +731,7 @@ impl Gui {
                     },
                 }
             }));
-            texture.geometry(r, &self.vertices, &mesh.indices)?;
+            r.geometry(GeometryTexture::Gui(texture), &self.vertices, &mesh.indices)?;
         }
         Ok(())
     }

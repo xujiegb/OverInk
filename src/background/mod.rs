@@ -44,17 +44,14 @@ impl Encoding {
 fn pixel_delta<const N: usize, const INVERSE: bool>(bytes: &mut [u8]) {
     let mut previous = [0_u8; N];
     for pixel in bytes.as_chunks_mut::<N>().0 {
-        if INVERSE {
-            for (value, last) in pixel.iter_mut().zip(previous) {
-                *value = value.wrapping_add(last);
-            }
-            previous = *pixel;
-        } else {
-            let current = *pixel;
-            for (value, last) in pixel.iter_mut().zip(previous) {
-                *value = value.wrapping_sub(last);
-            }
-            previous = current;
+        for (value, last) in pixel.iter_mut().zip(&mut previous) {
+            let current = *value;
+            *value = if INVERSE {
+                current.wrapping_add(*last)
+            } else {
+                current.wrapping_sub(*last)
+            };
+            *last = if INVERSE { *value } else { current };
         }
     }
 }
