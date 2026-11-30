@@ -2185,12 +2185,13 @@ mod tests {
             points: Vec::new(),
         };
         for i in 0..100 {
-            App::append(
-                &mut stroke,
-                Point::new(8. + i as f32 * 0.8, 32., 0.7, [0.; 2]),
-                true,
-            );
+            let x = 8. + i as f32 * 0.8;
+            for pressure in [0.3, 0.7] {
+                App::append(&mut stroke, Point::new(x, 32., pressure, [0.; 2]), true);
+            }
         }
+        assert_eq!(stroke.points.len(), 100);
+        assert!(stroke.points.iter().all(|point| point.pressure == 0.7));
         direct.renderer.clear([0.; 4])?;
         borrowed.renderer.clear([0.; 4])?;
         StrokePainter::default().stroke(&direct.frame(), &stroke)?;
