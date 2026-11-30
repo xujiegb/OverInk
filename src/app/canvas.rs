@@ -599,8 +599,8 @@ impl Canvas {
         Ok(())
     }
 
-    pub fn extended_ink_bytes(&self) -> usize {
-        self.ink.extended_bytes()
+    pub fn ink_texture_bytes(&self) -> usize {
+        self.ink.cached_bytes() + self.damage.as_ref().map_or(0, damage::DamageLayer::bytes)
     }
 
     pub fn update_guard(&mut self, toolbar: &Window, mouse: bool) -> Result<(), String> {
@@ -858,7 +858,7 @@ impl Canvas {
         options: &Options,
         flags: PaintFlags,
         theme: egui::Theme,
-        extended_ink_budget: usize,
+        ink_budget: usize,
         mut timings: Option<&mut CanvasPaintTimings>,
     ) -> Result<bool, String> {
         let PaintFlags {
@@ -905,7 +905,12 @@ impl Canvas {
                 // footprint clears a disappearing trail without rescanning it.
                 let laser_now = Instant::now();
                 page.input.prune_laser(laser_now);
-                if self.paint_damaged_overlay(page, laser_now, timings.as_deref_mut())? {
+                if self.paint_damaged_overlay(
+                    page,
+                    laser_now,
+                    ink_budget,
+                    timings.as_deref_mut(),
+                )? {
                     return Ok(());
                 }
                 let ink_started = timings.as_ref().map(|_| Instant::now());
@@ -919,7 +924,7 @@ impl Canvas {
                         &self.color,
                         &mut self.background,
                         PaintScope {
-                            extended_budget: extended_ink_budget,
+                            texture_budget: ink_budget,
                             damage: None,
                         },
                     )?

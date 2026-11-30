@@ -20,6 +20,14 @@ use std::{
     sync::Arc,
 };
 
+// Synthetic events share their zero-initialized SDL union construction.
+macro_rules! event_packet {
+    ($field:ident: $event:ident; $($name:ident $(: $value:expr)?),* $(,)?) => {
+        SDL_Event { $field: $event { $($name $(: $value)?,)* ..Default::default() } }
+    };
+}
+pub(crate) use event_packet;
+
 // Runtime owns SDL video initialization and shutdown. Native device and
 // cursor queries read this lifecycle flag instead of calling SDL_WasInit
 // through a safe extern that cannot enforce its main-thread precondition.
@@ -89,7 +97,6 @@ enum SdlNativeAction<'a> {
     DestroyRenderer(NonNull<SDL_Renderer>),
     DestroyWindow(SDL_WindowID, NonNull<SDL_Window>),
     LookupWindow(SDL_WindowID),
-    TextureBlend(&'a OwnedTexture, SDL_BlendMode),
     TextureModulation(&'a OwnedTexture, [f32; 3], f32),
     TextureUpload(&'a OwnedTexture, Option<&'a SDL_Rect>, &'a [u8], i32),
     RendererColorProperty(&'a Renderer, RendererPropertyQuery),
@@ -131,84 +138,45 @@ enum SdlNativeResult {
     ColorProperty((bool, f32)),
 }
 
+macro_rules! result_value {
+    ($name:ident, $variant:ident, $ty:ty, $fallback:expr) => {
+        fn $name(self) -> $ty {
+            match self {
+                Self::$variant(value) => value,
+                _ => $fallback,
+            }
+        }
+    };
+}
+
 impl SdlNativeResult {
-    fn properties(self) -> Option<SDL_PropertiesID> {
-        if let Self::Properties(id) = self {
-            Some(id)
-        } else {
-            None
-        }
-    }
+    result_value!(
+        properties,
+        Properties,
+        SDL_PropertiesID,
+        SDL_PropertiesID(0)
+    );
 
-    fn succeeded(self) -> bool {
-        matches!(self, Self::Success(true))
-    }
+    result_value!(succeeded, Success, bool, false);
 
-    fn text(self) -> Option<String> {
-        if let Self::Text(text) = self {
-            text
-        } else {
-            None
-        }
-    }
+    result_value!(text, Text, Option<String>, None);
+    result_value!(window, Window, Option<NonNull<SDL_Window>>, None);
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
-    fn native_pointer(self) -> Option<NonNull<c_void>> {
-        if let Self::NativePointer(raw) = self {
-            raw
-        } else {
-            None
-        }
-    }
+    result_value!(native_pointer, NativePointer, Option<NonNull<c_void>>, None);
 
-    fn number(self) -> i64 {
-        if let Self::Number(value) = self {
-            value
-        } else {
-            0
-        }
-    }
+    result_value!(number, Number, i64, 0);
 
-    fn float(self) -> f32 {
-        if let Self::Float(value) = self {
-            value
-        } else {
-            1.
-        }
-    }
+    result_value!(float, Float, f32, 1.);
 
     #[cfg(target_os = "windows")]
-    fn windows_monitor(self) -> Option<usize> {
-        if let Self::WindowsMonitor(handle) = self {
-            handle
-        } else {
-            None
-        }
-    }
+    result_value!(windows_monitor, WindowsMonitor, Option<usize>, None);
 
-    fn color_property(self) -> (bool, f32) {
-        if let Self::ColorProperty(value) = self {
-            value
-        } else {
-            (false, 1.)
-        }
-    }
+    result_value!(color_property, ColorProperty, (bool, f32), (false, 1.));
 
-    fn mod_state(self) -> SDL_Keymod {
-        if let Self::ModState(modifiers) = self {
-            modifiers
-        } else {
-            SDL_KMOD_NONE
-        }
-    }
+    result_value!(mod_state, ModState, SDL_Keymod, SDL_KMOD_NONE);
 
-    fn event_type(self) -> u32 {
-        if let Self::EventType(ty) = self {
-            ty
-        } else {
-            0
-        }
-    }
+    result_value!(event_type, EventType, u32, 0);
 }
 
 /// Native SDL operations are restricted to typed actions; application code
@@ -257,8 +225,8 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 SdlNativeResult::Done
             }
             SdlNativeAction::DestroyWindow(id, window) => {
-                let native = window.as_ptr();
-                if SDL_GetWindowFromID(id) == native {
+                let native = SDL_GetWindowFromID(id);
+                if NonNull::new(native) == Some(window) {
                     #[cfg(target_os = "macos")]
                     if crate::native::macos::overink_macos_destroy_overlay(id.0) {
                         return SdlNativeResult::Done;
@@ -270,11 +238,8 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             SdlNativeAction::LookupWindow(id) => {
                 SdlNativeResult::Window(NonNull::new(SDL_GetWindowFromID(id)))
             }
-            SdlNativeAction::TextureBlend(texture, blend) => {
-                SdlNativeResult::Success(SDL_SetTextureBlendMode(texture.0.as_ptr(), blend))
-            }
             SdlNativeAction::TextureModulation(texture, rgb, alpha) => {
-                let raw = texture.as_non_null().as_ptr();
+                let raw = texture.0.as_ptr();
                 SdlNativeResult::Success(
                     SDL_SetTextureColorModFloat(raw, rgb[0], rgb[1], rgb[2])
                         && SDL_SetTextureAlphaModFloat(raw, alpha),
@@ -282,7 +247,7 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             }
             SdlNativeAction::TextureUpload(texture, rect, rgba, pitch) => {
                 SdlNativeResult::Success(SDL_UpdateTexture(
-                    texture.as_non_null().as_ptr(),
+                    texture.0.as_ptr(),
                     rect.map_or(ptr::null(), |area| area),
                     rgba.as_ptr().cast(),
                     pitch,
@@ -316,16 +281,11 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             }
             SdlNativeAction::ClipboardRead => {
                 // SDL owns the returned allocation until the RAII guard drops.
-                let text = if let Some(raw) = NonNull::new(SDL_GetClipboardText()) {
-                    let owned = SdlAllocation(raw);
-                    Some(
-                        CStr::from_ptr(owned.0.as_ptr())
-                            .to_string_lossy()
-                            .into_owned(),
-                    )
-                } else {
-                    None
-                };
+                let text = SDL_GetClipboardText();
+                let text = NonNull::new(text).map(|raw| {
+                    let _owned = SdlAllocation(raw);
+                    CStr::from_ptr(text).to_string_lossy().into_owned()
+                });
                 SdlNativeResult::Text(text)
             }
             SdlNativeAction::ReadError => {
@@ -959,6 +919,9 @@ pub fn set_clipboard_text(value: &str) {
 
 /// Copy SDL-owned clipboard text before releasing its allocation through RAII.
 pub fn clipboard_text() -> Option<String> {
+    if !is_main_thread() || !SDL_VIDEO_READY.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     sdl_native(SdlNativeAction::ClipboardRead).text()
 }
 
@@ -1004,6 +967,25 @@ fn event_text(
             .into_owned()
     };
     Some((text, timestamp, start, length))
+}
+
+/// Synchronously deliver a synthetic SDL text event for smoke checks and
+/// IME regressions. Keep its C string and native payload inside this adapter,
+/// rather than duplicating pointer construction in the application.
+pub(crate) fn with_synthetic_text_event(
+    ty: SDL_EventType,
+    id: SDL_WindowID,
+    text: &CStr,
+    timestamp: u64,
+    deliver: impl FnOnce(&SDL_Event),
+) {
+    let text = text.as_ptr();
+    let event = if ty == SDL_EVENT_TEXT_EDITING {
+        event_packet!(edit: SDL_TextEditingEvent; r#type: ty, timestamp, windowID: id, text)
+    } else {
+        event_packet!(text: SDL_TextInputEvent; r#type: SDL_EVENT_TEXT_INPUT, timestamp, windowID: id, text)
+    };
+    deliver(&event);
 }
 
 /// Return text input while the SDL event's native text pointer remains valid.
@@ -1305,13 +1287,9 @@ pub struct Window {
 impl Window {
     /// Resolve an ID just returned by an SDL window constructor.
     fn lookup_created(id: SDL_WindowID) -> Result<NonNull<SDL_Window>, String> {
-        match sdl_native(SdlNativeAction::LookupWindow(id)) {
-            SdlNativeResult::Window(Some(window)) => Ok(window),
-            _ => Err(format!(
-                "SDL could not find the window it just created: {}",
-                error()
-            )),
-        }
+        sdl_native(SdlNativeAction::LookupWindow(id))
+            .window()
+            .ok_or_else(|| format!("SDL could not find the window it just created: {}", error()))
     }
 
     /// Copy only a known numeric SDL window property; never expose a
@@ -1464,7 +1442,7 @@ impl Window {
                 }
                 WindowCommand::RaiseIfCurrent { keyboard } => {
                     let window = SDL_GetWindowFromID(self.id);
-                    if !window.is_null() && window == native {
+                    if window == native {
                         #[cfg(target_os = "macos")]
                         if crate::native::macos::overink_macos_raise_overlay(self.id.0, keyboard) {
                             return Ok(());
@@ -1616,10 +1594,7 @@ impl Window {
                     }
                     let id = SDL_WindowID(id);
                     let raw = Self::lookup_created(id)?;
-                    // SDL infers the flag from Cocoa's nonactivating panel style.
-                    let native = raw.as_ptr();
-                    SDL_SetWindowBordered(native, false);
-                    SDL_SetWindowTitle(native, title.as_ptr());
+                    SDL_SetWindowTitle(raw.as_ptr(), title.as_ptr());
                     return Ok(Self {
                         raw,
                         id,
@@ -2211,9 +2186,7 @@ impl OwnedProperties {
     fn new() -> Result<Self, String> {
         // No caller can construct a property ID except the SDL lifecycle
         // boundary. The unique owner frees it through Drop.
-        let id = sdl_native(SdlNativeAction::CreateProperties)
-            .properties()
-            .ok_or_else(error)?;
+        let id = sdl_native(SdlNativeAction::CreateProperties).properties();
         if id.0 == 0 {
             return Err(error());
         }
@@ -2254,14 +2227,6 @@ impl OwnedTexture {
             check(SDL_SetTextureScaleMode(raw, scale))?;
             Ok(texture)
         }
-    }
-
-    fn as_non_null(&self) -> NonNull<SDL_Texture> {
-        self.0
-    }
-
-    fn set_blend(&self, blend: SDL_BlendMode) -> Result<(), String> {
-        check(sdl_native(SdlNativeAction::TextureBlend(self, blend)).succeeded())
     }
 }
 
@@ -2345,10 +2310,6 @@ impl InkTexture {
         // Both native modulation calls use only the live texture and copied
         // scalar values. A failed color update never performs the alpha update.
         check(sdl_native(SdlNativeAction::TextureModulation(&self.raw, rgb, alpha)).succeeded())
-    }
-
-    pub(crate) fn set_blend(&self, blend: SDL_BlendMode) -> Result<(), String> {
-        self.raw.set_blend(blend)
     }
 
     pub fn draw(
@@ -2613,6 +2574,22 @@ impl<F: FnOnce()> Drop for RestoreOnDrop<F> {
     }
 }
 
+/// Restore SDL state after a successful, failed, or unwinding draw.
+fn restore_after(
+    draw: impl FnOnce() -> Result<(), String>,
+    restore: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut guard = RestoreOnDrop::new(|| {
+        let _ = restore();
+    });
+    let result = draw();
+    let restored = restore();
+    if restored.is_ok() {
+        guard.disarm();
+    }
+    result.and(restored)
+}
+
 /// One of the only legal sources for a geometry texture. The native pointer
 /// cannot outlive the borrowed Rust texture.
 #[derive(Clone, Copy)]
@@ -2703,12 +2680,9 @@ impl Renderer {
                 RenderCommand::DrawBlend(blend) => check(SDL_SetRenderDrawBlendMode(native, blend)),
                 RenderCommand::ReplaceRects(rects, [r, g, b, a]) => {
                     check(SDL_SetRenderDrawColorFloat(native, r, g, b, a))?;
-                    check(SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_NONE))?;
-                    let draw = rects
+                    rects
                         .iter()
-                        .try_for_each(|rect| check(SDL_RenderFillRect(native, rect)));
-                    let restore = check(SDL_SetRenderDrawBlendMode(native, SDL_BLENDMODE_BLEND));
-                    draw.and(restore)
+                        .try_for_each(|rect| check(SDL_RenderFillRect(native, rect)))
                 }
                 RenderCommand::Clip(clip) => check(SDL_SetRenderClipRect(
                     native,
@@ -2728,7 +2702,7 @@ impl Renderer {
                 }
                 RenderCommand::SetTarget(target) => {
                     let raw = match target {
-                        RenderTarget::Ink(texture) => texture.raw.as_non_null().as_ptr(),
+                        RenderTarget::Ink(texture) => texture.raw.0.as_ptr(),
                         RenderTarget::Previous(previous) => {
                             previous.map_or(ptr::null_mut(), NonNull::as_ptr)
                         }
@@ -2762,12 +2736,10 @@ impl Renderer {
     /// Release this renderer once, including when macOS recreates the Metal
     /// output. Drop uses the same path to avoid accidental double-destruction.
     fn destroy_native(&mut self) {
-        let Some(raw) = self.raw.take() else {
-            return;
-        };
-        // Taking this handle preserves single ownership and prevents a
-        // second release during renderer or Metal output recreation.
-        let _ = sdl_native(SdlNativeAction::DestroyRenderer(raw));
+        // Take ownership once, including during Metal output recreation.
+        if let Some(raw) = self.raw.take() {
+            let _ = sdl_native(SdlNativeAction::DestroyRenderer(raw));
+        }
     }
 
     pub fn new(window: &Window, force_sdr: bool) -> Result<Self, String> {
@@ -2793,8 +2765,7 @@ impl Renderer {
                 SDL_PROP_RENDERER_CREATE_WINDOW_POINTER,
                 window.raw.as_ptr().cast(),
             ) {
-                let message = error();
-                return Err(message);
+                return Err(error());
             }
             let mut raw = None;
             // Windows uses D3D11's legacy blit swap chain for transparent
@@ -2945,16 +2916,13 @@ impl Renderer {
         // Draw and panic-safe restoration now happen entirely in safe Rust.
         let mut previous = None;
         self.run_command(RenderCommand::ReadTarget(&mut previous))?;
-        let mut unwind_restore = RestoreOnDrop::new(|| {
-            let _ = self.run_command(RenderCommand::SetTarget(RenderTarget::Previous(previous)));
-        });
-        self.run_command(RenderCommand::SetTarget(RenderTarget::Ink(target)))?;
-        let result = draw();
-        let restore = self.run_command(RenderCommand::SetTarget(RenderTarget::Previous(previous)));
-        if restore.is_ok() {
-            unwind_restore.disarm();
-        }
-        result.and(restore)
+        restore_after(
+            || {
+                self.run_command(RenderCommand::SetTarget(RenderTarget::Ink(target)))?;
+                draw()
+            },
+            || self.run_command(RenderCommand::SetTarget(RenderTarget::Previous(previous))),
+        )
     }
     /// Query the renderer's SDR reference white, keeping SDL properties internal.
     pub fn sdr_white_point(&self) -> f32 {
@@ -2976,7 +2944,9 @@ impl Renderer {
         if rects.is_empty() {
             return Ok(());
         }
-        self.run_command(RenderCommand::ReplaceRects(rects, color))
+        self.with_opaque_geometry(true, || {
+            self.run_command(RenderCommand::ReplaceRects(rects, color))
+        })
     }
 
     pub fn set_render_scale(&self, scale: [f32; 2]) -> Result<(), String> {
@@ -3007,18 +2977,15 @@ impl Renderer {
             let clip_result = clip.map_or(Ok(()), |rect| self.try_set_clip_rect(Some(rect)));
             clip_result.and(self.set_render_scale(previous))
         };
-        let mut unwind_restore = RestoreOnDrop::new(|| {
-            let _ = restore();
-        });
-        if let Some(&rect) = clip {
-            self.try_set_clip_rect(Some(&pixel_clip_rect(rect, previous)))?;
-        }
-        let result = draw();
-        let restored = restore();
-        if restored.is_ok() {
-            unwind_restore.disarm();
-        }
-        result.and(restored)
+        restore_after(
+            || {
+                if let Some(&rect) = clip {
+                    self.try_set_clip_rect(Some(&pixel_clip_rect(rect, previous)))?;
+                }
+                draw()
+            },
+            restore,
+        )
     }
 
     /// Set a clip region and return failures (unlike the UI's best-effort clip).
@@ -3067,15 +3034,9 @@ impl Renderer {
             return draw();
         }
         self.run_command(RenderCommand::SetColorScale(target))?;
-        let mut unwind_restore = RestoreOnDrop::new(|| {
-            let _ = self.run_command(RenderCommand::SetColorScale(previous));
-        });
-        let result = draw();
-        let restore = self.run_command(RenderCommand::SetColorScale(previous));
-        if restore.is_ok() {
-            unwind_restore.disarm();
-        }
-        result.and(restore)
+        restore_after(draw, || {
+            self.run_command(RenderCommand::SetColorScale(previous))
+        })
     }
 
     pub fn flush(&self) -> Result<(), String> {
@@ -3108,16 +3069,19 @@ impl Renderer {
             index_count,
         ))
     }
-    /// Solid software geometry whose vertices all have full opacity.
-    pub(crate) fn geometry_opaque(
+    /// Submit opaque geometry without switching blend state for each batch or strip.
+    pub(crate) fn with_opaque_geometry(
         &self,
-        vertices: &[SDL_Vertex],
-        indices: &[u32],
+        opaque: bool,
+        draw: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
+        if !opaque {
+            return draw();
+        }
         self.run_command(RenderCommand::DrawBlend(SDL_BLENDMODE_NONE))?;
-        let result = self.geometry(GeometryTexture::Solid, vertices, indices);
-        let restore = self.run_command(RenderCommand::DrawBlend(SDL_BLENDMODE_BLEND));
-        result.and(restore)
+        restore_after(draw, || {
+            self.run_command(RenderCommand::DrawBlend(SDL_BLENDMODE_BLEND))
+        })
     }
 
     pub fn present(&self) -> Result<(), String> {
@@ -3212,11 +3176,14 @@ impl TestSurface {
 
 #[cfg(test)]
 impl TestRenderer {
-    fn readback(&self) -> Result<sdl3::surface::Surface<'static>, String> {
+    fn readback(
+        &self,
+        region: Option<sdl3::rect::Rect>,
+    ) -> Result<sdl3::surface::Surface<'static>, String> {
         use sdl3::pixels::PixelFormat;
         let surface = self
             .canvas
-            .read_pixels(None)
+            .read_pixels(region)
             .map_err(|error| error.to_string())?;
         if surface.pixel_format_enum() == PixelFormat::RGBA32 {
             Ok(surface)
@@ -3228,25 +3195,23 @@ impl TestRenderer {
     }
 
     pub fn pixel(&self, x: i32, y: i32) -> Result<[u8; 4], String> {
-        let surface = self.readback()?;
-        let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
-            return Err("Pixel is outside the test surface".into());
-        };
-        let (width, height) = surface.size();
-        if x >= width || y >= height {
+        let (width, height) = self.canvas.surface().size();
+        if x < 0 || y < 0 || x as u32 >= width || y as u32 >= height {
             return Err("Pixel is outside the test surface".into());
         }
-        let offset = y as usize * surface.pitch() as usize + x as usize * 4;
+        // Read only the requested pixel: a whole 16K readback adds another
+        // 506 MiB and would contaminate the profiling process's peak RSS.
+        let surface = self.readback(Some(sdl3::rect::Rect::new(x, y, 1, 1)))?;
         surface.with_lock(|pixels| {
             pixels
-                .get(offset..offset + 4)
-                .and_then(|pixel| pixel.try_into().ok())
+                .first_chunk::<4>()
+                .copied()
                 .ok_or_else(|| "Incomplete SDL pixel readback".into())
         })
     }
 
     pub fn pixels(&self) -> Result<Vec<[u8; 4]>, String> {
-        let surface = self.readback()?;
+        let surface = self.readback(None)?;
         let (width, height) = surface.size();
         let pitch = surface.pitch() as usize;
         let row_bytes = width as usize * 4;

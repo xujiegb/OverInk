@@ -898,14 +898,9 @@ mod tests {
     fn adjacent_mouse_motion_coalesces_without_crossing_clicks() {
         let mut gui = Gui::new();
         let id = SDL_WindowID(1);
-        let motion = |x| SDL_Event {
-            motion: SDL_MouseMotionEvent {
-                r#type: SDL_EVENT_MOUSE_MOTION,
-                windowID: id,
-                x,
-                y: 40.,
-                ..Default::default()
-            },
+        let motion = |x| {
+            event_packet!(motion: SDL_MouseMotionEvent; r#type: SDL_EVENT_MOUSE_MOTION,
+                windowID: id, x, y: 40.)
         };
         for x in [10., 20., 30.] {
             gui.event(&motion(x), id, [800., 600.]);
@@ -915,17 +910,8 @@ mod tests {
             [Event::PointerMoved(pos)] if *pos == egui::pos2(30., 40.)
         ));
         gui.event(
-            &SDL_Event {
-                button: SDL_MouseButtonEvent {
-                    r#type: SDL_EVENT_MOUSE_BUTTON_DOWN,
-                    windowID: id,
-                    button: SDL_BUTTON_LEFT as u8,
-                    x: 30.,
-                    y: 40.,
-                    down: true,
-                    ..Default::default()
-                },
-            },
+            &event_packet!(button: SDL_MouseButtonEvent; r#type: SDL_EVENT_MOUSE_BUTTON_DOWN,
+                windowID: id, button: SDL_BUTTON_LEFT as u8, x: 30., y: 40., down: true),
             id,
             [800., 600.],
         );
@@ -949,16 +935,8 @@ mod tests {
             (SDL_MOUSEWHEEL_NORMAL, egui::vec2(1.25, -2.5)),
             (SDL_MOUSEWHEEL_FLIPPED, egui::vec2(-3.5, 2.25)),
         ] {
-            let wheel = SDL_Event {
-                wheel: SDL_MouseWheelEvent {
-                    r#type: SDL_EVENT_MOUSE_WHEEL,
-                    windowID: window,
-                    x: expected.x,
-                    y: expected.y,
-                    direction,
-                    ..Default::default()
-                },
-            };
+            let wheel = event_packet!(wheel: SDL_MouseWheelEvent; r#type: SDL_EVENT_MOUSE_WHEEL,
+                windowID: window, x: expected.x, y: expected.y, direction);
             gui.event(&wheel, window, [800., 600.]);
             assert!(
                 matches!(gui.raw.events.as_slice(), [Event::MouseWheel { delta, .. }] if *delta == expected),
@@ -970,17 +948,8 @@ mod tests {
 
     fn finger(gui: &mut Gui, ty: SDL_EventType, id: u64, x: f32, y: f32) {
         gui.event(
-            &SDL_Event {
-                tfinger: SDL_TouchFingerEvent {
-                    r#type: ty,
-                    windowID: SDL_WindowID(1),
-                    touchID: SDL_TouchID(2),
-                    fingerID: SDL_FingerID(id),
-                    x,
-                    y,
-                    ..Default::default()
-                },
-            },
+            &event_packet!(tfinger: SDL_TouchFingerEvent; r#type: ty, windowID: SDL_WindowID(1),
+                touchID: SDL_TouchID(2), fingerID: SDL_FingerID(id), x, y),
             SDL_WindowID(1),
             [800., 600.],
         );
@@ -991,15 +960,8 @@ mod tests {
         finger(&mut gui, SDL_EVENT_FINGER_DOWN, 1, 0.1, 0.2);
         finger(&mut gui, SDL_EVENT_FINGER_MOTION, 1, 0.2, 0.2);
         gui.event(
-            &SDL_Event {
-                motion: SDL_MouseMotionEvent {
-                    r#type: SDL_EVENT_MOUSE_MOTION,
-                    windowID: SDL_WindowID(1),
-                    x: 400.,
-                    y: 150.,
-                    ..Default::default()
-                },
-            },
+            &event_packet!(motion: SDL_MouseMotionEvent; r#type: SDL_EVENT_MOUSE_MOTION,
+                windowID: SDL_WindowID(1), x: 400., y: 150.),
             SDL_WindowID(1),
             [800., 600.],
         );
@@ -1095,17 +1057,9 @@ mod tests {
         let mut gui = Gui::new();
         finger(&mut gui, SDL_EVENT_FINGER_DOWN, 7, 0.25, 0.5);
         gui.raw.events.clear();
-        let event = SDL_Event {
-            tfinger: SDL_TouchFingerEvent {
-                r#type: SDL_EVENT_FINGER_UP,
-                windowID: SDL_WindowID(2),
-                touchID: SDL_TouchID(2),
-                fingerID: SDL_FingerID(7),
-                x: 0.9,
-                y: 0.9,
-                ..Default::default()
-            },
-        };
+        let event = event_packet!(tfinger: SDL_TouchFingerEvent; r#type: SDL_EVENT_FINGER_UP,
+            windowID: SDL_WindowID(2), touchID: SDL_TouchID(2), fingerID: SDL_FingerID(7), x: 0.9,
+            y: 0.9);
         gui.event(&event, SDL_WindowID(1), [800., 600.]);
         assert!(gui.touch_primary.is_none() && gui.touch_positions.is_empty());
         assert!(
@@ -1116,16 +1070,9 @@ mod tests {
     fn invalid_pen_release_cancels_the_ui_press_without_using_its_position() {
         let mut gui = Gui::new();
         let window = SDL_WindowID(1);
-        let packet = |ty, x| SDL_Event {
-            ptouch: SDL_PenTouchEvent {
-                r#type: ty,
-                windowID: window,
-                which: SDL_PenID(4),
-                x,
-                y: 100.,
-                down: ty == SDL_EVENT_PEN_DOWN,
-                ..Default::default()
-            },
+        let packet = |ty, x| {
+            event_packet!(ptouch: SDL_PenTouchEvent; r#type: ty, windowID: window,
+                which: SDL_PenID(4), x, y: 100., down: ty == SDL_EVENT_PEN_DOWN)
         };
         gui.event(&packet(SDL_EVENT_PEN_DOWN, 100.), window, [800., 600.]);
         gui.raw.events.clear();

@@ -104,154 +104,37 @@ const SPACE: Cell = Cell::wide(Key::Space, 4.5);
 const LEFT: Cell = Cell::wide(Key::Left, 1.);
 const RIGHT: Cell = Cell::wide(Key::Right, 1.);
 
-const LETTER_ROW_0: [Cell; 12] = [
-    Cell::text("1"),
-    Cell::text("2"),
-    Cell::text("3"),
-    Cell::text("4"),
-    Cell::text("5"),
-    Cell::text("6"),
-    Cell::text("7"),
-    Cell::text("8"),
-    Cell::text("9"),
-    Cell::text("0"),
-    Cell::text("-"),
-    Cell::text("="),
-];
-const LETTER_ROW_1: [Cell; 11] = [
-    Cell::text("q"),
-    Cell::text("w"),
-    Cell::text("e"),
-    Cell::text("r"),
-    Cell::text("t"),
-    Cell::text("y"),
-    Cell::text("u"),
-    Cell::text("i"),
-    Cell::text("o"),
-    Cell::text("p"),
-    DELETE,
-];
-const LETTER_ROW_2: [Cell; 10] = [
-    Cell::text("a"),
-    Cell::text("s"),
-    Cell::text("d"),
-    Cell::text("f"),
-    Cell::text("g"),
-    Cell::text("h"),
-    Cell::text("j"),
-    Cell::text("k"),
-    Cell::text("l"),
-    ENTER,
-];
-const LETTER_ROW_3: [Cell; 11] = [
-    SHIFT,
-    Cell::text("z"),
-    Cell::text("x"),
-    Cell::text("c"),
-    Cell::text("v"),
-    Cell::text("b"),
-    Cell::text("n"),
-    Cell::text("m"),
-    Cell::text(","),
-    Cell::text("."),
-    SHIFT,
-];
-const LETTER_ROW_4: [Cell; 5] = [SYMBOLS, EMOJI, SPACE, INPUT, HIDE];
+const SMALL_SPACE: Cell = Cell::wide(Key::Space, 3.);
+macro_rules! row {
+    ($($key:tt),* $(,)?) => { [$(row!(@cell $key)),*] };
+    (@cell $key:literal) => { Cell::text($key) };
+    (@cell $key:ident) => { $key };
+}
 
-const NUM_ROW_1: [Cell; 11] = [
-    Cell::text("1"),
-    Cell::text("2"),
-    Cell::text("3"),
-    Cell::text("4"),
-    Cell::text("5"),
-    Cell::text("6"),
-    Cell::text("7"),
-    Cell::text("8"),
-    Cell::text("9"),
-    Cell::text("0"),
-    DELETE,
-];
-const NUM_ROW_2: [Cell; 10] = [
-    Cell::text("@"),
-    Cell::text("#"),
-    Cell::text("$"),
-    Cell::text("%"),
-    Cell::text("&"),
-    Cell::text("-"),
-    Cell::text("+"),
-    Cell::text("("),
-    Cell::text(")"),
-    ENTER,
-];
-const NUM_ROW_3: [Cell; 9] = [
-    EXTRA,
-    Cell::text("*"),
-    Cell::text("\""),
-    Cell::text("'"),
-    Cell::text(":"),
-    Cell::text(";"),
-    Cell::text("!"),
-    Cell::text("?"),
-    EXTRA,
-];
-const NUM_ROW_4: [Cell; 9] = [
-    LETTERS,
-    Cell::text("_"),
-    Cell::text("/"),
-    Cell::wide(Key::Space, 3.),
-    Cell::text(","),
-    Cell::text("."),
-    EMOJI,
-    INPUT,
-    HIDE,
-];
+const LETTER_ROW_0: [Cell; 12] = row!["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="];
+const LETTER_ROW_1: [Cell; 11] = row!["q", "w", "e", "r", "t", "y", "u", "i", "o", "p", DELETE];
+const LETTER_ROW_2: [Cell; 10] = row!["a", "s", "d", "f", "g", "h", "j", "k", "l", ENTER];
+const LETTER_ROW_3: [Cell; 11] = row![SHIFT, "z", "x", "c", "v", "b", "n", "m", ",", ".", SHIFT];
+const LETTER_ROW_4: [Cell; 5] = row![SYMBOLS, EMOJI, SPACE, INPUT, HIDE];
 
-const EXTRA_ROW_1: [Cell; 11] = [
-    Cell::text("~"),
-    Cell::text("`"),
-    Cell::text("|"),
-    Cell::text("·"),
-    Cell::text("√"),
-    Cell::text("π"),
-    Cell::text("÷"),
-    Cell::text("×"),
-    Cell::text("¶"),
-    Cell::text("Δ"),
-    DELETE,
-];
-const EXTRA_ROW_2: [Cell; 10] = [
-    Cell::text("£"),
-    Cell::text("¢"),
-    Cell::text("€"),
-    Cell::text("¥"),
-    Cell::text("^"),
-    Cell::text("°"),
-    Cell::text("="),
-    Cell::text("{"),
-    Cell::text("}"),
-    ENTER,
-];
-const EXTRA_ROW_3: [Cell; 9] = [
-    SYMBOLS,
-    Cell::text("\\"),
-    Cell::text("©"),
-    Cell::text("®"),
-    Cell::text("™"),
-    Cell::text("℅"),
-    Cell::text("["),
-    Cell::text("]"),
-    SYMBOLS,
-];
-const EXTRA_ROW_4: [Cell; 9] = [
+const NUM_ROW_1: [Cell; 11] = row!["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", DELETE];
+const NUM_ROW_2: [Cell; 10] = row!["@", "#", "$", "%", "&", "-", "+", "(", ")", ENTER];
+const NUM_ROW_3: [Cell; 9] = row![EXTRA, "*", "\"", "'", ":", ";", "!", "?", EXTRA];
+const NUM_ROW_4: [Cell; 9] = row![LETTERS, "_", "/", SMALL_SPACE, ",", ".", EMOJI, INPUT, HIDE];
+
+const EXTRA_ROW_1: [Cell; 11] = row!["~", "`", "|", "·", "√", "π", "÷", "×", "¶", "Δ", DELETE];
+const EXTRA_ROW_2: [Cell; 10] = row!["£", "¢", "€", "¥", "^", "°", "=", "{", "}", ENTER];
+const EXTRA_ROW_3: [Cell; 9] = row![SYMBOLS, "\\", "©", "®", "™", "℅", "[", "]", SYMBOLS];
+const EXTRA_ROW_4: [Cell; 9] = row![
     LETTERS,
     LEFT,
     RIGHT,
-    Cell::wide(Key::Space, 3.),
-    Cell::text(","),
-    Cell::text("."),
+    SMALL_SPACE,
+    ",",
+    ".",
     EMOJI,
     INPUT,
-    HIDE,
+    HIDE
 ];
 
 // Unicode 18 fully-qualified Emoji list lives in emoji_data.rs. Its nine

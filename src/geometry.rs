@@ -286,8 +286,10 @@ impl Mesh {
         ribbon(self, samples, range, stroke, aa);
         if vertex_grain && stroke.tool == Tool::Pencil {
             for vertex in &mut self.vertices {
-                vertex.coverage *=
-                    paper_density(vertex.xy[0].floor() as i32, vertex.xy[1].floor() as i32);
+                if vertex.coverage != 0. {
+                    vertex.coverage *=
+                        paper_density(vertex.xy[0].floor() as i32, vertex.xy[1].floor() as i32);
+                }
             }
         }
         if end && let Some(points) = stroke.arrow_head() {
@@ -328,17 +330,14 @@ mod tests {
     #[test]
     fn batching_ribbons_preserves_the_join_and_emits_caps_once() {
         let stroke = Stroke {
-            tool: Tool::Pen,
-            color: InkColor::default(),
             width: 8.,
-            opacity: 0.5,
-            pressure_curve: 1.,
             pressure_enabled: true,
             points: vec![
                 Point::new(0., 0., 0.3, [0.; 2]),
                 Point::new(40., 40., 0.7, [0.; 2]),
                 Point::new(80., 20., 1., [0.; 2]),
             ],
+            ..Stroke::default()
         };
         let mut a = Mesh::default();
         let mut b = Mesh::default();
@@ -357,13 +356,9 @@ mod tests {
     #[test]
     fn degenerate_and_pressure_meshes_are_finite() {
         let mut s = Stroke {
-            tool: Tool::Pen,
-            color: InkColor::default(),
-            width: 10.,
             opacity: 0.3,
-            pressure_curve: 1.,
             pressure_enabled: true,
-            points: vec![],
+            ..Stroke::default()
         };
         for p in [
             Point::new(0., 0., 0., [0.; 2]),
@@ -385,16 +380,15 @@ mod tests {
     fn overlapping_pencil_samples_keep_pressure_and_tilt() {
         let stroke = Stroke {
             tool: Tool::Pencil,
-            color: InkColor::default(),
             width: 8.,
             opacity: 0.68,
-            pressure_curve: 1.,
             pressure_enabled: true,
             points: vec![
                 Point::new(10., 10., 0.02, [0.; 2]),
                 Point::new(10., 10., 0.8, [0.; 2]),
                 Point::new(10., 10., 0.3, [70., 0.]),
             ],
+            ..Stroke::default()
         };
         let mut samples = Vec::new();
         for vertex_grain in [false, true] {

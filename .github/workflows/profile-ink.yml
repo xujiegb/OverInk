@@ -86,14 +86,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p profile
-          /usr/bin/time -v -o profile/memory.txt "$OVERINK_PROFILE_BINARY" \
-            --exact app::ink::tests::profile_software_ink --ignored --nocapture \
-            | tee profile/timing.log
-          cat profile/memory.txt
-          /usr/bin/time -v -o profile/marker-memory.txt "$OVERINK_PROFILE_BINARY" \
-            --exact app::ink::tests::profile_software_marker --ignored --nocapture \
-            | tee profile/marker-timing.log
-          cat profile/marker-memory.txt
+          for size in 1080p 4k 8k 16k; do
+            export OVERINK_PROFILE_SIZE="$size"
+            for fixture in surface ink marker stress diagonal; do
+              /usr/bin/time -v -o "profile/$size-$fixture-memory.txt" "$OVERINK_PROFILE_BINARY" \
+                --exact "app::ink::tests::profile_software_$fixture" --ignored --nocapture \
+                | tee "profile/$size-$fixture-timing.log"
+              cat "profile/$size-$fixture-memory.txt"
+            done
+          done
+          unset OVERINK_PROFILE_SIZE
           /usr/bin/time -v -o profile/snapshot-memory.txt "$OVERINK_PROFILE_BINARY" \
             --exact background::tests::profile_snapshot_compaction --ignored --nocapture \
             | tee profile/snapshot-timing.log
@@ -102,9 +104,20 @@ jobs:
           import csv, html, pathlib
           folder = pathlib.Path("profile")
           header = ["width", "height", "scenario", "frames", "mean_ms", "max_ms", "first_ms"]
-          rows = [line.split("PROFILE,", 1)[1].split(",") for name in ("timing.log", "marker-timing.log") for line in (folder / name).read_text().splitlines() if "PROFILE," in line]
-          if len(rows) != 16:
+          sizes = ("1080p", "4k", "8k", "16k")
+          rows = [line.split("PROFILE,", 1)[1].split(",") for size in sizes for fixture in ("ink", "marker", "stress", "diagonal") for line in (folder / f"{size}-{fixture}-timing.log").read_text().splitlines() if "PROFILE," in line]
+          if len(rows) != 60:
               raise SystemExit("Missing profile results")
+          with (folder / "memory-summary.csv").open("w") as f:
+              writer = csv.writer(f)
+              writer.writerow(["resolution", "fixture", "peak_rss_kib", "surface_baseline_rss_kib", "delta_kib"])
+              def peak(size, fixture):
+                  return int(next(line.rsplit(":", 1)[1] for line in (folder / f"{size}-{fixture}-memory.txt").read_text().splitlines() if "Maximum resident set size" in line))
+              for size in sizes:
+                  baseline = peak(size, "surface")
+                  for fixture in ("surface", "ink", "marker", "stress", "diagonal"):
+                      rss = peak(size, fixture)
+                      writer.writerow([size, fixture, rss, baseline, rss - baseline])
           with (folder / "frame-times.csv").open("w") as f:
               csv.writer(f).writerows([header, *rows])
           # Exact measurements are included in the colored cells and CSV.
@@ -133,14 +146,16 @@ jobs:
 
           ticks = os.sysconf("SC_CLK_TCK")
           page = os.sysconf("SC_PAGE_SIZE") // 1024
-          for name, test in [
-              ("ink", "app::ink::tests::profile_software_ink"),
-              ("snapshot", "background::tests::profile_snapshot_compaction"),
+          for name, test, size in [
+              ("ink", "app::ink::tests::profile_software_ink", ""),
+              ("8k", "app::ink::tests::profile_software_stress", "8k"),
+              ("16k", "app::ink::tests::profile_software_stress", "16k"),
+              ("snapshot", "background::tests::profile_snapshot_compaction", ""),
           ]:
               process = subprocess.Popen([
                   os.environ["OVERINK_PROFILE_BINARY"], "--exact", test,
                   "--ignored", "--nocapture",
-              ], stdout=subprocess.DEVNULL)
+              ], stdout=subprocess.DEVNULL, env={**os.environ, "OVERINK_PROFILE_SIZE": size})
               stat = pathlib.Path(f"/proc/{process.pid}/stat")
               def sample():
                   fields = stat.read_text().rsplit(")", 1)[1].split()
@@ -199,6 +214,14 @@ jobs:
           git -C "$RUNNER_TEMP/FlameGraph" checkout 41fee1f99f9276008b7cd112fca19dc3ea84ac32
           perl "$RUNNER_TEMP/FlameGraph/stackcollapse-perf.pl" "$RUNNER_TEMP/overink-stacks.txt" > profile/stacks.folded
           perl "$RUNNER_TEMP/FlameGraph/flamegraph.pl" --countname ns profile/stacks.folded > profile/flamegraph.svg
+          for size in 8k 16k; do
+            OVERINK_PROFILE_SIZE="$size" "$perf_bin" record -e cpu-clock:u -F 99 --call-graph fp -o "profile/$size-perf.data" -- \
+              "$OVERINK_PROFILE_BINARY" --exact app::ink::tests::profile_software_stress --ignored --nocapture
+            "$perf_bin" report --stdio --no-children -i "profile/$size-perf.data" > "profile/$size-cpu-hotspots.txt"
+            "$perf_bin" script --no-inline -i "profile/$size-perf.data" > "$RUNNER_TEMP/overink-$size-stacks.txt"
+            perl "$RUNNER_TEMP/FlameGraph/stackcollapse-perf.pl" "$RUNNER_TEMP/overink-$size-stacks.txt" > "profile/$size-stacks.folded"
+            perl "$RUNNER_TEMP/FlameGraph/flamegraph.pl" --countname ns "profile/$size-stacks.folded" > "profile/$size-flamegraph.svg"
+          done
       - name: Upload measured profiles
         if: always()
         uses: actions/upload-artifact@v7

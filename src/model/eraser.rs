@@ -868,20 +868,18 @@ fn band(offset: f64, delta: f64, low: f64, high: f64) -> Option<[f64; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::InkColor;
 
     fn pencil() -> Stroke {
         Stroke {
             tool: Tool::Pencil,
-            color: InkColor::default(),
             width: 4.,
             opacity: 0.68,
-            pressure_curve: 1.,
             pressure_enabled: true,
             points: vec![
                 Point::new(0., 0., 0.2, [0.; 2]),
                 Point::new(100., 0., 0.8, [60., 0.]),
             ],
+            ..Stroke::default()
         }
     }
 
