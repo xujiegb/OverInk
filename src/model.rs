@@ -225,6 +225,20 @@ pub struct Stroke {
     pub pressure_enabled: bool,
     pub points: Vec<Point>,
 }
+#[cfg(test)]
+impl Default for Stroke {
+    fn default() -> Self {
+        Self {
+            tool: Tool::Pen,
+            color: InkColor::default(),
+            width: 10.,
+            opacity: 0.5,
+            pressure_curve: 1.,
+            pressure_enabled: false,
+            points: Vec::new(),
+        }
+    }
+}
 impl Stroke {
     pub const OUTLINE_POINTS: usize = 97;
 
@@ -968,16 +982,14 @@ mod tests {
     use super::*;
     fn stroke() -> Stroke {
         Stroke {
-            tool: Tool::Pen,
-            color: InkColor::default(),
             width: 5.,
             opacity: 1.,
-            pressure_curve: 1.,
             pressure_enabled: true,
             points: vec![
                 Point::new(0., 0., 0., [0.; 2]),
                 Point::new(100., 0., 1., [0.; 2]),
             ],
+            ..Stroke::default()
         }
     }
 

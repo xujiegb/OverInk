@@ -2111,11 +2111,9 @@ mod tests {
 
     fn profiled_pen_strokes(scale: f32) -> impl Iterator<Item = Stroke> {
         (0..24).map(move |row| Stroke {
-            tool: Tool::Pen,
             color: InkColor::from_rgb8([80, 160, 240]),
             width: 4. * scale,
             opacity: 0.8,
-            pressure_curve: 1.,
             pressure_enabled: true,
             points: (0..512)
                 .map(|i| {
@@ -2127,6 +2125,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            ..Stroke::default()
         })
     }
 
@@ -2138,6 +2137,35 @@ mod tests {
             Ok("16k") => &[[15360, 8640]],
             _ => &[[1920, 1080], [3840, 2160]],
         }
+    }
+
+    fn profile_frames(
+        [width, height]: [i32; 2],
+        scenario: &str,
+        frames: u32,
+        mut draw: impl FnMut(u32) -> TestResult,
+    ) -> TestResult {
+        let mut total = Duration::ZERO;
+        let mut max = Duration::ZERO;
+        let mut first = Duration::ZERO;
+        for i in 0..frames + 2 {
+            let start = Instant::now();
+            draw(i)?;
+            let elapsed = start.elapsed();
+            if i == 0 {
+                first = elapsed;
+            } else if i >= 2 {
+                total += elapsed;
+                max = max.max(elapsed);
+            }
+        }
+        println!(
+            "PROFILE,{width},{height},{scenario},{frames},{:.3},{:.3},{:.3}",
+            total.as_secs_f64() * 1000. / f64::from(frames),
+            max.as_secs_f64() * 1000.,
+            first.as_secs_f64() * 1000.,
+        );
+        Ok(())
     }
 
     // Opt-in CPU profiling fixture. Compare direct and indexed replay with
@@ -2190,12 +2218,7 @@ mod tests {
                     ..canvas.frame()
                 };
                 let mut ink = Ink::default();
-                let mut total = Duration::ZERO;
-                let mut slowest = Duration::ZERO;
-                let mut first_frame = Duration::ZERO;
-                // Warm the index and the committed texture.
-                for i in 0..frames + 2 {
-                    let started = Instant::now();
+                profile_frames([width, height], scenario, frames, |i| {
                     canvas.renderer.clear(background)?;
                     ink.painter.queued = 0;
                     match scenario {
@@ -2215,27 +2238,16 @@ mod tests {
                         )?,
                     }
                     canvas.renderer.present()?;
-                    let elapsed = started.elapsed();
-                    if i == 0 {
-                        first_frame = elapsed;
-                    }
-                    // Exclude the two resource and index warmup frames.
-                    if i >= 2 {
-                        total += elapsed;
-                        slowest = slowest.max(elapsed);
-                    } else if width < 7680
+
+                    if i < 2
+                        && width < 7680
                         && matches!(scenario, "cached" | "ordinary_blend" | "ordinary")
                         && ink.layer.is_none()
                     {
                         return Err("The software renderer did not create the ink cache".into());
                     }
-                }
-                println!(
-                    "PROFILE,{width},{height},{scenario},{frames},{:.3},{:.3},{:.3}",
-                    total.as_secs_f64() * 1000. / f64::from(frames),
-                    slowest.as_secs_f64() * 1000.,
-                    first_frame.as_secs_f64() * 1000.,
-                );
+                    Ok(())
+                })?;
                 assert!(ink.cached_bytes() <= frame.texture_budget);
                 println!(
                     "INK_BYTES,{width},{height},{scenario},{}",
@@ -2265,17 +2277,13 @@ mod tests {
             let canvas = TestCanvas::new([width, height])?;
             let frame = canvas.frame();
             let stroke = Stroke {
-                tool: Tool::Pen,
-                color: InkColor::default(),
                 width: 18.,
-                opacity: 0.5,
-                pressure_curve: 1.,
-                pressure_enabled: false,
                 points: [
                     Point::new(12.5, 12.5, 1., [0.; 2]),
                     Point::new(width as f32 - 12.5, height as f32 - 12.5, 1., [0.; 2]),
                 ]
                 .to_vec(),
+                ..Stroke::default()
             };
             let mesh = geometry::mesh(&stroke, frame.aa);
             let mut vertices = Vec::new();
@@ -2289,12 +2297,7 @@ mod tests {
                 false,
             );
             let reference = std::env::var_os("OVERINK_PROFILE_DIAGONAL_REFERENCE").is_some();
-            let frames = 4;
-            let mut total = Duration::ZERO;
-            let mut slowest = Duration::ZERO;
-            let mut first = Duration::ZERO;
-            for i in 0..frames + 2 {
-                let started = Instant::now();
+            profile_frames([width, height], "diagonal", 4, |_| {
                 canvas.renderer.clear([0.; 4])?;
                 if reference {
                     submit(frame.renderer, None, &vertices, &mesh.indices, &mut 0)?;
@@ -2302,21 +2305,9 @@ mod tests {
                     submit_ribbon(&frame, None, None, &vertices, &mesh.indices, &mut 0)?;
                 }
                 canvas.renderer.present()?;
-                let elapsed = started.elapsed();
-                if i == 0 {
-                    first = elapsed;
-                } else if i >= 2 {
-                    total += elapsed;
-                    slowest = slowest.max(elapsed);
-                }
-            }
+                Ok(())
+            })?;
             assert!(canvas.pixel(width / 2, height / 2)?[3] > 0);
-            println!(
-                "PROFILE,{width},{height},diagonal,{frames},{:.3},{:.3},{:.3}",
-                total.as_secs_f64() * 1000. / f64::from(frames),
-                slowest.as_secs_f64() * 1000.,
-                first.as_secs_f64() * 1000.
-            );
         }
         Ok(())
     }
@@ -2376,9 +2367,6 @@ mod tests {
                     tool: Tool::Pencil,
                     color: InkColor::from_rgb8([180, 80, 140]),
                     width: 16.,
-                    opacity: 0.5,
-                    pressure_curve: 1.,
-                    pressure_enabled: false,
                     points: (0..4096)
                         .map(|i| {
                             let x = 64. + (i % 256) as f32 * 29.;
@@ -2386,6 +2374,7 @@ mod tests {
                             Point::new(x * scale, y * scale, 1., [0.; 2])
                         })
                         .collect(),
+                    ..Stroke::default()
                 });
             }
             if scenario == "erase_repair" {
@@ -2393,11 +2382,7 @@ mod tests {
             } else if scenario == "clear" {
                 app.history.clear();
             }
-            let mut total = Duration::ZERO;
-            let mut slowest = Duration::ZERO;
-            let mut first = Duration::ZERO;
-            for i in 0..frames + 2 {
-                let started = Instant::now();
+            profile_frames([width, height], scenario, frames, |i| {
                 if scenario == "erase_repair" {
                     app.erase_sample(
                         1,
@@ -2425,14 +2410,6 @@ mod tests {
                     )?;
                 }
                 canvas.renderer.present()?;
-                let elapsed = started.elapsed();
-                if i == 0 {
-                    first = elapsed;
-                }
-                if i >= 2 {
-                    total += elapsed;
-                    slowest = slowest.max(elapsed);
-                }
                 assert!(ink.cached_bytes() <= frame.texture_budget);
                 if scenario == "sparse" {
                     assert!(ink.cached_bytes() > 0, "Sparse ink must fit the budget");
@@ -2445,13 +2422,8 @@ mod tests {
                     assert_eq!(ink.painter.vertices.capacity(), 0);
                     assert!(ink.live.batches.is_empty());
                 }
-            }
-            println!(
-                "PROFILE,{width},{height},{scenario},{frames},{:.3},{:.3},{:.3}",
-                total.as_secs_f64() * 1000. / f64::from(frames),
-                slowest.as_secs_f64() * 1000.,
-                first.as_secs_f64() * 1000.,
-            );
+                Ok(())
+            })?;
             println!(
                 "INK_BYTES,{width},{height},{scenario},{}",
                 ink.cached_bytes()
@@ -2475,11 +2447,7 @@ mod tests {
             stroke.opacity = 0.4;
             for scenario in ["marker_prepared", "marker_borrowed"] {
                 let mut painter = StrokePainter::default();
-                let mut total = Duration::ZERO;
-                let mut slowest = Duration::ZERO;
-                let mut first_frame = Duration::ZERO;
-                for i in 0..frames + 2 {
-                    let started = Instant::now();
+                profile_frames([width, height], scenario, frames, |_| {
                     canvas.renderer.clear([0.; 4])?;
                     painter.queued = 0;
                     if scenario == "marker_prepared" {
@@ -2488,21 +2456,8 @@ mod tests {
                         painter.distinct_path(&canvas.frame(), &stroke, None, 1., &[], None)?;
                     }
                     canvas.renderer.present()?;
-                    let elapsed = started.elapsed();
-                    if i == 0 {
-                        first_frame = elapsed;
-                    }
-                    if i >= 2 {
-                        total += elapsed;
-                        slowest = slowest.max(elapsed);
-                    }
-                }
-                println!(
-                    "PROFILE,{width},{height},{scenario},{frames},{:.3},{:.3},{:.3}",
-                    total.as_secs_f64() * 1000. / f64::from(frames),
-                    slowest.as_secs_f64() * 1000.,
-                    first_frame.as_secs_f64() * 1000.,
-                );
+                    Ok(())
+                })?;
             }
         }
         Ok(())
@@ -2512,12 +2467,8 @@ mod tests {
     fn opaque_mesh_matches_blended_software_geometry() -> TestResult {
         let canvas = TestCanvas::new([180, 144])?;
         let mut stroke = Stroke {
-            tool: Tool::Pen,
-            color: InkColor::default(),
             width: 11.,
             opacity: 1.,
-            pressure_curve: 1.,
-            pressure_enabled: false,
             points: [
                 [20.25, 30.75],
                 [90.75, 80.5],
@@ -2526,6 +2477,7 @@ mod tests {
             ]
             .map(|[x, y]| Point::new(x, y, 1., [0.; 2]))
             .to_vec(),
+            ..Stroke::default()
         };
         let mut vertices = Vec::new();
         for (opacity, aa) in [(1., 0.), (1., 0.8), (0.5, 0.8)] {
@@ -2558,12 +2510,7 @@ mod tests {
     fn large_software_triangles_match_unbanded_pixels_and_restore_clip() -> TestResult {
         let canvas = TestCanvas::new([320, 200])?;
         let stroke = Stroke {
-            tool: Tool::Pen,
-            color: InkColor::default(),
             width: 18.,
-            opacity: 0.5,
-            pressure_curve: 1.,
-            pressure_enabled: false,
             points: [
                 [-5.5, 10.25],
                 [310.75, 193.5],
@@ -2572,6 +2519,7 @@ mod tests {
             ]
             .map(|[x, y]| Point::new(x, y, 1., [0.; 2]))
             .to_vec(),
+            ..Stroke::default()
         };
         let mesh = geometry::mesh(&stroke, 0.8);
         let mut vertices = Vec::new();
@@ -2629,11 +2577,8 @@ mod tests {
         let canvas = TestCanvas::new([256, 192])?;
         let stroke = Stroke {
             tool: Tool::Marker,
-            color: InkColor::default(),
             width: 28.,
             opacity: 0.4,
-            pressure_curve: 1.,
-            pressure_enabled: false,
             points: [
                 [-10.25, 30.75],
                 [210.75, 170.5],
@@ -2644,6 +2589,7 @@ mod tests {
             ]
             .map(|[x, y]| Point::new(x, y, 1., [0.; 2]))
             .to_vec(),
+            ..Stroke::default()
         };
         let mut vertices = Vec::new();
         let mut mesh = geometry::mesh(&stroke, 0.8);
@@ -2664,13 +2610,11 @@ mod tests {
         let direct = TestCanvas::new([180, 144])?;
         let incremental = TestCanvas::new([180, 144])?;
         let mut stroke = Stroke {
-            tool: Tool::Pen,
-            color: InkColor::default(),
             width: 2.,
             opacity: 0.6,
-            pressure_curve: 1.,
             pressure_enabled: true,
             points: Vec::new(),
+            ..Stroke::default()
         };
         for index in 0..2300 {
             let x = (index % 150) as f32 + 12.;
@@ -2960,16 +2904,13 @@ mod tests {
         let mut app = app();
         app.history.append([7., 25.].into_iter().map(|y| {
             Stroke {
-                tool: Tool::Pen,
-                color: InkColor::default(),
                 width: 1.,
                 opacity: 1.,
-                pressure_curve: 1.,
-                pressure_enabled: false,
                 points: [16., 912.]
                     .into_iter()
                     .map(|x| Point::new(x, y, 1., [0.; 2]))
                     .collect(),
+                ..Stroke::default()
             }
         }));
         let full = SDL_Rect {
@@ -2992,16 +2933,13 @@ mod tests {
         let mut app = app();
         app.history.append((0..24).flat_map(|bucket| {
             [7., 25.].into_iter().map(move |offset| Stroke {
-                tool: Tool::Pen,
-                color: InkColor::default(),
                 width: 1.,
                 opacity: 1.,
-                pressure_curve: 1.,
-                pressure_enabled: false,
                 points: [16., 912.]
                     .into_iter()
                     .map(|x| Point::new(x, (bucket * 64) as f32 + offset, 1., [0.; 2]))
                     .collect(),
+                ..Stroke::default()
             })
         }));
         let full = SDL_Rect {
@@ -4065,15 +4003,12 @@ mod tests {
         let mut app = app();
         app.history.append([60., 190.].into_iter().map(|y| {
             Stroke {
-                tool: Tool::Pen,
-                color: InkColor::default(),
                 width: 4.,
                 opacity: 0.8,
-                pressure_curve: 1.,
-                pressure_enabled: false,
                 points: (0..500)
                     .map(|i| Point::new(10. + 2. * i as f32, y, 1., [0.; 2]))
                     .collect(),
+                ..Stroke::default()
             }
         }));
         let mut frame = canvas.frame();
@@ -4119,15 +4054,12 @@ mod tests {
         let mut ink = Ink::default();
         app.history.append((0..100).map(|row| {
             Stroke {
-                tool: Tool::Pen,
-                color: InkColor::default(),
                 width: 1.,
                 opacity: 0.8,
-                pressure_curve: 1.,
-                pressure_enabled: false,
                 points: [0., 1023.]
                     .map(|x| Point::new(x, 10. + row as f32 * 7., 1., [0.; 2]))
                     .to_vec(),
+                ..Stroke::default()
             }
         }));
         // Chop 100 long strokes into 10,000 short pieces in one gesture.

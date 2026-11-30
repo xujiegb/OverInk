@@ -190,15 +190,14 @@ mod tests {
     fn pencil_exports_every_core_triangle_and_its_density() -> Result<(), String> {
         let stroke = Stroke {
             tool: Tool::Pencil,
-            color: InkColor::default(),
             width: 8.,
             opacity: 0.68,
-            pressure_curve: 1.,
             pressure_enabled: true,
             points: vec![
                 Point::new(10., 12., 0.2, [0.; 2]),
                 Point::new(95., 44., 0.9, [30., 0.]),
             ],
+            ..Stroke::default()
         };
         let core = geometry::mesh(&stroke, 0.);
         assert!(core.vertices.iter().all(|v| v.coverage > 0.));

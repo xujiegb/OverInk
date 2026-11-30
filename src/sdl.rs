@@ -20,6 +20,14 @@ use std::{
     sync::Arc,
 };
 
+// Synthetic events share their zero-initialized SDL union construction.
+macro_rules! event_packet {
+    ($field:ident: $event:ident; $($name:ident $(: $value:expr)?),* $(,)?) => {
+        SDL_Event { $field: $event { $($name $(: $value)?,)* ..Default::default() } }
+    };
+}
+pub(crate) use event_packet;
+
 // Runtime owns SDL video initialization and shutdown. Native device and
 // cursor queries read this lifecycle flag instead of calling SDL_WasInit
 // through a safe extern that cannot enforce its main-thread precondition.
@@ -131,6 +139,17 @@ enum SdlNativeResult {
     ColorProperty((bool, f32)),
 }
 
+macro_rules! result_value {
+    ($name:ident, $variant:ident, $ty:ty, $fallback:expr) => {
+        fn $name(self) -> $ty {
+            match self {
+                Self::$variant(value) => value,
+                _ => $fallback,
+            }
+        }
+    };
+}
+
 impl SdlNativeResult {
     fn properties(self) -> Option<SDL_PropertiesID> {
         if let Self::Properties(id) = self {
@@ -144,71 +163,23 @@ impl SdlNativeResult {
         matches!(self, Self::Success(true))
     }
 
-    fn text(self) -> Option<String> {
-        if let Self::Text(text) = self {
-            text
-        } else {
-            None
-        }
-    }
+    result_value!(text, Text, Option<String>, None);
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
-    fn native_pointer(self) -> Option<NonNull<c_void>> {
-        if let Self::NativePointer(raw) = self {
-            raw
-        } else {
-            None
-        }
-    }
+    result_value!(native_pointer, NativePointer, Option<NonNull<c_void>>, None);
 
-    fn number(self) -> i64 {
-        if let Self::Number(value) = self {
-            value
-        } else {
-            0
-        }
-    }
+    result_value!(number, Number, i64, 0);
 
-    fn float(self) -> f32 {
-        if let Self::Float(value) = self {
-            value
-        } else {
-            1.
-        }
-    }
+    result_value!(float, Float, f32, 1.);
 
     #[cfg(target_os = "windows")]
-    fn windows_monitor(self) -> Option<usize> {
-        if let Self::WindowsMonitor(handle) = self {
-            handle
-        } else {
-            None
-        }
-    }
+    result_value!(windows_monitor, WindowsMonitor, Option<usize>, None);
 
-    fn color_property(self) -> (bool, f32) {
-        if let Self::ColorProperty(value) = self {
-            value
-        } else {
-            (false, 1.)
-        }
-    }
+    result_value!(color_property, ColorProperty, (bool, f32), (false, 1.));
 
-    fn mod_state(self) -> SDL_Keymod {
-        if let Self::ModState(modifiers) = self {
-            modifiers
-        } else {
-            SDL_KMOD_NONE
-        }
-    }
+    result_value!(mod_state, ModState, SDL_Keymod, SDL_KMOD_NONE);
 
-    fn event_type(self) -> u32 {
-        if let Self::EventType(ty) = self {
-            ty
-        } else {
-            0
-        }
-    }
+    result_value!(event_type, EventType, u32, 0);
 }
 
 /// Native SDL operations are restricted to typed actions; application code
@@ -1021,25 +992,9 @@ pub(crate) fn with_synthetic_text_event(
 ) {
     let text = text.as_ptr();
     let event = if ty == SDL_EVENT_TEXT_EDITING {
-        SDL_Event {
-            edit: SDL_TextEditingEvent {
-                r#type: ty,
-                timestamp,
-                windowID: id,
-                text,
-                ..Default::default()
-            },
-        }
+        event_packet!(edit: SDL_TextEditingEvent; r#type: ty, timestamp, windowID: id, text)
     } else {
-        SDL_Event {
-            text: SDL_TextInputEvent {
-                r#type: SDL_EVENT_TEXT_INPUT,
-                timestamp,
-                windowID: id,
-                text,
-                ..Default::default()
-            },
-        }
+        event_packet!(text: SDL_TextInputEvent; r#type: SDL_EVENT_TEXT_INPUT, timestamp, windowID: id, text)
     };
     deliver(&event);
 }

@@ -1183,14 +1183,9 @@ mod tests {
             hovered_button: Some(Rect::from_min_size(pos2(25., 25.), vec2(40., 30.))),
             ..Default::default()
         };
-        let motion = |x, y| SDL_Event {
-            motion: SDL_MouseMotionEvent {
-                r#type: SDL_EVENT_MOUSE_MOTION,
-                windowID: SDL_WindowID(1),
-                x,
-                y,
-                ..Default::default()
-            },
+        let motion = |x, y| {
+            event_packet!(motion: SDL_MouseMotionEvent; r#type: SDL_EVENT_MOUSE_MOTION,
+                windowID: SDL_WindowID(1), x, y)
         };
         // The UI has already highlighted the same button.
         assert!(screenshot.ignores_hover_motion(&motion(40., 35.), true));
@@ -1479,24 +1474,10 @@ mod tests {
             stage: Stage::Selecting(None),
             ..Default::default()
         };
-        let pen = |ty, x, y| SDL_Event {
-            ptouch: SDL_PenTouchEvent {
-                r#type: ty,
-                which: SDL_PenID(7),
-                x,
-                y,
-                ..Default::default()
-            },
-        };
-        let touch = |ty, finger, x, y| SDL_Event {
-            tfinger: SDL_TouchFingerEvent {
-                r#type: ty,
-                touchID: SDL_TouchID(3),
-                fingerID: SDL_FingerID(finger),
-                x,
-                y,
-                ..Default::default()
-            },
+        let pen = |ty, x, y| event_packet!(ptouch: SDL_PenTouchEvent; r#type: ty, which: SDL_PenID(7), x, y);
+        let touch = |ty, finger, x, y| {
+            event_packet!(tfinger: SDL_TouchFingerEvent; r#type: ty, touchID: SDL_TouchID(3),
+                fingerID: SDL_FingerID(finger), x, y)
         };
         let send = |shot: &mut Screenshot, event: SDL_Event| {
             SelectionEvent::from_sdl(&event, SDL_WindowID(0), size, true)
