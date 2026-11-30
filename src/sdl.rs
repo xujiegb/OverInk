@@ -93,11 +93,9 @@ enum SdlNativeAction<'a> {
     RegisterUserEvent,
     FreeAllocation(NonNull<c_void>),
     CreateProperties,
-    DestroyTexture(NonNull<SDL_Texture>),
     DestroyRenderer(NonNull<SDL_Renderer>),
     DestroyWindow(SDL_WindowID, NonNull<SDL_Window>),
-    TextureModulation(&'a OwnedTexture, [f32; 3], f32),
-    TextureUpload(&'a OwnedTexture, Option<&'a SDL_Rect>, &'a [u8], i32),
+    Texture(&'a OwnedTexture, TextureCommand<'a>),
     RendererColorProperty(&'a Renderer, RendererPropertyQuery),
     ClipboardRead,
     ReadError,
@@ -117,6 +115,12 @@ enum SdlNativeAction<'a> {
     PushEvent(&'a mut SDL_Event),
     #[cfg(target_os = "linux")]
     FlushQuitEvent,
+}
+
+enum TextureCommand<'a> {
+    Destroy,
+    Modulation([f32; 3], f32),
+    Upload(Option<&'a SDL_Rect>, &'a [u8], i32),
 }
 
 enum SdlNativeResult {
@@ -212,10 +216,6 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             SdlNativeAction::CreateProperties => {
                 SdlNativeResult::Properties(SDL_CreateProperties())
             }
-            SdlNativeAction::DestroyTexture(texture) => {
-                SDL_DestroyTexture(texture.as_ptr());
-                SdlNativeResult::Done
-            }
             SdlNativeAction::DestroyRenderer(renderer) => {
                 SDL_DestroyRenderer(renderer.as_ptr());
                 SdlNativeResult::Done
@@ -231,20 +231,26 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 }
                 SdlNativeResult::Done
             }
-            SdlNativeAction::TextureModulation(texture, rgb, alpha) => {
+            SdlNativeAction::Texture(texture, command) => {
                 let raw = texture.0.as_ptr();
-                SdlNativeResult::Success(
-                    SDL_SetTextureColorModFloat(raw, rgb[0], rgb[1], rgb[2])
-                        && SDL_SetTextureAlphaModFloat(raw, alpha),
-                )
-            }
-            SdlNativeAction::TextureUpload(texture, rect, rgba, pitch) => {
-                SdlNativeResult::Success(SDL_UpdateTexture(
-                    texture.0.as_ptr(),
-                    rect.map_or(ptr::null(), |area| area),
-                    rgba.as_ptr().cast(),
-                    pitch,
-                ))
+                match command {
+                    TextureCommand::Destroy => {
+                        SDL_DestroyTexture(raw);
+                        SdlNativeResult::Done
+                    }
+                    TextureCommand::Modulation([r, g, b], alpha) => SdlNativeResult::Success(
+                        SDL_SetTextureColorModFloat(raw, r, g, b)
+                            && SDL_SetTextureAlphaModFloat(raw, alpha),
+                    ),
+                    TextureCommand::Upload(rect, rgba, pitch) => {
+                        SdlNativeResult::Success(SDL_UpdateTexture(
+                            raw,
+                            rect.map_or(ptr::null(), |area| area),
+                            rgba.as_ptr().cast(),
+                            pitch,
+                        ))
+                    }
+                }
             }
             SdlNativeAction::RendererColorProperty(renderer, query) => {
                 let values = if let Some(raw) = renderer.raw {
@@ -2214,13 +2220,17 @@ impl OwnedTexture {
     }
 
     fn upload(&self, rect: Option<&SDL_Rect>, pixels: &[u8], pitch: i32) -> Result<(), String> {
-        check(sdl_native(SdlNativeAction::TextureUpload(self, rect, pixels, pitch)).succeeded())
+        self.command(TextureCommand::Upload(rect, pixels, pitch))
+    }
+
+    fn command(&self, command: TextureCommand<'_>) -> Result<(), String> {
+        check(sdl_native(SdlNativeAction::Texture(self, command)).succeeded())
     }
 }
 
 impl Drop for OwnedTexture {
     fn drop(&mut self) {
-        let _ = sdl_native(SdlNativeAction::DestroyTexture(self.0));
+        let _ = sdl_native(SdlNativeAction::Texture(self, TextureCommand::Destroy));
     }
 }
 
@@ -2291,7 +2301,7 @@ impl InkTexture {
     pub fn set_modulation(&self, rgb: [f32; 3], alpha: f32) -> Result<(), String> {
         // Both native modulation calls use only the live texture and copied
         // scalar values. A failed color update never performs the alpha update.
-        check(sdl_native(SdlNativeAction::TextureModulation(&self.raw, rgb, alpha)).succeeded())
+        self.raw.command(TextureCommand::Modulation(rgb, alpha))
     }
 
     pub fn draw(

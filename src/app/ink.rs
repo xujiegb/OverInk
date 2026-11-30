@@ -1418,7 +1418,9 @@ impl StrokePainter {
         let skip = visibility
             .filter(|_| stroke.tool != Tool::Arrow)
             .map(|region| segment_skip(region.bounds, samples, input.blocks, margin, None));
-        let scale = region.map_or([1.; 2], |_| frame.scale);
+        let (origin, scale) = region.map_or(([0; 2], [1.; 2]), |region| {
+            (region.origin, frame.scale)
+        });
         if let Some(cache) = &mut live {
             let [r, g, b] = rgb;
             cache.retain_stable(
@@ -1442,46 +1444,31 @@ impl StrokePainter {
         let paper = if use_paper { self.paper.as_ref() } else { None };
         for (index, range) in geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, skip).enumerate()
         {
-            if let Some(batch) = live.as_ref().and_then(|cache| cache.batches.get(index)) {
-                #[cfg(test)]
-                {
-                    self.submitted_indices += batch.indices.len();
-                }
-                submit_ribbon(
-                    frame,
-                    region,
-                    paper,
-                    &batch.vertices,
-                    &batch.indices,
-                    &mut self.queued,
-                )?;
-                continue;
-            }
             let through_neighbor = *range.end() + 2;
-            self.mesh
-                .update(stroke, samples, range, frame.aa, !use_paper);
-            set_vertices(
-                &self.mesh,
-                &mut self.vertices,
-                rgb,
-                stroke.opacity,
-                scale,
-                region.map_or([0; 2], |region| region.origin),
-                use_paper,
-            );
+            let cached = live.as_ref().and_then(|cache| cache.batches.get(index));
+            let (vertices, indices) = if let Some(batch) = cached {
+                (&batch.vertices, &batch.indices)
+            } else {
+                self.mesh
+                    .update(stroke, samples, range, frame.aa, !use_paper);
+                set_vertices(
+                    &self.mesh,
+                    &mut self.vertices,
+                    rgb,
+                    stroke.opacity,
+                    scale,
+                    origin,
+                    use_paper,
+                );
+                (&self.vertices, &self.mesh.indices)
+            };
             #[cfg(test)]
             {
-                self.submitted_indices += self.mesh.indices.len();
+                self.submitted_indices += indices.len();
             }
-            submit_ribbon(
-                frame,
-                region,
-                paper,
-                &self.vertices,
-                &self.mesh.indices,
-                &mut self.queued,
-            )?;
-            if let Some(cache) = &mut live
+            submit_ribbon(frame, region, paper, vertices, indices, &mut self.queued)?;
+            if cached.is_none()
+                && let Some(cache) = &mut live
                 && index < LIVE_PREFIX_BATCHES
                 && through_neighbor <= samples.len()
             {
