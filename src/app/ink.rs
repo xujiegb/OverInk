@@ -1682,13 +1682,12 @@ impl StrokePainter {
                         {
                             return STROKE_BLOCK_SEGMENTS;
                         }
-                        let bounds = Bounds::between(samples[segment], samples[segment + 1])
-                            .padded(margin);
+                        let bounds =
+                            Bounds::between(samples[segment], samples[segment + 1]).padded(margin);
                         usize::from(!tile.intersects(bounds))
                     };
                     let mut ranges =
-                        geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, Some(skip))
-                            .peekable();
+                        geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, Some(skip)).peekable();
                     if ranges.peek().is_none() {
                         continue;
                     }
@@ -1706,8 +1705,7 @@ impl StrokePainter {
                             renderer.clear(clear)?;
                         }
                         for range in ranges {
-                            self.mesh
-                                .update(stroke, samples, range, frame.aa, false);
+                            self.mesh.update(stroke, samples, range, frame.aa, false);
                             set_vertices(
                                 &self.mesh,
                                 &mut self.vertices,
