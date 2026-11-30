@@ -1631,6 +1631,7 @@ impl StrokePainter {
         } else {
             rect
         };
+        let visibility = region.or_else(|| frame.software_clip());
         let first_x = left + (visible.x - left) / tile_width * tile_width;
         let first_y = top + (visible.y - top) / tile_height * tile_height;
         renderer.with_pixel_scale_and_clip(scale, clip, || {
@@ -1651,7 +1652,7 @@ impl StrokePainter {
                             (y as f32 + height) / frame.scale[1],
                         ],
                     };
-                    if let Some(region) = region {
+                    if let Some(region) = visibility {
                         if !region.intersects(tile) {
                             continue;
                         }
@@ -2644,12 +2645,11 @@ mod tests {
         let canvas = TestCanvas::new([3072, 64])?;
         let mut frame = canvas.frame();
         let mut app = app();
-        commit(
-            &mut app,
-            Tool::Marker,
-            [200, 70, 30],
-            &[[20., 32.], [3000., 32.]],
-        );
+        let points: Vec<_> = (20..=3000)
+            .step_by(4)
+            .map(|x| [x as f32, 32.])
+            .collect();
+        commit(&mut app, Tool::Marker, [200, 70, 30], &points);
         let stroke = &app.history.strokes()[0];
         let mut ink = Ink::default();
         canvas.renderer.clear([0.; 4])?;
@@ -2669,7 +2669,8 @@ mod tests {
         ink.painter.submitted_indices = 0;
         ink.painter.stroke(&frame, stroke)?;
         let clipped = canvas.pixels()?;
-        assert!(ink.painter.submitted_indices < full_indices);
+        assert!(ink.painter.submitted_indices > 0);
+        assert!(ink.painter.submitted_indices < full_indices / 10);
         let mut visible = false;
         for (index, (&actual, &original)) in clipped.iter().zip(&full).enumerate() {
             let x = (index % 3072) as i32;
