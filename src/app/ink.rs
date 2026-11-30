@@ -1579,8 +1579,7 @@ impl StrokePainter {
         } else {
             MARKER_TILE
         };
-        let required =
-            required.map(|size| (size.min(limit) as u32).next_power_of_two() as i32);
+        let required = required.map(|size| (size.min(limit) as u32).next_power_of_two() as i32);
         let current = self
             .marker_mask
             .as_ref()
@@ -2026,7 +2025,10 @@ mod tests {
                     first_frame.as_secs_f64() * 1000.,
                 );
                 assert!(ink.cached_bytes() <= frame.texture_budget);
-                println!("INK_BYTES,{width},{height},{scenario},{}", ink.cached_bytes());
+                println!(
+                    "INK_BYTES,{width},{height},{scenario},{}",
+                    ink.cached_bytes()
+                );
             }
         }
         Ok(())
@@ -2059,8 +2061,20 @@ mod tests {
             }
             app.history.append(std::iter::once(stroke));
         }
-        for scenario in ["sparse", "dense_mixed", "long_active"] {
-            let frames = if scenario == "sparse" { 30 } else { 12 };
+        let mut ink = Ink::default();
+        for scenario in [
+            "sparse",
+            "dense_mixed",
+            "long_active",
+            "erase_repair",
+            "undo_redo",
+            "clear",
+        ] {
+            let frames: u32 = match scenario {
+                "sparse" => 30,
+                "dense_mixed" | "long_active" => 12,
+                _ => 4,
+            };
             if scenario == "dense_mixed" {
                 for tool in [Tool::Pen, Tool::Pencil, Tool::Marker] {
                     app.history.append(std::iter::once(Stroke {
@@ -2097,12 +2111,29 @@ mod tests {
                         .collect(),
                 });
             }
-            let mut ink = Ink::default();
+            if scenario == "erase_repair" {
+                app.history.commit();
+            } else if scenario == "clear" {
+                app.history.clear();
+            }
             let mut total = Duration::ZERO;
             let mut slowest = Duration::ZERO;
             let mut first = Duration::ZERO;
             for i in 0..frames + 2 {
                 let started = Instant::now();
+                if scenario == "erase_repair" {
+                    app.erase_sample(
+                        1,
+                        Point::new((64. + i as f32 * 59.) * scale, 64. * scale, 1., [0.; 2]),
+                    );
+                    app.commit_erase(1);
+                } else if scenario == "undo_redo" {
+                    if i.is_multiple_of(2) {
+                        app.history.undo();
+                    } else {
+                        app.history.redo();
+                    }
+                }
                 canvas.renderer.clear([0.; 4])?;
                 ink.painter.queued = 0;
                 ink.committed(&frame, &mut app)?;
@@ -2131,8 +2162,18 @@ mod tests {
                 }
                 if width >= 7680 {
                     assert!(ink.painter.marker_mask.as_ref().is_none_or(|mask| {
-                        mask.dimensions().into_iter().all(|edge| edge <= MARKER_TILE / 2)
+                        mask.dimensions()
+                            .into_iter()
+                            .all(|edge| edge <= MARKER_TILE / 2)
                     }));
+                }
+                ink.release_unused_layer(&app);
+                if scenario == "clear" {
+                    assert_eq!(ink.cached_bytes(), 0);
+                    assert!(ink.painter.marker_mask.is_none());
+                    assert_eq!(ink.painter.samples.capacity(), 0);
+                    assert_eq!(ink.painter.vertices.capacity(), 0);
+                    assert!(ink.live.batches.is_empty());
                 }
             }
             println!(
@@ -2141,7 +2182,10 @@ mod tests {
                 slowest.as_secs_f64() * 1000.,
                 first.as_secs_f64() * 1000.,
             );
-            println!("INK_BYTES,{width},{height},{scenario},{}", ink.cached_bytes());
+            println!(
+                "INK_BYTES,{width},{height},{scenario},{}",
+                ink.cached_bytes()
+            );
         }
         Ok(())
     }
@@ -3285,6 +3329,43 @@ mod tests {
         canvas.history(&mut ink, &mut app)?;
         assert_eq!(canvas.pixel(64, 124)?, small);
         assert_eq!(canvas.pixel(124, 124)?, [0; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn large_canvas_marker_mask_preserves_crossing_and_tile_seams() -> TestResult {
+        let canvas = TestCanvas::new([1280, 96])?;
+        let mut app = app();
+        commit(
+            &mut app,
+            Tool::Marker,
+            [255, 200, 0],
+            &[
+                [10., 25.],
+                [1240., 25.],
+                [1240., 75.],
+                [45., 75.],
+                [45., 10.],
+            ],
+        );
+        let stroke = &app.history.strokes()[0];
+        let mut painter = StrokePainter::default();
+        canvas.renderer.clear([0.; 4])?;
+        painter.stroke(&canvas.frame(), stroke)?;
+        let expected = canvas.pixels()?;
+        canvas.renderer.clear([0.; 4])?;
+        painter.stroke(
+            &Frame {
+                pixels: [15360, 8640],
+                ..canvas.frame()
+            },
+            stroke,
+        )?;
+        assert_eq!(
+            painter.marker_mask.as_ref().map(|mask| mask.dimensions()[0]),
+            Some(MARKER_TILE / 2)
+        );
+        assert_eq!(canvas.pixels()?, expected);
         Ok(())
     }
 

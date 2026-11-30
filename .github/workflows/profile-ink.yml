@@ -106,7 +106,7 @@ jobs:
           header = ["width", "height", "scenario", "frames", "mean_ms", "max_ms", "first_ms"]
           sizes = ("1080p", "4k", "8k", "16k")
           rows = [line.split("PROFILE,", 1)[1].split(",") for size in sizes for fixture in ("ink", "marker", "stress") for line in (folder / f"{size}-{fixture}-timing.log").read_text().splitlines() if "PROFILE," in line]
-          if len(rows) != 44:
+          if len(rows) != 56:
               raise SystemExit("Missing profile results")
           with (folder / "memory-summary.csv").open("w") as f:
               writer = csv.writer(f)
