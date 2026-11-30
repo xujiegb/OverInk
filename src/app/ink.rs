@@ -625,6 +625,7 @@ impl Ink {
         } else {
             SDL_BLENDMODE_BLEND_PREMULTIPLIED
         };
+        drop(self.layer.take_if(|layer| layer.blend != blend));
         let layer = self.layer.get_or_insert_with(|| CommittedLayer {
             tiles: Vec::new(),
             region,
@@ -636,12 +637,6 @@ impl Ink {
             append: 0,
             erase: 0,
         });
-        if layer.blend != blend {
-            for tile in &layer.tiles {
-                tile.texture.set_blend(blend)?;
-            }
-            layer.blend = blend;
-        }
         let layout_changed = layer.tiles.is_empty()
             || changed_plan && !layer.tiles.iter().map(|tile| &tile.region).eq(&plan.tiles);
         if layout_changed && layer.resize(renderer, &plan.tiles).is_err() {
@@ -1577,7 +1572,7 @@ impl StrokePainter {
         let samples = input.borrowed_samples.unwrap_or(&self.samples);
         let rgb = frame.color.map(stroke.color.output_rgb(renderer.extended));
         let mask = self.marker_mask.as_ref().ok_or("Missing marker mask")?;
-        let [tile_width, tile_height] = mask.dimensions();
+        let size @ [tile_width, tile_height] = mask.dimensions();
         let [left, top, right, bottom] = [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h];
         let margin = stroke.width + frame.aa;
         mask.set_modulation(rgb, stroke.opacity)?;
@@ -1674,6 +1669,7 @@ impl StrokePainter {
                                 }
                                 submit_marker(
                                     renderer,
+                                    (size, cropped.then_some(local)),
                                     &self.vertices,
                                     &mut self.mesh.indices,
                                     &mut self.queued,
@@ -1789,12 +1785,12 @@ fn submit_ribbon(
     {
         return submit_banded(
             frame.renderer,
-            frame.pixels,
-            frame.clip,
+            (frame.pixels, frame.clip),
             vertices,
             indices,
             queued,
             SOFTWARE_TRIANGLE_PIXELS,
+            vertices.iter().all(|vertex| vertex.color.a == 1.),
         );
     }
     submit(frame.renderer, texture, vertices, indices, queued)
@@ -1802,12 +1798,12 @@ fn submit_ribbon(
 
 fn submit_banded(
     renderer: &Renderer,
-    [width, height]: [i32; 2],
-    clip: Option<SDL_Rect>,
+    ([width, height], clip): ([i32; 2], Option<SDL_Rect>),
     vertices: &[SDL_Vertex],
     indices: &[u32],
     queued: &mut usize,
     limit: i64,
+    opaque: bool,
 ) -> Result<(), String> {
     let surface = SDL_Rect {
         x: 0,
@@ -1818,11 +1814,10 @@ fn submit_banded(
     let Some(visible) = clip.map_or(Some(surface), |clip| pixel_intersection(surface, clip)) else {
         return Ok(());
     };
-    let opaque = renderer.name == "software" && vertices.iter().all(|vertex| vertex.color.a == 1.);
     let texture = GeometryTexture::Solid;
     let mut submit =
         |indices: &[u32]| submit_geometry(renderer, texture, vertices, indices, opaque, queued);
-    if opaque || rect_area(visible) <= limit {
+    if rect_area(visible) <= limit {
         return submit(indices);
     }
     let mut first = 0;
@@ -1922,6 +1917,7 @@ fn submit(
 /// the mask, so opaque triangles may be painted last.
 fn submit_marker(
     renderer: &Renderer,
+    target: ([i32; 2], Option<SDL_Rect>),
     vertices: &[SDL_Vertex],
     indices: &mut [u32],
     queued: &mut usize,
@@ -1943,7 +1939,15 @@ fn submit_marker(
     let (edges, core) = indices.split_at(edge_count * 3);
     let texture = GeometryTexture::Solid;
     submit_geometry(renderer, texture, vertices, edges, false, queued)?;
-    submit_geometry(renderer, texture, vertices, core, true, queued)
+    submit_banded(
+        renderer,
+        target,
+        vertices,
+        core,
+        queued,
+        SOFTWARE_TRIANGLE_PIXELS / 4,
+        true,
+    )
 }
 
 fn submit_geometry(
@@ -2493,12 +2497,12 @@ mod tests {
             canvas.renderer.clear(ORDINARY_BACKGROUND)?;
             submit_banded(
                 &canvas.renderer,
-                [320, 200],
-                clip,
+                ([320, 200], clip),
                 &vertices,
                 &mesh.indices,
                 &mut 0,
                 4096,
+                false,
             )?;
             assert_eq!(canvas.pixels()?, expected);
             // Drawing after banded submission must still use the original clip.
@@ -2519,10 +2523,10 @@ mod tests {
 
     #[test]
     fn software_marker_core_matches_ordered_blending_at_crossings() -> TestResult {
-        let canvas = TestCanvas::new([256, 192])?;
+        let canvas = TestCanvas::new([1024, 768])?;
         let stroke = Stroke {
             tool: Tool::Marker,
-            width: 28.,
+            width: 112.,
             opacity: 0.4,
             points: [
                 [-10.25, 30.75],
@@ -2532,7 +2536,7 @@ mod tests {
                 [30.25, 40.5],
                 [200.75, 180.25],
             ]
-            .map(|[x, y]| Point::new(x, y, 1., [0.; 2]))
+            .map(|[x, y]| Point::new(x * 4., y * 4., 1., [0.; 2]))
             .to_vec(),
             ..Stroke::default()
         };
@@ -2545,7 +2549,13 @@ mod tests {
             .geometry(GeometryTexture::Solid, &vertices, &mesh.indices)?;
         let expected = canvas.pixels()?;
         canvas.renderer.clear([1., 1., 1., 0.])?;
-        submit_marker(&canvas.renderer, &vertices, &mut mesh.indices, &mut 0)?;
+        submit_marker(
+            &canvas.renderer,
+            (canvas.pixels, None),
+            &vertices,
+            &mut mesh.indices,
+            &mut 0,
+        )?;
         assert_eq!(canvas.pixels()?, expected);
         Ok(())
     }

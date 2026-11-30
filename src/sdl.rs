@@ -97,7 +97,6 @@ enum SdlNativeAction<'a> {
     DestroyRenderer(NonNull<SDL_Renderer>),
     DestroyWindow(SDL_WindowID, NonNull<SDL_Window>),
     LookupWindow(SDL_WindowID),
-    TextureBlend(&'a OwnedTexture, SDL_BlendMode),
     TextureModulation(&'a OwnedTexture, [f32; 3], f32),
     TextureUpload(&'a OwnedTexture, Option<&'a SDL_Rect>, &'a [u8], i32),
     RendererColorProperty(&'a Renderer, RendererPropertyQuery),
@@ -241,11 +240,8 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             SdlNativeAction::LookupWindow(id) => {
                 SdlNativeResult::Window(NonNull::new(SDL_GetWindowFromID(id)))
             }
-            SdlNativeAction::TextureBlend(texture, blend) => {
-                SdlNativeResult::Success(SDL_SetTextureBlendMode(texture.0.as_ptr(), blend))
-            }
             SdlNativeAction::TextureModulation(texture, rgb, alpha) => {
-                let raw = texture.as_non_null().as_ptr();
+                let raw = texture.0.as_ptr();
                 SdlNativeResult::Success(
                     SDL_SetTextureColorModFloat(raw, rgb[0], rgb[1], rgb[2])
                         && SDL_SetTextureAlphaModFloat(raw, alpha),
@@ -253,7 +249,7 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             }
             SdlNativeAction::TextureUpload(texture, rect, rgba, pitch) => {
                 SdlNativeResult::Success(SDL_UpdateTexture(
-                    texture.as_non_null().as_ptr(),
+                    texture.0.as_ptr(),
                     rect.map_or(ptr::null(), |area| area),
                     rgba.as_ptr().cast(),
                     pitch,
@@ -2248,14 +2244,6 @@ impl OwnedTexture {
             Ok(texture)
         }
     }
-
-    fn as_non_null(&self) -> NonNull<SDL_Texture> {
-        self.0
-    }
-
-    fn set_blend(&self, blend: SDL_BlendMode) -> Result<(), String> {
-        check(sdl_native(SdlNativeAction::TextureBlend(self, blend)).succeeded())
-    }
 }
 
 impl Drop for OwnedTexture {
@@ -2338,10 +2326,6 @@ impl InkTexture {
         // Both native modulation calls use only the live texture and copied
         // scalar values. A failed color update never performs the alpha update.
         check(sdl_native(SdlNativeAction::TextureModulation(&self.raw, rgb, alpha)).succeeded())
-    }
-
-    pub(crate) fn set_blend(&self, blend: SDL_BlendMode) -> Result<(), String> {
-        self.raw.set_blend(blend)
     }
 
     pub fn draw(
@@ -2721,7 +2705,7 @@ impl Renderer {
                 }
                 RenderCommand::SetTarget(target) => {
                     let raw = match target {
-                        RenderTarget::Ink(texture) => texture.raw.as_non_null().as_ptr(),
+                        RenderTarget::Ink(texture) => texture.raw.0.as_ptr(),
                         RenderTarget::Previous(previous) => {
                             previous.map_or(ptr::null_mut(), NonNull::as_ptr)
                         }
