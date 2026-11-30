@@ -204,18 +204,7 @@ impl InkBounds {
             };
         }
         if self.count != history.strokes().len() {
-            let paths = history.stroke_bounds();
-            for (stroke, bounds) in history.strokes()[self.count..]
-                .iter()
-                .zip(&paths[self.count..])
-            {
-                if let Some(bounds) = bounds {
-                    Bounds::include(
-                        &mut self.bounds,
-                        bounds.path.padded(stroke.max_radius() * 2.),
-                    );
-                }
-            }
+            include_stroke_bounds(history, self.count, &mut self.bounds);
             self.count = history.strokes().len();
         }
         self.bounds
@@ -301,9 +290,7 @@ impl Ink {
     pub fn reset_textures(&mut self) {
         // A render-target reset loses contents, not ownership of SDL_Texture.
         // Destroy each live object before rebuilding its contents.
-        self.invalidate_layer();
-        self.live = LiveRibbon::default();
-        self.painter = StrokePainter::default();
+        *self = Self::default();
     }
 
     pub(super) fn cached_bytes(&self) -> usize {
@@ -493,23 +480,16 @@ impl Ink {
 
     // Keep the final eraser frame until SDL has submitted its composition.
     pub(super) fn release_unused_layer(&mut self, app: &App) {
-        if app.history.strokes().is_empty()
-            && app.history.active.is_none()
-            && !app.input.has_contacts()
-            && app.input.pending_erasures.is_empty()
-            && app.input.laser.is_empty()
-        {
-            // A cleared page must not retain the previous large stroke's
-            // CPU mesh or native scratch textures until the next draw.
-            self.painter.samples = Vec::new();
-            self.painter.mesh = Mesh::default();
-            self.painter.vertices = Vec::new();
+        let idle = app.history.active.is_none() && !app.input.has_contacts();
+        if idle {
             self.live = LiveRibbon::default();
-        } else if app.history.active.is_none() && !app.input.has_contacts() {
-            self.live = LiveRibbon::default();
-            // Long pencil subdivisions are scratch, not document state.
-            // Release oversized samples once the committed layer owns the ink.
-            if self.painter.samples.capacity() > 128_000
+            if app.history.strokes().is_empty()
+                && app.input.pending_erasures.is_empty()
+                && app.input.laser.is_empty()
+            {
+                // Release CPU scratch and native textures on a cleared page.
+                self.painter = StrokePainter::default();
+            } else if self.painter.samples.capacity() > 128_000
                 || self.layer.is_some() && self.painter.samples.capacity() > 16_384
             {
                 self.painter.samples = Vec::new();
@@ -527,9 +507,7 @@ impl Ink {
         }
         // Once the committed layer owns the painted marker pixels, the
         // scratch mask is only needed again for a new stroke or repair.
-        if self.painter.marker_mask.is_some()
-            && app.history.active.is_none()
-            && !app.input.has_contacts()
+        if idle
             && (self.layer.is_some() || app.history.strokes().is_empty())
             && app.input.pending_erasures.is_empty()
         {
@@ -705,13 +683,7 @@ impl Ink {
             };
             let mut changed = damage;
             if !rebuild && first < count {
-                let bounds = app.history.stroke_bounds();
-                for (stroke, bounds) in app.history.strokes()[first..].iter().zip(&bounds[first..])
-                {
-                    if let Some(bounds) = bounds {
-                        Bounds::include(&mut changed, bounds.path.padded(stroke.max_radius() * 2.));
-                    }
-                }
+                include_stroke_bounds(&app.history, first, &mut changed);
             }
             let changed = changed.and_then(|bounds| dirty_rect(frame, bounds));
             let result = layer
@@ -1041,6 +1013,17 @@ fn occupied_tiles(frame: &Frame<'_>, history: &History, region: SDL_Rect) -> Vec
         vec![region]
     } else {
         tiles
+    }
+}
+
+fn include_stroke_bounds(history: &History, first: usize, changed: &mut Option<Bounds>) {
+    for (stroke, bounds) in history.strokes()[first..]
+        .iter()
+        .zip(&history.stroke_bounds()[first..])
+    {
+        if let Some(bounds) = bounds {
+            Bounds::include(changed, bounds.path.padded(stroke.max_radius() * 2.));
+        }
     }
 }
 
@@ -1450,21 +1433,7 @@ impl StrokePainter {
         };
         let skip = visibility
             .filter(|_| stroke.tool != Tool::Arrow)
-            .map(|region| {
-                move |segment: usize| {
-                    if segment.is_multiple_of(STROKE_BLOCK_SEGMENTS)
-                        && input
-                            .blocks
-                            .get(segment / STROKE_BLOCK_SEGMENTS)
-                            .is_some_and(|block| !region.intersects(block.path.padded(margin)))
-                    {
-                        return STROKE_BLOCK_SEGMENTS;
-                    }
-                    usize::from(!region.intersects(
-                        Bounds::between(samples[segment], samples[segment + 1]).padded(margin),
-                    ))
-                }
-            });
+            .map(|region| segment_skip(region.bounds, samples, input.blocks, margin));
         let scale = if region.is_some() {
             frame.scale
         } else {
@@ -1630,6 +1599,7 @@ impl StrokePainter {
         // Restrict iteration to visible grid cells without moving their
         // origins: changing the grid would change the rasterized edges.
         let visibility = region.or_else(|| frame.software_clip());
+        let software = renderer.name == "software";
         let first_x = left + (visible.x - left) / tile_width * tile_width;
         let first_y = top + (visible.y - top) / tile_height * tile_height;
         renderer.with_pixel_scale_and_clip(scale, clip, || {
@@ -1641,7 +1611,6 @@ impl StrokePainter {
                         w: (right - x).min(tile_width),
                         h: (bottom - y).min(tile_height),
                     };
-                    let software = renderer.name == "software";
                     let draw = if software {
                         let Some(draw) = pixel_intersection(cell, visible) else {
                             continue;
@@ -1664,13 +1633,7 @@ impl StrokePainter {
                         w: local.w as f32,
                         h: local.h as f32,
                     };
-                    let mut tile = Bounds {
-                        min: [x as f32 / frame.scale[0], y as f32 / frame.scale[1]],
-                        max: [
-                            (x + cell.w) as f32 / frame.scale[0],
-                            (y + cell.h) as f32 / frame.scale[1],
-                        ],
-                    };
+                    let mut tile = InkClip::new(cell, [x, y], frame.scale).bounds;
                     if let Some(region) = visibility {
                         if !region.intersects(tile) {
                             continue;
@@ -1682,20 +1645,7 @@ impl StrokePainter {
                             tile.max[axis] = tile.max[axis].min(region.bounds.max[axis]);
                         }
                     }
-                    let skip = |segment: usize| {
-                        // Include the ribbon's miter and antialias coverage.
-                        if segment.is_multiple_of(STROKE_BLOCK_SEGMENTS)
-                            && input
-                                .blocks
-                                .get(segment / STROKE_BLOCK_SEGMENTS)
-                                .is_some_and(|block| !tile.intersects(block.path.padded(margin)))
-                        {
-                            return STROKE_BLOCK_SEGMENTS;
-                        }
-                        let bounds =
-                            Bounds::between(samples[segment], samples[segment + 1]).padded(margin);
-                        usize::from(!tile.intersects(bounds))
-                    };
+                    let skip = segment_skip(tile, samples, input.blocks, margin);
                     let mut ranges =
                         geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, Some(skip)).peekable();
                     if ranges.peek().is_none() {
@@ -1764,6 +1714,26 @@ impl StrokePainter {
             }
             Ok(())
         })
+    }
+}
+
+fn segment_skip<'a>(
+    bounds: Bounds,
+    samples: &'a [Point],
+    blocks: &'a [StrokeBounds],
+    margin: f32,
+) -> impl Fn(usize) -> usize + 'a {
+    move |segment| {
+        if segment.is_multiple_of(STROKE_BLOCK_SEGMENTS)
+            && blocks
+                .get(segment / STROKE_BLOCK_SEGMENTS)
+                .is_some_and(|block| !bounds.intersects(block.path.padded(margin)))
+        {
+            return STROKE_BLOCK_SEGMENTS;
+        }
+        usize::from(!bounds.intersects(
+            Bounds::between(samples[segment], samples[segment + 1]).padded(margin),
+        ))
     }
 }
 
@@ -1984,22 +1954,17 @@ fn submit_marker(
         }
     }
     let (edges, core) = indices.split_at(edge_count);
-    submit_geometry(
-        renderer,
-        GeometryTexture::Solid,
-        vertices,
-        edges,
-        false,
-        queued,
-    )?;
-    submit_geometry(
-        renderer,
-        GeometryTexture::Solid,
-        vertices,
-        core,
-        true,
-        queued,
-    )
+    for (indices, opaque) in [(edges, false), (core, true)] {
+        submit_geometry(
+            renderer,
+            GeometryTexture::Solid,
+            vertices,
+            indices,
+            opaque,
+            queued,
+        )?;
+    }
+    Ok(())
 }
 
 fn submit_geometry(
@@ -2072,6 +2037,11 @@ mod tests {
             self.renderer.clear([0.; 4])?;
             ink.committed(&self.frame(), app)
         }
+        fn replay(&self, painter: &mut StrokePainter, app: &App) -> TestResult {
+            self.renderer.clear([0.; 4])?;
+            painter.queued = 0;
+            painter.history(&self.frame(), app, 0, None, 1.)
+        }
     }
 
     #[test]
@@ -2097,14 +2067,11 @@ mod tests {
         app.history.active = Some(Stroke {
             tool,
             color: InkColor::from_rgb8(rgb),
-            width: 10.,
-            opacity: 0.5,
-            pressure_curve: 1.,
-            pressure_enabled: false,
             points: points
                 .iter()
                 .map(|&[x, y]| Point::new(x, y, 1., [0.; 2]))
                 .collect(),
+            ..Stroke::default()
         });
         app.history.commit();
     }
@@ -2350,8 +2317,6 @@ mod tests {
                         color: InkColor::from_rgb8([80, 160, 240]),
                         width: 24.,
                         opacity: 0.4,
-                        pressure_curve: 1.,
-                        pressure_enabled: false,
                         points: (0..2048)
                             .map(|i| {
                                 let x = 64. + (i % 128) as f32 * 59.;
@@ -2359,6 +2324,7 @@ mod tests {
                                 Point::new(x * scale, y * scale, 1., [0.; 2])
                             })
                             .collect(),
+                        ..Stroke::default()
                     }));
                 }
             }
@@ -2613,7 +2579,6 @@ mod tests {
             width: 2.,
             opacity: 0.6,
             pressure_enabled: true,
-            points: Vec::new(),
             ..Stroke::default()
         };
         for index in 0..2300 {
@@ -2666,9 +2631,7 @@ mod tests {
                 app.history.undo();
                 commit(&mut app, Tool::Pen, [20, 150, 240], &[[12., y], [95., y]]);
             }
-            canvas.renderer.clear([0.; 4])?;
-            replay.queued = 0;
-            replay.history(&frame, &app, 0, None, 1.)?;
+            canvas.replay(&mut replay, &app)?;
             let actual = canvas.pixels()?;
             canvas.renderer.clear([0.; 4])?;
             for stroke in app.history.strokes() {
@@ -2682,21 +2645,15 @@ mod tests {
             [220, 50, 100],
             &[[12., 16.], [95., 16.]],
         );
-        canvas.renderer.clear([0.; 4])?;
-        replay.queued = 0;
-        replay.history(&frame, &app, 0, None, 1.)?;
+        canvas.replay(&mut replay, &app)?;
         assert!(canvas.pixel(56, 16)?[3] > 0);
         assert!(canvas.pixel(56, 52)?[3] > 0);
         app.history.undo();
-        canvas.renderer.clear([0.; 4])?;
-        replay.queued = 0;
-        replay.history(&frame, &app, 0, None, 1.)?;
+        canvas.replay(&mut replay, &app)?;
         assert_eq!(canvas.pixel(56, 16)?[3], 0);
         assert!(canvas.pixel(56, 52)?[3] > 0);
         app.erase_sample(1, Point::new(56., 52., 1., [0.; 2]));
-        canvas.renderer.clear([0.; 4])?;
-        replay.queued = 0;
-        replay.history(&frame, &app, 0, None, 1.)?;
+        canvas.replay(&mut replay, &app)?;
         assert_eq!(canvas.pixel(56, 52)?[3], 0);
         Ok(())
     }
@@ -2710,9 +2667,8 @@ mod tests {
             color: InkColor::from_rgb8([80, 160, 240]),
             width: 9.,
             opacity: 0.4,
-            pressure_curve: 1.,
             pressure_enabled: true,
-            points: Vec::new(),
+            ..Stroke::default()
         };
         for i in 0..100 {
             let x = 8. + i as f32 * 0.8;
@@ -2775,9 +2731,9 @@ mod tests {
                 color: InkColor::from_rgb8([80, 160, 240]),
                 width: 4.,
                 opacity: 0.6,
-                pressure_curve: 1.,
                 pressure_enabled: true,
                 points,
+                ..Stroke::default()
             });
             app.history.commit();
             let stroke = app
@@ -3063,9 +3019,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn copying_premultiplied_ink_matches_blending_over_zero() -> TestResult {
-        let canvas = TestCanvas::new([320, 240])?;
+    fn color_copy_app() -> App {
         let mut app = app();
         commit(
             &mut app,
@@ -3079,6 +3033,13 @@ mod tests {
             [54, 160, 210],
             &[[80., 38.], [120., 160.]],
         );
+        app
+    }
+
+    #[test]
+    fn copying_premultiplied_ink_matches_blending_over_zero() -> TestResult {
+        let canvas = TestCanvas::new([320, 240])?;
+        let mut app = color_copy_app();
         let mut frame = canvas.frame();
         frame.scale = [1.25, 1.5];
         frame.aa = antialias(frame.scale);
@@ -3180,19 +3141,7 @@ mod tests {
             [320, 240],
             sdl3::pixels::PixelFormat::XRGB8888,
         )?)?;
-        let mut app = app();
-        commit(
-            &mut app,
-            Tool::Pen,
-            [230, 54, 16],
-            &[[30., 22.], [180., 116.]],
-        );
-        commit(
-            &mut app,
-            Tool::Marker,
-            [54, 160, 210],
-            &[[80., 38.], [120., 160.]],
-        );
+        let mut app = color_copy_app();
         let mut reference = Ink::default();
         let mut ink = Ink::default();
         let frame = canvas.frame();
@@ -3813,9 +3762,6 @@ mod tests {
                 tool,
                 color: InkColor::from_rgb8([80, 160, 240]),
                 width: 8.,
-                opacity: 0.5,
-                pressure_curve: 1.,
-                pressure_enabled: false,
                 points: (0..count)
                     .map(|point| {
                         let x = 10. + (point % 150) as f32 * 2.;
@@ -3823,6 +3769,7 @@ mod tests {
                         Point::new(x, y, 1., [0.; 2])
                     })
                     .collect(),
+                ..Stroke::default()
             }));
         }
         assert!(document_needs_layer(&app));
