@@ -106,8 +106,7 @@ enum SdlNativeAction<'a> {
     WindowIccProfile(&'a Window, &'a mut dyn FnMut(Option<&[u8]>)),
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     WindowPointer(&'a Window, NativeWindowProperty),
-    WindowNumber(&'a Window, WindowNumberQuery),
-    WindowFloat(&'a Window, WindowFloatQuery),
+    WindowMetric(&'a Window, WindowMetric),
     #[cfg(target_os = "windows")]
     WindowsMonitor(u32),
     IndirectTouch(SDL_TouchID),
@@ -337,37 +336,38 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                     ptr::null_mut(),
                 )))
             }
-            SdlNativeAction::WindowNumber(window, query) => {
+            SdlNativeAction::WindowMetric(window, query) => {
                 let native = window.raw.as_ptr();
-                let value = match query {
-                    WindowNumberQuery::DisplayId => SDL_GetDisplayForWindow(native).0 as i64,
+                match query {
+                    WindowMetric::DisplayId => {
+                        SdlNativeResult::Number(SDL_GetDisplayForWindow(native).0 as i64)
+                    }
                     #[cfg(target_os = "macos")]
-                    WindowNumberQuery::CocoaMetalViewTag => SDL_GetNumberProperty(
-                        SDL_GetWindowProperties(native),
-                        SDL_PROP_WINDOW_COCOA_METAL_VIEW_TAG_NUMBER,
-                        0,
-                    ),
+                    WindowMetric::CocoaMetalViewTag => {
+                        SdlNativeResult::Number(SDL_GetNumberProperty(
+                            SDL_GetWindowProperties(native),
+                            SDL_PROP_WINDOW_COCOA_METAL_VIEW_TAG_NUMBER,
+                            0,
+                        ))
+                    }
                     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                    WindowNumberQuery::X11Window => SDL_GetNumberProperty(
+                    WindowMetric::X11Window => SdlNativeResult::Number(SDL_GetNumberProperty(
                         SDL_GetWindowProperties(native),
                         SDL_PROP_WINDOW_X11_WINDOW_NUMBER,
                         0,
-                    ),
-                };
-                SdlNativeResult::Number(value)
-            }
-            SdlNativeAction::WindowFloat(window, query) => {
-                let native = window.raw.as_ptr();
-                let value = match query {
-                    WindowFloatQuery::SdrWhiteLevel => SDL_GetFloatProperty(
+                    )),
+                    WindowMetric::SdrWhiteLevel => SdlNativeResult::Float(SDL_GetFloatProperty(
                         SDL_GetWindowProperties(native),
                         SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT,
                         1.,
-                    ),
-                    WindowFloatQuery::DisplayScale => SDL_GetWindowDisplayScale(native),
-                    WindowFloatQuery::PixelDensity => SDL_GetWindowPixelDensity(native),
-                };
-                SdlNativeResult::Float(value)
+                    )),
+                    WindowMetric::DisplayScale => {
+                        SdlNativeResult::Float(SDL_GetWindowDisplayScale(native))
+                    }
+                    WindowMetric::PixelDensity => {
+                        SdlNativeResult::Float(SDL_GetWindowPixelDensity(native))
+                    }
+                }
             }
             #[cfg(target_os = "windows")]
             SdlNativeAction::WindowsMonitor(display) => {
@@ -1184,17 +1184,13 @@ enum WindowBooleanQuery<'a> {
     Borders(&'a mut [i32; 4]),
 }
 
-/// Numeric SDL property reads must use one of these known keys.
-enum WindowNumberQuery {
+/// Numeric window queries accept only known SDL metrics.
+enum WindowMetric {
     DisplayId,
     #[cfg(target_os = "macos")]
     CocoaMetalViewTag,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     X11Window,
-}
-
-/// Window floating-point metrics are read using one constrained SDL boundary.
-enum WindowFloatQuery {
     SdrWhiteLevel,
     DisplayScale,
     PixelDensity,
@@ -1266,10 +1262,8 @@ pub struct Window {
     owner: Option<sdl3::video::Window>,
 }
 impl Window {
-    /// Copy only a known numeric SDL window property; never expose a
-    /// property handle or unchecked key to higher-level callers.
-    fn query_number(&self, query: WindowNumberQuery) -> i64 {
-        sdl_native(SdlNativeAction::WindowNumber(self, query)).number()
+    fn query_metric(&self, query: WindowMetric) -> SdlNativeResult {
+        sdl_native(SdlNativeAction::WindowMetric(self, query))
     }
 
     /// Read native Window state or checked, synchronous output coordinates.
@@ -1316,11 +1310,6 @@ impl Window {
                 }
             }
         }
-    }
-
-    /// Read one SDL-owned window metric without exporting native handles.
-    fn query_float(&self, query: WindowFloatQuery) -> f32 {
-        sdl_native(SdlNativeAction::WindowFloat(self, query)).float()
     }
 
     /// Dispatch a closed set of window operations on SDL's owning thread.
@@ -1467,7 +1456,7 @@ impl Window {
     }
 
     pub fn sdr_white_level(&self) -> f32 {
-        self.query_float(WindowFloatQuery::SdrWhiteLevel)
+        self.query_metric(WindowMetric::SdrWhiteLevel).float()
     }
 
     #[cfg(target_os = "linux")]
@@ -1837,10 +1826,10 @@ impl Window {
         )
     }
     pub fn scale(&self) -> f32 {
-        self.query_float(WindowFloatQuery::DisplayScale).max(1.)
+        self.query_metric(WindowMetric::DisplayScale).float().max(1.)
     }
     pub fn pixel_density(&self) -> f32 {
-        let density = self.query_float(WindowFloatQuery::PixelDensity);
+        let density = self.query_metric(WindowMetric::PixelDensity).float();
         if density.is_finite() && density > 0. {
             density
         } else {
@@ -1864,7 +1853,7 @@ impl Window {
         self.run_command(WindowCommand::Show(show))
     }
     pub fn display_id(&self) -> Option<u32> {
-        let id = self.query_number(WindowNumberQuery::DisplayId) as u32;
+        let id = self.query_metric(WindowMetric::DisplayId).number() as u32;
         (id != 0).then_some(id)
     }
     /// Borrow a native backend handle from the window property list.
@@ -1891,7 +1880,7 @@ impl Window {
     /// Read the Cocoa Metal view tag without exposing the SDL property handle.
     #[cfg(target_os = "macos")]
     pub fn cocoa_metal_view_tag(&self) -> Option<isize> {
-        let tag = self.query_number(WindowNumberQuery::CocoaMetalViewTag);
+        let tag = self.query_metric(WindowMetric::CocoaMetalViewTag).number();
         (tag != 0)
             .then_some(tag)
             .and_then(|tag| tag.try_into().ok())
@@ -1912,7 +1901,7 @@ impl Window {
     /// Return the X11 drawable ID associated with this window.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn x11_window_number(&self) -> Option<u32> {
-        u32::try_from(self.query_number(WindowNumberQuery::X11Window))
+        u32::try_from(self.query_metric(WindowMetric::X11Window).number())
             .ok()
             .filter(|&id| id != 0)
     }
@@ -2629,12 +2618,13 @@ impl Renderer {
                 }
                 RenderCommand::SetTarget(target) => {
                     let raw = match target {
-                        RenderTarget::Ink(texture) => texture.raw.0.as_ptr(),
-                        RenderTarget::Previous(previous) => {
-                            previous.map_or(ptr::null_mut(), NonNull::as_ptr)
-                        }
+                        RenderTarget::Ink(texture) => Some(texture.raw.0),
+                        RenderTarget::Previous(previous) => previous,
                     };
-                    check(SDL_SetRenderTarget(native, raw))
+                    check(SDL_SetRenderTarget(
+                        native,
+                        raw.map_or(ptr::null_mut(), NonNull::as_ptr),
+                    ))
                 }
                 RenderCommand::DrawTexture(texture, source, destination) => {
                     check(SDL_RenderTexture(

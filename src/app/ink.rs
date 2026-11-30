@@ -1931,15 +1931,17 @@ fn submit_marker(
             .iter()
             .any(|&index| vertices[index as usize].color.a != 1.)
         {
-            triangles.swap(edge_count, i);
+            if edge_count != i {
+                triangles.swap(edge_count, i);
+            }
             edge_count += 1;
         }
     }
     let (edges, core) = indices.split_at(edge_count * 3);
-    for (indices, opaque) in [(edges, false), (core, true)]
-        .into_iter()
-        .filter(|(indices, _)| !indices.is_empty())
-    {
+    for (indices, opaque) in [(edges, false), (core, true)] {
+        if indices.is_empty() {
+            continue;
+        }
         renderer.with_opaque_geometry(opaque, || {
             submit_banded(
                 renderer,
