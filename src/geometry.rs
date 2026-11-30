@@ -74,7 +74,7 @@ fn ribbon(m: &mut Mesh, p: &[Point], range: RangeInclusive<usize>, stroke: &Stro
     let (first, last) = (*range.start(), *range.end());
     let segments = last - first;
     let caps = usize::from(first == 0) + usize::from(last + 1 == p.len());
-    let cap_stride = if aa > 0. { 2 } else { 1 };
+    let cap_stride = stride as usize / 2;
     // Reserve the complete ribbon and its end caps together instead of
     // growing the two buffers repeatedly during mesh construction.
     m.vertices
@@ -252,20 +252,19 @@ pub fn mesh_ranges(
             first = first.saturating_add(chunk).min(end);
             return (first > start).then_some(start..=first);
         };
-        while first < end {
+        let mut start = first;
+        while first < end && first - start < chunk {
             let count = skip(first);
             if count == 0 {
-                break;
-            }
-            first = (first + count).min(end);
-        }
-        let start = first;
-        // The initial segment was already accepted by the preceding scan.
-        if first < end && chunk != 0 {
-            first += 1;
-            while first < end && first - start < chunk && skip(first) == 0 {
                 first += 1;
+                continue;
             }
+            let last = first;
+            first = (first + count).min(end);
+            if last > start {
+                return Some(start..=last);
+            }
+            start = first;
         }
         (first > start).then_some(start..=first)
     })

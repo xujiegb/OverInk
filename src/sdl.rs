@@ -102,8 +102,6 @@ enum SdlNativeAction<'a> {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     WaylandScaleToDisplay,
     WindowIccProfile(&'a Window, &'a mut dyn FnMut(Option<&[u8]>)),
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
-    WindowPointer(&'a Window, NativeWindowProperty),
     WindowMetric(&'a Window, WindowMetric),
     #[cfg(target_os = "windows")]
     WindowsMonitor(u32),
@@ -326,25 +324,25 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 read(bytes);
                 SdlNativeResult::Done
             }
-            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
-            SdlNativeAction::WindowPointer(window, property) => {
-                let key = match property {
-                    #[cfg(target_os = "windows")]
-                    NativeWindowProperty::Win32Hwnd => SDL_PROP_WINDOW_WIN32_HWND_POINTER,
-                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                    NativeWindowProperty::WaylandSurface => SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER,
-                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                    NativeWindowProperty::WaylandDisplay => SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
-                };
-                SdlNativeResult::NativePointer(NonNull::new(SDL_GetPointerProperty(
-                    SDL_GetWindowProperties(window.raw.as_ptr()),
-                    key,
-                    ptr::null_mut(),
-                )))
-            }
             SdlNativeAction::WindowMetric(window, query) => {
                 let native = window.raw.as_ptr();
                 match query {
+                    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+                    WindowMetric::Pointer(property) => {
+                        let key = match property {
+                            #[cfg(target_os = "windows")]
+                            NativeWindowProperty::Win32Hwnd => SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+                            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                            NativeWindowProperty::WaylandSurface => SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER,
+                            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                            NativeWindowProperty::WaylandDisplay => SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
+                        };
+                        SdlNativeResult::NativePointer(NonNull::new(SDL_GetPointerProperty(
+                            SDL_GetWindowProperties(native),
+                            key,
+                            ptr::null_mut(),
+                        )))
+                    }
                     WindowMetric::DisplayId => {
                         SdlNativeResult::Number(SDL_GetDisplayForWindow(native).0 as i64)
                     }
@@ -1190,8 +1188,10 @@ enum WindowBooleanQuery<'a> {
     Borders(&'a mut [i32; 4]),
 }
 
-/// Numeric window queries accept only known SDL metrics.
+/// Window queries accept only known SDL properties.
 enum WindowMetric {
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+    Pointer(NativeWindowProperty),
     DisplayId,
     #[cfg(target_os = "macos")]
     CocoaMetalViewTag,
@@ -1871,7 +1871,7 @@ impl Window {
         &self,
         property: NativeWindowProperty,
     ) -> Option<NativeWindowHandle<'_>> {
-        sdl_native(SdlNativeAction::WindowPointer(self, property))
+        self.query_metric(WindowMetric::Pointer(property))
             .native_pointer()
             .map(|raw| NativeWindowHandle {
                 raw,
