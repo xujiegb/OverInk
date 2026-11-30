@@ -1865,7 +1865,7 @@ fn submit_banded(
         return Ok(());
     };
     let mut first = 0;
-    for (index, triangle) in indices.chunks_exact(3).enumerate() {
+    for (index, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
         let [a, b, c] = std::array::from_fn(|i| vertices[triangle[i] as usize].position);
         let left = (a.x.min(b.x).min(c.x) as i32).clamp(visible.x, visible.x + visible.w);
         let right = (a.x.max(b.x).max(c.x) as i32).clamp(visible.x, visible.x + visible.w);
