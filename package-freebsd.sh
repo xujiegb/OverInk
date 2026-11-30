@@ -290,6 +290,8 @@ prepare_target_sdk() {
     BUILD_STD=no
     if [ "$NATIVE" = yes ]; then
         [ "$RUST_HOST" = "$TARGET" ] || die "Rust host $RUST_HOST does not match $TARGET"
+        DEPENDENCY_SOURCE=installed
+        resolve_dependencies || die "Missing native runtime dependencies"
         return
     fi
     [ "$RUST_MODE" = rustup ] || die "Cross builds require rustup and rust-src."
@@ -441,13 +443,13 @@ EOF
         esac
     fi
     DEPENDENCY_SOURCE=repository
-    if target_pkg update -f && repository_dependencies; then
+    if target_pkg update -f && resolve_dependencies; then
         return
     fi
     if [ "$PACKAGE_ARCH" = i386 ] && [ -z "${OVERINK_PKG_REPOS_DIR:-}" ]; then
         printf '[WARN] Incomplete %s quarterly catalogue; trying latest.\n' "$ABI" >&2
         sed -i '' 's|/quarterly"|/latest"|' "$SDK/repos/OverInk.conf"
-        if target_pkg update -f && repository_dependencies; then
+        if target_pkg update -f && resolve_dependencies; then
             return
         fi
     fi
@@ -467,13 +469,18 @@ EOF
     mkdir -p "$SDK/ports-options"
     DEPENDENCY_SOURCE="ports:$PORTS_REVISION"
     printf '[*] Dependency metadata: FreeBSD Ports %s (binary availability not verified)\n' "$PORTS_REVISION"
+    resolve_dependencies || die "Cannot resolve target Ports dependencies"
 }
 
-repository_dependencies() {
-    # Resolve the complete signed target catalogue before compiling.
+resolve_dependencies() {
+    # Resolve one complete dependency source before compiling.
     for dep in $RUNTIME_DEPS; do
-        rows=$(target_pkg rquery -U '%n %o %v' "$dep") || return 1
-        row=$(printf '%s\n' "$rows" | LC_ALL=C sort -u)
+        case "$DEPENDENCY_SOURCE" in
+            installed) row=$(pkg query '%n %o %v' "$dep") || return 1 ;;
+            repository) row=$(target_pkg rquery -U '%n %o %v' "$dep") || return 1 ;;
+            *) row=$(ports_dependency "$dep") || return 1 ;;
+        esac
+        row=$(printf '%s\n' "$row" | LC_ALL=C sort -u)
         [ -n "$row" ] && [ "$(printf '%s\n' "$row" | wc -l | tr -d ' ')" = 1 ] || return 1
         printf '%s\n' "$row"
     done > "$SDK/dependencies"
@@ -583,27 +590,8 @@ EOF
 }
 
 write_metadata() {
-    # Resolve names, origins and versions from the target repository, or the
-    # explicitly recorded official Ports source revision on PPC64LE.
-    if [ "$NATIVE" = yes ]; then
-        DEPENDENCY_SOURCE=installed
-    fi
-    if [ "$DEPENDENCY_SOURCE" = repository ]; then
-        cp "$SDK/dependencies" "$META/dependencies"
-    else
-        for dep in $RUNTIME_DEPS; do
-            if [ "$NATIVE" = yes ]; then
-                row=$(pkg query '%n %o %v' "$dep") || die "Missing runtime package: $dep"
-            else
-                row=$(ports_dependency "$dep") || die "Cannot determine target metadata for $dep"
-            fi
-            [ -n "$row" ] && [ "$(printf '%s\n' "$row" | wc -l | tr -d ' ')" = 1 ] ||
-                die "Missing or ambiguous package: $dep"
-            printf '%s\n' "$row"
-        done > "$META/dependencies"
-    fi
     jq -Rn '[inputs | split(" ") | {key: .[0], value: {origin: .[1], version: .[2]}}] | from_entries' \
-        < "$META/dependencies" > "$META/deps.json"
+        < "$SDK/dependencies" > "$META/deps.json"
     jq -n --arg version "$PKG_VERSION" --arg abi "$ABI" --arg url "$REPO_URL" \
         --arg dependency_source "$DEPENDENCY_SOURCE" \
         --slurpfile deps "$META/deps.json" '{

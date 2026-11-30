@@ -1932,7 +1932,7 @@ fn submit_marker(
                 vertices,
                 indices,
                 queued,
-                SOFTWARE_TRIANGLE_PIXELS / if opaque { 4 } else { 8 },
+                SOFTWARE_TRIANGLE_PIXELS / 4,
             )
         })?;
     }

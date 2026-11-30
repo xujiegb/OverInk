@@ -96,7 +96,6 @@ enum SdlNativeAction<'a> {
     DestroyTexture(NonNull<SDL_Texture>),
     DestroyRenderer(NonNull<SDL_Renderer>),
     DestroyWindow(SDL_WindowID, NonNull<SDL_Window>),
-    LookupWindow(SDL_WindowID),
     TextureModulation(&'a OwnedTexture, [f32; 3], f32),
     TextureUpload(&'a OwnedTexture, Option<&'a SDL_Rect>, &'a [u8], i32),
     RendererColorProperty(&'a Renderer, RendererPropertyQuery),
@@ -128,7 +127,6 @@ enum SdlNativeResult {
     Properties(SDL_PropertiesID),
     Success(bool),
     Text(Option<String>),
-    Window(Option<NonNull<SDL_Window>>),
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     NativePointer(Option<NonNull<c_void>>),
     Number(i64),
@@ -160,7 +158,6 @@ impl SdlNativeResult {
     result_value!(succeeded, Success, bool, false);
 
     result_value!(text, Text, Option<String>, None);
-    result_value!(window, Window, Option<NonNull<SDL_Window>>, None);
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     result_value!(native_pointer, NativePointer, Option<NonNull<c_void>>, None);
@@ -234,9 +231,6 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                     SDL_DestroyWindow(native);
                 }
                 SdlNativeResult::Done
-            }
-            SdlNativeAction::LookupWindow(id) => {
-                SdlNativeResult::Window(NonNull::new(SDL_GetWindowFromID(id)))
             }
             SdlNativeAction::TextureModulation(texture, rgb, alpha) => {
                 let raw = texture.0.as_ptr();
@@ -1286,12 +1280,6 @@ pub struct Window {
 }
 impl Window {
     /// Resolve an ID just returned by an SDL window constructor.
-    fn lookup_created(id: SDL_WindowID) -> Result<NonNull<SDL_Window>, String> {
-        sdl_native(SdlNativeAction::LookupWindow(id))
-            .window()
-            .ok_or_else(|| format!("SDL could not find the window it just created: {}", error()))
-    }
-
     /// Copy only a known numeric SDL window property; never expose a
     /// property handle or unchecked key to higher-level callers.
     fn query_number(&self, query: WindowNumberQuery) -> i64 {
@@ -1593,7 +1581,7 @@ impl Window {
                         ));
                     }
                     let id = SDL_WindowID(id);
-                    let raw = Self::lookup_created(id)?;
+                    let raw = NonNull::new(SDL_GetWindowFromID(id)).ok_or_else(error)?;
                     SDL_SetWindowTitle(raw.as_ptr(), title.as_ptr());
                     return Ok(Self {
                         raw,
@@ -1676,7 +1664,7 @@ impl Window {
             return Err(format!("SDL did not assign a window ID: {}", error()));
         }
         Ok(Self {
-            raw: Self::lookup_created(id)?,
+            raw: NonNull::new(owner.raw()).ok_or_else(error)?,
             id,
             owner: Some(owner),
         })
