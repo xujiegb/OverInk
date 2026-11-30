@@ -1418,9 +1418,8 @@ impl StrokePainter {
         let skip = visibility
             .filter(|_| stroke.tool != Tool::Arrow)
             .map(|region| segment_skip(region.bounds, samples, input.blocks, margin, None));
-        let (origin, scale) = region.map_or(([0; 2], [1.; 2]), |region| {
-            (region.origin, frame.scale)
-        });
+        let (origin, scale) =
+            region.map_or(([0; 2], [1.; 2]), |region| (region.origin, frame.scale));
         if let Some(cache) = &mut live {
             let [r, g, b] = rgb;
             cache.retain_stable(
