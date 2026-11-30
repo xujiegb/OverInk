@@ -1391,6 +1391,14 @@ impl StrokePainter {
             let Some(rect) = marker_rect(frame, &self.samples, stroke.width + frame.aa) else {
                 return Ok(());
             };
+            if renderer.name == "software"
+                && region.is_none()
+                && frame
+                    .clip
+                    .is_some_and(|clip| !intersects(rect, pixel_clip_rect(clip, frame.scale)))
+            {
+                return Ok(());
+            }
             if self.ensure_marker_texture(renderer, [rect.w, rect.h]) {
                 return self.marker(frame, rgb, stroke, region, white, rect);
             }
@@ -2654,6 +2662,21 @@ mod tests {
             assert_eq!(actual, expected);
         }
         assert!(visible);
+
+        let mut painter = StrokePainter::default();
+        let clip = SDL_Rect {
+            x: 0,
+            y: 0,
+            w: 3072,
+            h: 4,
+        };
+        frame.clip = Some(clip);
+        canvas.renderer.clear([0.; 4])?;
+        canvas.renderer.try_set_clip_rect(Some(&clip))?;
+        painter.stroke(&frame, stroke)?;
+        assert!(painter.marker_mask.is_none());
+        assert_eq!(painter.submitted_indices, 0);
+        assert!(canvas.pixels()?.iter().all(|pixel| *pixel == [0; 4]));
         Ok(())
     }
 
