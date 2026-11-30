@@ -25,6 +25,10 @@ const LIVE_PREFIX_BATCHES: usize = 8;
 // SDL expands indexed geometry before upload. Bound each upload, including
 // those for a large document rebuild or one unusually long stroke.
 const GEOMETRY_BATCH: usize = 24_576;
+// SDL software blending allocates a temporary surface the size of each
+// triangle's clipped bounding rectangle, even for a very thin diagonal.
+const SOFTWARE_TRIANGLE_PIXELS: i64 = 512 * 1024;
+const SOFTWARE_TRIANGLE_BAND_ROWS: i32 = 128;
 // Bound all retained ink and composition targets across displays, regardless
 // of pixel format. Dense HDR pages can replay directly without a second FP16 surface.
 pub(super) const MAX_INK_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
@@ -546,7 +550,7 @@ impl Ink {
         } else {
             SDL_PIXELFORMAT_RGBA32
         };
-        if renderer.extended && renderer.name != "metal" {
+        if frame.texture_budget == 0 || renderer.extended && renderer.name != "metal" {
             self.invalidate_layer();
             return self.painter.history(frame, app, 0, None, 1.);
         }
@@ -1494,8 +1498,9 @@ impl StrokePainter {
                 {
                     self.submitted_indices += batch.indices.len();
                 }
-                submit(
-                    frame.renderer,
+                submit_ribbon(
+                    frame,
+                    region,
                     paper,
                     &batch.vertices,
                     &batch.indices,
@@ -1519,8 +1524,9 @@ impl StrokePainter {
             {
                 self.submitted_indices += self.mesh.indices.len();
             }
-            submit(
-                frame.renderer,
+            submit_ribbon(
+                frame,
+                region,
                 paper,
                 &self.vertices,
                 &self.mesh.indices,
@@ -1629,19 +1635,40 @@ impl StrokePainter {
         renderer.with_pixel_scale_and_clip(scale, clip, || {
             for y in (first_y..visible.y + visible.h).step_by(tile_height as usize) {
                 for x in (first_x..visible.x + visible.w).step_by(tile_width as usize) {
-                    let width = (right - x).min(tile_width) as f32;
-                    let height = (bottom - y).min(tile_height) as f32;
+                    let cell = SDL_Rect {
+                        x,
+                        y,
+                        w: (right - x).min(tile_width),
+                        h: (bottom - y).min(tile_height),
+                    };
+                    let software = renderer.name == "software";
+                    let draw = if software {
+                        let Some(draw) = pixel_intersection(cell, visible) else {
+                            continue;
+                        };
+                        draw
+                    } else {
+                        cell
+                    };
+                    // Preserve the original mask grid and vertex origin.
+                    // On software, rasterize and composite only the visible
+                    // portion of the cell rather than clearing/blitting it all.
+                    let local = SDL_Rect {
+                        x: draw.x - x,
+                        y: draw.y - y,
+                        ..draw
+                    };
                     let src = SDL_FRect {
-                        x: 0.,
-                        y: 0.,
-                        w: width,
-                        h: height,
+                        x: local.x as f32,
+                        y: local.y as f32,
+                        w: local.w as f32,
+                        h: local.h as f32,
                     };
                     let mut tile = Bounds {
                         min: [x as f32 / frame.scale[0], y as f32 / frame.scale[1]],
                         max: [
-                            (x as f32 + width) / frame.scale[0],
-                            (y as f32 + height) / frame.scale[1],
+                            (x + cell.w) as f32 / frame.scale[0],
+                            (y + cell.h) as f32 / frame.scale[1],
                         ],
                     };
                     if let Some(region) = visibility {
@@ -1681,44 +1708,55 @@ impl StrokePainter {
                     // private mask always uses its initial unit scale.
                     renderer.with_target(mask, || {
                         let clear = [1., 1., 1., 0.];
-                        if renderer.name == "software"
-                            && (width < tile_width as f32 || height < tile_height as f32)
-                        {
-                            renderer.replace_rect(&src, clear)?;
-                        } else {
-                            renderer.clear(clear)?;
+                        let cropped = software
+                            && (local.x != 0
+                                || local.y != 0
+                                || local.w != tile_width
+                                || local.h != tile_height);
+                        if cropped {
+                            renderer.try_set_clip_rect(Some(&local))?;
                         }
-                        for range in ranges {
-                            self.mesh.update(stroke, samples, range, frame.aa, false);
-                            set_vertices(
-                                &self.mesh,
-                                &mut self.vertices,
-                                [1.; 3],
-                                1.,
-                                frame.scale,
-                                [x, y],
-                                false,
-                            );
-                            #[cfg(test)]
-                            {
-                                self.submitted_indices += self.mesh.indices.len();
+                        let result = (|| {
+                            if cropped {
+                                renderer.replace_rect(&src, clear)?;
+                            } else {
+                                renderer.clear(clear)?;
                             }
-                            submit(
-                                renderer,
-                                None,
-                                &self.vertices,
-                                &self.mesh.indices,
-                                &mut self.queued,
-                            )?;
+                            for range in ranges {
+                                self.mesh.update(stroke, samples, range, frame.aa, false);
+                                set_vertices(
+                                    &self.mesh,
+                                    &mut self.vertices,
+                                    [1.; 3],
+                                    1.,
+                                    frame.scale,
+                                    [x, y],
+                                    false,
+                                );
+                                #[cfg(test)]
+                                {
+                                    self.submitted_indices += self.mesh.indices.len();
+                                }
+                                submit_marker(
+                                    renderer,
+                                    &self.vertices,
+                                    &mut self.mesh.indices,
+                                    &mut self.queued,
+                                )?;
+                            }
+                            Ok(())
+                        })();
+                        if cropped {
+                            result.and(renderer.try_set_clip_rect(None))
+                        } else {
+                            result
                         }
-                        Ok(())
                     })?;
                     self.queued = 0;
                     let dst = SDL_FRect {
-                        x: (x - origin[0]) as f32,
-                        y: (y - origin[1]) as f32,
-                        w: width,
-                        h: height,
+                        x: (draw.x - origin[0]) as f32,
+                        y: (draw.y - origin[1]) as f32,
+                        ..src
                     };
                     renderer
                         .with_color_scale(white, || mask.draw(renderer, Some(&src), Some(&dst)))?;
@@ -1776,6 +1814,130 @@ fn set_vertices(
     }));
 }
 
+/// Long, oblique software triangles are expensive: SDL allocates and
+/// scans their entire bounding rectangle. Clip only those triangles into
+/// narrow strips, keeping the original vertices, interpolation and order.
+/// SDL's rectangle-pair optimization remains intact for axis-aligned
+/// triangles. The ordinary fast path needs no extra mesh or texture.
+fn submit_ribbon(
+    frame: &Frame<'_>,
+    region: Option<InkClip>,
+    texture: Option<&Texture>,
+    vertices: &[SDL_Vertex],
+    indices: &[u32],
+    queued: &mut usize,
+) -> Result<(), String> {
+    if region.is_none()
+        && texture.is_none()
+        && frame.renderer.name == "software"
+        && frame.scale == [1.; 2]
+        && layer_bytes(frame.pixels, SDL_PIXELFORMAT_RGBA32) > MAX_INK_TEXTURE_BYTES
+    {
+        return submit_banded(
+            frame.renderer,
+            frame.pixels,
+            frame.clip,
+            vertices,
+            indices,
+            queued,
+            SOFTWARE_TRIANGLE_PIXELS,
+        );
+    }
+    submit(frame.renderer, texture, vertices, indices, queued)
+}
+
+fn submit_banded(
+    renderer: &Renderer,
+    [width, height]: [i32; 2],
+    clip: Option<SDL_Rect>,
+    vertices: &[SDL_Vertex],
+    indices: &[u32],
+    queued: &mut usize,
+    limit: i64,
+) -> Result<(), String> {
+    let surface = SDL_Rect {
+        x: 0,
+        y: 0,
+        w: width,
+        h: height,
+    };
+    let Some(visible) = clip.map_or(Some(surface), |clip| pixel_intersection(surface, clip)) else {
+        return Ok(());
+    };
+    let mut first = 0;
+    for (index, triangle) in indices.chunks_exact(3).enumerate() {
+        let [a, b, c] = std::array::from_fn(|i| vertices[triangle[i] as usize].position);
+        let left = (a.x.min(b.x).min(c.x) as i32).clamp(visible.x, visible.x + visible.w);
+        let right = (a.x.max(b.x).max(c.x) as i32).clamp(visible.x, visible.x + visible.w);
+        let top = (a.y.min(b.y).min(c.y) as i32).clamp(visible.y, visible.y + visible.h);
+        let bottom = (a.y.max(b.y).max(c.y) as i32).clamp(visible.y, visible.y + visible.h);
+        if i64::from((right - left).max(0)) * i64::from((bottom - top).max(0)) <= limit
+            // Two triangles may be coalesced into an SDL rectangle only
+            // when both an X and a Y coordinate match within each triangle.
+            || (a.x == b.x || b.x == c.x || c.x == a.x)
+                && (a.y == b.y || b.y == c.y || c.y == a.y)
+        {
+            continue;
+        }
+        let offset = index * 3;
+        submit(renderer, None, vertices, &indices[first..offset], queued)?;
+        // SDL truncates software vertex coordinates before rasterization.
+        // Intersect those same integer triangle edges with the strip;
+        // expand the horizontal bounds by one pixel for rounding.
+        let points = [a, b, c].map(|p| [f64::from(p.x as i32), f64::from(p.y as i32)]);
+        let rows = ((bottom - top) / 4).clamp(1, SOFTWARE_TRIANGLE_BAND_ROWS);
+        let result = (|| {
+            for y in (top..bottom).step_by(rows as usize) {
+                let end = (y + rows).min(bottom);
+                let Some((x, w)) = triangle_strip(points, y, end, left, right) else {
+                    continue;
+                };
+                renderer.try_set_clip_rect(Some(&SDL_Rect {
+                    x,
+                    y,
+                    w,
+                    h: end - y,
+                }))?;
+                submit(renderer, None, vertices, triangle, queued)?;
+            }
+            Ok(())
+        })();
+        result.and(renderer.try_set_clip_rect(clip.as_ref()))?;
+        first = offset + 3;
+    }
+    submit(renderer, None, vertices, &indices[first..], queued)
+}
+
+fn triangle_strip(
+    points: [[f64; 2]; 3],
+    top: i32,
+    bottom: i32,
+    left: i32,
+    right: i32,
+) -> Option<(i32, i32)> {
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for i in 0..3 {
+        let [ax, ay] = points[i];
+        let [bx, by] = points[(i + 1) % 3];
+        let y0 = ay.min(by).max(f64::from(top));
+        let y1 = ay.max(by).min(f64::from(bottom));
+        if y0 > y1 {
+            continue;
+        }
+        let xs = if ay == by {
+            [ax, bx]
+        } else {
+            [y0, y1].map(|y| ax + (bx - ax) * (y - ay) / (by - ay))
+        };
+        min = min.min(xs[0]).min(xs[1]);
+        max = max.max(xs[0]).max(xs[1]);
+    }
+    let x0 = (min.floor() as i32).saturating_sub(1).clamp(left, right);
+    let x1 = (max.ceil() as i32).saturating_add(1).clamp(left, right);
+    (x1 > x0).then_some((x0, x1 - x0))
+}
+
 fn submit(
     renderer: &Renderer,
     texture: Option<&Texture>,
@@ -1792,6 +1954,62 @@ fn submit(
         && renderer.name == "software"
         && vertices.iter().all(|vertex| vertex.color.a == 1.);
     let texture = texture.map_or(GeometryTexture::Solid, GeometryTexture::Ink);
+    submit_geometry(renderer, texture, vertices, indices, opaque, queued)
+}
+
+/// The software marker mask is white throughout. Opaque white triangles
+/// can overwrite it without allocating SDL's per-triangle blend surface.
+/// Keep the relative order of all partially transparent triangles (their
+/// integer alpha rounding is order-sensitive); opaque coverage saturates
+/// the mask, so opaque triangles may be painted last.
+fn submit_marker(
+    renderer: &Renderer,
+    vertices: &[SDL_Vertex],
+    indices: &mut [u32],
+    queued: &mut usize,
+) -> Result<(), String> {
+    if renderer.name != "software" {
+        return submit(renderer, None, vertices, indices, queued);
+    }
+    let mut edge_count = 0;
+    for first in (0..indices.len()).step_by(3) {
+        if indices[first..first + 3]
+            .iter()
+            .any(|&index| vertices[index as usize].color.a != 1.)
+        {
+            for offset in 0..3 {
+                indices.swap(edge_count + offset, first + offset);
+            }
+            edge_count += 3;
+        }
+    }
+    let (edges, core) = indices.split_at(edge_count);
+    submit_geometry(
+        renderer,
+        GeometryTexture::Solid,
+        vertices,
+        edges,
+        false,
+        queued,
+    )?;
+    submit_geometry(
+        renderer,
+        GeometryTexture::Solid,
+        vertices,
+        core,
+        true,
+        queued,
+    )
+}
+
+fn submit_geometry(
+    renderer: &Renderer,
+    texture: GeometryTexture<'_>,
+    vertices: &[SDL_Vertex],
+    indices: &[u32],
+    opaque: bool,
+    queued: &mut usize,
+) -> Result<(), String> {
     for batch in indices.chunks(GEOMETRY_BATCH) {
         if *queued + batch.len() > GEOMETRY_BATCH {
             renderer.flush()?;
@@ -2038,6 +2256,71 @@ mod tests {
         Ok(())
     }
 
+    // A thin screen-spanning diagonal used to reserve almost an entire
+    // second surface inside SDL for every blended triangle.
+    #[test]
+    #[ignore = "large software diagonal profiling workload"]
+    fn profile_software_diagonal() -> TestResult {
+        for &[width, height] in profile_sizes() {
+            let canvas = TestCanvas::new([width, height])?;
+            let frame = canvas.frame();
+            let stroke = Stroke {
+                tool: Tool::Pen,
+                color: InkColor::default(),
+                width: 18.,
+                opacity: 0.5,
+                pressure_curve: 1.,
+                pressure_enabled: false,
+                points: [
+                    Point::new(12.5, 12.5, 1., [0.; 2]),
+                    Point::new(width as f32 - 12.5, height as f32 - 12.5, 1., [0.; 2]),
+                ]
+                .to_vec(),
+            };
+            let mesh = geometry::mesh(&stroke, frame.aa);
+            let mut vertices = Vec::new();
+            set_vertices(
+                &mesh,
+                &mut vertices,
+                [0.2, 0.6, 0.8],
+                stroke.opacity,
+                [1.; 2],
+                [0; 2],
+                false,
+            );
+            let reference = std::env::var_os("OVERINK_PROFILE_DIAGONAL_REFERENCE").is_some();
+            let frames = 4;
+            let mut total = Duration::ZERO;
+            let mut slowest = Duration::ZERO;
+            let mut first = Duration::ZERO;
+            for i in 0..frames + 2 {
+                let started = Instant::now();
+                canvas.renderer.clear([0.; 4])?;
+                if reference {
+                    submit(frame.renderer, None, &vertices, &mesh.indices, &mut 0)?;
+                } else {
+                    submit_ribbon(&frame, None, None, &vertices, &mesh.indices, &mut 0)?;
+                }
+                canvas.renderer.present()?;
+                let elapsed = started.elapsed();
+                if i == 0 {
+                    first = elapsed;
+                } else if i >= 2 {
+                    total += elapsed;
+                    slowest = slowest.max(elapsed);
+                }
+            }
+            assert!(canvas.pixel(width / 2, height / 2)?[3] > 0);
+            println!(
+                "PROFILE,{width},{height},diagonal,{frames},{:.3},{:.3},{:.3}",
+                total.as_secs_f64() * 1000. / f64::from(frames),
+                slowest.as_secs_f64() * 1000.,
+                first.as_secs_f64() * 1000.
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "large software renderer profiling workload"]
     fn profile_software_stress() -> TestResult {
@@ -2268,6 +2551,111 @@ mod tests {
                 assert_eq!(canvas.pixels()?, expected);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn large_software_triangles_match_unbanded_pixels_and_restore_clip() -> TestResult {
+        let canvas = TestCanvas::new([320, 200])?;
+        let stroke = Stroke {
+            tool: Tool::Pen,
+            color: InkColor::default(),
+            width: 18.,
+            opacity: 0.5,
+            pressure_curve: 1.,
+            pressure_enabled: false,
+            points: [
+                [-5.5, 10.25],
+                [310.75, 193.5],
+                [15.25, 185.75],
+                [303.5, 10.25],
+            ]
+            .map(|[x, y]| Point::new(x, y, 1., [0.; 2]))
+            .to_vec(),
+        };
+        let mesh = geometry::mesh(&stroke, 0.8);
+        let mut vertices = Vec::new();
+        set_vertices(
+            &mesh,
+            &mut vertices,
+            [0.2, 0.6, 0.8],
+            stroke.opacity,
+            [1.; 2],
+            [0; 2],
+            false,
+        );
+        let clip = SDL_Rect {
+            x: 17,
+            y: 13,
+            w: 285,
+            h: 164,
+        };
+        for clip in [None, Some(clip)] {
+            canvas.renderer.clear(ORDINARY_BACKGROUND)?;
+            canvas.renderer.try_set_clip_rect(clip.as_ref())?;
+            canvas
+                .renderer
+                .geometry(GeometryTexture::Solid, &vertices, &mesh.indices)?;
+            let expected = canvas.pixels()?;
+            canvas.renderer.clear(ORDINARY_BACKGROUND)?;
+            submit_banded(
+                &canvas.renderer,
+                [320, 200],
+                clip,
+                &vertices,
+                &mesh.indices,
+                &mut 0,
+                4096,
+            )?;
+            assert_eq!(canvas.pixels()?, expected);
+            // Drawing after banded submission must still use the original clip.
+            canvas.renderer.replace_rect(
+                &SDL_FRect {
+                    x: 0.,
+                    y: 0.,
+                    w: 320.,
+                    h: 200.,
+                },
+                [1.; 4],
+            )?;
+            assert_eq!(canvas.pixel(0, 0)? == [255; 4], clip.is_none());
+            assert_eq!(canvas.pixel(100, 100)?, [255; 4]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn software_marker_core_matches_ordered_blending_at_crossings() -> TestResult {
+        let canvas = TestCanvas::new([256, 192])?;
+        let stroke = Stroke {
+            tool: Tool::Marker,
+            color: InkColor::default(),
+            width: 28.,
+            opacity: 0.4,
+            pressure_curve: 1.,
+            pressure_enabled: false,
+            points: [
+                [-10.25, 30.75],
+                [210.75, 170.5],
+                [20.5, 150.25],
+                [220.25, 12.5],
+                [30.25, 40.5],
+                [200.75, 180.25],
+            ]
+            .map(|[x, y]| Point::new(x, y, 1., [0.; 2]))
+            .to_vec(),
+        };
+        let mut vertices = Vec::new();
+        let mut mesh = geometry::mesh(&stroke, 0.8);
+        set_vertices(&mesh, &mut vertices, [1.; 3], 1., [1.; 2], [0; 2], false);
+        canvas.renderer.clear([1., 1., 1., 0.])?;
+        canvas
+            .renderer
+            .geometry(GeometryTexture::Solid, &vertices, &mesh.indices)?;
+        let expected = canvas.pixels()?;
+        canvas.renderer.clear([1., 1., 1., 0.])?;
+        submit_marker(&canvas.renderer, &vertices, &mut mesh.indices, &mut 0)?;
+        assert_eq!(canvas.pixels()?, expected);
         Ok(())
     }
 
@@ -2991,6 +3379,12 @@ mod tests {
             assert_eq!(actual, expected);
         }
         assert!(visible);
+
+        frame.clip = None;
+        canvas.renderer.try_set_clip_rect(None)?;
+        canvas.renderer.clear([0.; 4])?;
+        ink.painter.stroke(&frame, stroke)?;
+        assert_eq!(canvas.pixels()?, full);
 
         let mut painter = StrokePainter::default();
         let clip = SDL_Rect {

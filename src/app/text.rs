@@ -2083,30 +2083,9 @@ mod tests {
             panic!("IME test strings must not contain NUL bytes");
         };
         let id = SDL_WindowID(1);
-        let event = if event_type == SDL_EVENT_TEXT_EDITING {
-            SDL_Event {
-                edit: SDL_TextEditingEvent {
-                    r#type: event_type,
-                    timestamp,
-                    windowID: id,
-                    text: value.as_ptr(),
-                    start: 0,
-                    length: 0,
-                    ..Default::default()
-                },
-            }
-        } else {
-            SDL_Event {
-                text: SDL_TextInputEvent {
-                    r#type: event_type,
-                    timestamp,
-                    windowID: id,
-                    text: value.as_ptr(),
-                    ..Default::default()
-                },
-            }
-        };
-        gui.event(&event, id, SIZE);
+        with_synthetic_text_event(event_type, id, &value, timestamp, |event| {
+            gui.event(event, id, SIZE);
+        });
     }
 
     fn key_down(gui: &mut Gui, key: SDL_Keycode) {

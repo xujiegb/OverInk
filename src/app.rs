@@ -3475,15 +3475,13 @@ fn smoke_text_history(app: &mut App, canvas: &mut canvas::Canvas) -> Result<(), 
     if !canvas.window.text_input_active() {
         return Err("Canvas text input smoke failed".into());
     }
-    canvas.text_event(
-        app,
-        &SDL_Event {
-            text: SDL_TextInputEvent {
-                r#type: SDL_EVENT_TEXT_INPUT,
-                windowID: window_id,
-                text: c"Queued annotation".as_ptr(),
-                ..Default::default()
-            },
+    with_synthetic_text_event(
+        SDL_EVENT_TEXT_INPUT,
+        window_id,
+        c"Queued annotation",
+        0,
+        |event| {
+            canvas.text_event(app, event);
         },
     );
     canvas.flush_text_events(app, egui::Theme::Light)?;

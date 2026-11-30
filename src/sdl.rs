@@ -959,6 +959,9 @@ pub fn set_clipboard_text(value: &str) {
 
 /// Copy SDL-owned clipboard text before releasing its allocation through RAII.
 pub fn clipboard_text() -> Option<String> {
+    if !is_main_thread() || !SDL_VIDEO_READY.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     sdl_native(SdlNativeAction::ClipboardRead).text()
 }
 
@@ -1004,6 +1007,41 @@ fn event_text(
             .into_owned()
     };
     Some((text, timestamp, start, length))
+}
+
+/// Synchronously deliver a synthetic SDL text event for smoke checks and
+/// IME regressions. Keep its C string and native payload inside this adapter,
+/// rather than duplicating pointer construction in the application.
+pub(crate) fn with_synthetic_text_event(
+    ty: SDL_EventType,
+    id: SDL_WindowID,
+    text: &CStr,
+    timestamp: u64,
+    deliver: impl FnOnce(&SDL_Event),
+) {
+    let text = text.as_ptr();
+    let event = if ty == SDL_EVENT_TEXT_EDITING {
+        SDL_Event {
+            edit: SDL_TextEditingEvent {
+                r#type: ty,
+                timestamp,
+                windowID: id,
+                text,
+                ..Default::default()
+            },
+        }
+    } else {
+        SDL_Event {
+            text: SDL_TextInputEvent {
+                r#type: SDL_EVENT_TEXT_INPUT,
+                timestamp,
+                windowID: id,
+                text,
+                ..Default::default()
+            },
+        }
+    };
+    deliver(&event);
 }
 
 /// Return text input while the SDL event's native text pointer remains valid.
@@ -3212,11 +3250,14 @@ impl TestSurface {
 
 #[cfg(test)]
 impl TestRenderer {
-    fn readback(&self) -> Result<sdl3::surface::Surface<'static>, String> {
+    fn readback(
+        &self,
+        region: Option<sdl3::rect::Rect>,
+    ) -> Result<sdl3::surface::Surface<'static>, String> {
         use sdl3::pixels::PixelFormat;
         let surface = self
             .canvas
-            .read_pixels(None)
+            .read_pixels(region)
             .map_err(|error| error.to_string())?;
         if surface.pixel_format_enum() == PixelFormat::RGBA32 {
             Ok(surface)
@@ -3228,25 +3269,23 @@ impl TestRenderer {
     }
 
     pub fn pixel(&self, x: i32, y: i32) -> Result<[u8; 4], String> {
-        let surface = self.readback()?;
-        let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
-            return Err("Pixel is outside the test surface".into());
-        };
-        let (width, height) = surface.size();
-        if x >= width || y >= height {
+        let (width, height) = self.canvas.surface().size();
+        if x < 0 || y < 0 || x as u32 >= width || y as u32 >= height {
             return Err("Pixel is outside the test surface".into());
         }
-        let offset = y as usize * surface.pitch() as usize + x as usize * 4;
+        // Read only the requested pixel: a whole 16K readback adds another
+        // 506 MiB and would contaminate the profiling process's peak RSS.
+        let surface = self.readback(Some(sdl3::rect::Rect::new(x, y, 1, 1)))?;
         surface.with_lock(|pixels| {
             pixels
-                .get(offset..offset + 4)
-                .and_then(|pixel| pixel.try_into().ok())
+                .first_chunk::<4>()
+                .copied()
                 .ok_or_else(|| "Incomplete SDL pixel readback".into())
         })
     }
 
     pub fn pixels(&self) -> Result<Vec<[u8; 4]>, String> {
-        let surface = self.readback()?;
+        let surface = self.readback(None)?;
         let (width, height) = surface.size();
         let pitch = surface.pitch() as usize;
         let row_bytes = width as usize * 4;
