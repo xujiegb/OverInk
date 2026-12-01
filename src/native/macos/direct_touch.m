@@ -68,40 +68,27 @@ bool overink_macos_set_passthrough(uint32_t window_id, bool pass, bool refresh_m
     return true;
 }
 
-// AppKit owns the event and the monitor token. Only counts cross to Rust.
+// AppKit owns the monitor; the scalar callback wakes the SDL event loop.
 static id OverInkPencilMonitor;
-static uint32_t OverInkPencilPending;
 
-bool overink_macos_install_pencil(void) {
-    if (![NSThread isMainThread] || OverInkPencilMonitor != nil) {
+bool overink_macos_install_pencil(uint32_t event_type, bool wake(uint32_t)) {
+    if (![NSThread isMainThread] || event_type == 0 || OverInkPencilMonitor != nil) {
         return false;
     }
     // NSEventMaskChangeMode, also when building against an older SDK.
     const NSEventMask changeMode = 1ULL << 38;
     OverInkPencilMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:changeMode
         handler:^NSEvent *(NSEvent *event) {
-            if (OverInkPencilPending < UINT32_MAX) {
-                OverInkPencilPending++;
-            }
+            wake(event_type);
             return event;
         }];
     return OverInkPencilMonitor != nil;
-}
-
-uint32_t overink_macos_take_pencil(void) {
-    if (![NSThread isMainThread]) {
-        return 0;
-    }
-    uint32_t pending = OverInkPencilPending;
-    OverInkPencilPending = 0;
-    return pending;
 }
 
 void overink_macos_uninstall_pencil(void) {
     if ([NSThread isMainThread] && OverInkPencilMonitor != nil) {
         [NSEvent removeMonitor:OverInkPencilMonitor];
         OverInkPencilMonitor = nil;
-        OverInkPencilPending = 0;
     }
 }
 

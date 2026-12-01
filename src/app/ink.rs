@@ -1677,12 +1677,13 @@ fn segment_skip<'a>(
             return STROKE_BLOCK_SEGMENTS;
         }
         let segment = Bounds::between(samples[segment], samples[segment + 1]).padded(margin);
-        let visible = bounds.intersects(segment);
-        if let Some(painted) = painted.filter(|_| visible) {
-            let area = painted.get().map_or(segment, |area| area.union(segment));
-            painted.set(Some(area));
+        if !bounds.intersects(segment) {
+            return 1;
         }
-        usize::from(!visible)
+        if let Some(painted) = painted {
+            painted.set(Some(painted.get().map_or(segment, |area| area.union(segment))));
+        }
+        0
     }
 }
 

@@ -27,6 +27,47 @@ fn motion(app: &mut App, window: SDL_WindowID, down: bool, x: f32) {
 }
 
 #[test]
+fn pen_mode_switch_survives_window_focus_changes_and_rejects_mouse_mode() {
+    let mut app = super::touch_tests::app();
+    let press = |timestamp, window| {
+        event_packet!(pbutton: SDL_PenButtonEvent; r#type: SDL_EVENT_PEN_BUTTON_DOWN,
+            timestamp, windowID: window, which: PEN, button: 1, down: true)
+    };
+    let focus = event_packet!(window: SDL_WindowEvent; r#type: SDL_EVENT_WINDOW_FOCUS_LOST,
+        windowID: CANVAS);
+    let mut dispatch = |event: SDL_Event, drawing| {
+        app.pen_mode_event(&event, event_type(&event), None, drawing)
+    };
+    assert!(!dispatch(press(1_000_000_000, CANVAS), true));
+    assert!(!dispatch(focus, true));
+    assert!(dispatch(press(1_200_000_000, OTHER_WINDOW), true));
+    assert!(app.tool == Tool::Eraser);
+    app.use_mouse();
+    assert!(!app.pen_mode_event(
+        &press(1_300_000_000, CANVAS),
+        SDL_EVENT_PEN_BUTTON_DOWN,
+        None,
+        true,
+    ));
+    assert!(app.pass);
+}
+
+#[test]
+fn native_pencil_mode_event_switches_once_and_respects_modal_input() {
+    let mut app = super::touch_tests::app();
+    let mut event = SDL_Event::default();
+    event.r#type = SDL_EVENT_USER.0 + 1;
+    let ty = event_type(&event);
+    let native = Some(ty.0);
+    assert!(!app.pen_mode_event(&event, ty, None, true));
+    assert!(!app.pen_mode_event(&event, ty, native, false));
+    assert!(app.pen_mode_event(&event, ty, native, true));
+    assert!(app.tool == Tool::Eraser);
+    assert!(app.pen_mode_event(&event, ty, native, true));
+    assert!(app.tool == Tool::Pen);
+}
+
+#[test]
 fn pen_up_routed_to_another_window_must_commit_active_canvas() {
     let mut app = super::touch_tests::app();
     contact(&mut app, CANVAS, true, 10.);

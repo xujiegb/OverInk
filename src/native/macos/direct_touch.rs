@@ -30,8 +30,7 @@ unsafe extern "C" {
     pub(crate) safe fn overink_macos_destroy_overlay(window_id: u32) -> bool;
     safe fn overink_macos_install_touch(window_id: u32) -> i32;
     safe fn overink_macos_uninstall_touch(window_id: u32);
-    safe fn overink_macos_install_pencil() -> bool;
-    safe fn overink_macos_take_pencil() -> u32;
+    safe fn overink_macos_install_pencil(event: u32, wake: extern "C" fn(u32) -> bool) -> bool;
     safe fn overink_macos_uninstall_pencil();
 }
 
@@ -67,21 +66,28 @@ impl Drop for DirectTouchMonitor {
 
 /// Tracks Apple Pencil change-mode gestures on AppKit's main thread.
 pub struct PencilModeMonitor {
+    event: u32,
     _main_thread: PhantomData<Rc<()>>,
 }
 
 impl PencilModeMonitor {
     pub fn install() -> Result<Self, String> {
-        overink_macos_install_pencil()
+        let event = sdl::register_user_event();
+        (event != 0 && overink_macos_install_pencil(event, wake_pencil))
             .then(|| Self {
+                event,
                 _main_thread: PhantomData,
             })
             .ok_or_else(|| "AppKit did not create an Apple Pencil change-mode monitor".into())
     }
 
-    pub fn take(&self) -> u32 {
-        overink_macos_take_pencil()
+    pub fn event_type(&self) -> u32 {
+        self.event
     }
+}
+
+extern "C" fn wake_pencil(event: u32) -> bool {
+    sdl::push_user_event(event)
 }
 
 impl Drop for PencilModeMonitor {
@@ -108,8 +114,8 @@ mod tests {
     use super::{
         overink_macos_configure_metal, overink_macos_create_overlay, overink_macos_destroy_overlay,
         overink_macos_install_pencil, overink_macos_install_touch, overink_macos_raise_overlay,
-        overink_macos_set_passthrough, overink_macos_take_pencil, overink_macos_uninstall_pencil,
-        overink_macos_uninstall_touch,
+        overink_macos_set_passthrough, overink_macos_uninstall_pencil, overink_macos_uninstall_touch,
+        wake_pencil,
     };
 
     #[test]
@@ -132,14 +138,13 @@ mod tests {
     #[test]
     fn off_main_thread_rejects_pencil_monitor() -> Result<(), String> {
         let result = std::thread::spawn(|| {
-            let installed = overink_macos_install_pencil();
-            let pending = overink_macos_take_pencil();
+            let installed = overink_macos_install_pencil(0, wake_pencil);
             overink_macos_uninstall_pencil();
-            (installed, pending)
+            installed
         })
         .join()
         .map_err(|_| "Off-main-thread Pencil bridge panicked")?;
-        assert_eq!(result, (false, 0));
+        assert!(!result);
         Ok(())
     }
 

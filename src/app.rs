@@ -625,6 +625,7 @@ impl App {
         }
     }
     fn use_mouse(&mut self) {
+        self.pen_double.clear();
         self.pass = true;
         self.wait_for_mouse_up = true;
         self.panel = None;
@@ -632,6 +633,7 @@ impl App {
         self.finish_all_contacts();
     }
     fn use_tool(&mut self, tool: Tool) {
+        self.pen_double.clear();
         self.finish_all_contacts();
         self.tool = tool;
         self.pass = false;
@@ -647,8 +649,24 @@ impl App {
             self.status = hint.into();
         }
     }
-    fn switch_pen_eraser(&mut self) -> bool {
-        if self.pass || self.picking || self.screenshot.active() {
+    fn pen_mode_event(
+        &mut self,
+        event: &SDL_Event,
+        ty: SDL_EventType,
+        pencil_event: Option<u32>,
+        drawing: bool,
+    ) -> bool {
+        if !drawing || self.pass || self.picking || self.screenshot.active() {
+            self.pen_double.clear();
+            return false;
+        }
+        if pencil_event != Some(ty.0)
+            && (ty != SDL_EVENT_PEN_BUTTON_DOWN
+                || !pen_button_event(event).is_some_and(|button| {
+                    self.pen_double
+                        .pressed(button.which.0, button.button, button.timestamp)
+                }))
+        {
             return false;
         }
         let next = match self.tool {
@@ -1792,6 +1810,10 @@ fn run_inner(options: Options) -> Result<(), String> {
             None
         }
     };
+    #[cfg(target_os = "macos")]
+    let pencil_event = pencil_mode.as_ref().map(|monitor| monitor.event_type());
+    #[cfg(not(target_os = "macos"))]
+    let pencil_event = None;
     if !options.smoke {
         let _ = with_autorelease_pool(|| toolbar.arrange_toolbar(false, app.pages.active));
         with_autorelease_pool(|| {
@@ -2125,15 +2147,7 @@ fn run_inner(options: Options) -> Result<(), String> {
                     && !toolbar_hidden
                     && !app.suspended
                     && !file_dialog.pending();
-                if drawing
-                    && ty == SDL_EVENT_PEN_BUTTON_DOWN
-                    && !app.pass
-                    && pen_button_event(&event).is_some_and(|button| {
-                        app.pen_double
-                            .pressed(button.which.0, button.button, button.timestamp)
-                    })
-                    && app.switch_pen_eraser()
-                {
+                if app.pen_mode_event(&event, ty, pencil_event, drawing) {
                     mode_changed = true;
                     toolbar_dirty = true;
                     for canvas in &mut canvases {
@@ -2149,9 +2163,6 @@ fn run_inner(options: Options) -> Result<(), String> {
                     && !toolbar.input_focused()
                 {
                     gui.sync_text_input(&toolbar, false);
-                }
-                if ty == SDL_EVENT_WINDOW_FOCUS_LOST {
-                    app.pen_double.clear();
                 }
                 if let Some(pen @ PenEvent::Proximity(left)) =
                     pen.filter(|_| ty == SDL_EVENT_PEN_PROXIMITY_OUT)
@@ -2314,33 +2325,6 @@ fn run_inner(options: Options) -> Result<(), String> {
             }
             if toolbar_color_changed {
                 toolbar_color.refresh(&toolbar, toolbar_render.extended);
-            }
-            #[cfg(target_os = "macos")]
-            if let Some(monitor) = &pencil_mode {
-                let taps = monitor.take();
-                // AppKit callbacks do not mutate App inside the Cocoa pump.
-                // Apply gestures only after SDL's event batch, outside modal
-                // pickers and native dialogs.
-                if taps > 0
-                    && !file_dialog.pending()
-                    && !picker.active()
-                    && !toolbar_hidden
-                    && !app.suspended
-                    && !app.picking
-                    && !app.screenshot.active()
-                {
-                    for _ in 0..taps.min(16) {
-                        if app.switch_pen_eraser() {
-                            mode_changed = true;
-                            toolbar_dirty = true;
-                        }
-                    }
-                    if mode_changed {
-                        for canvas in &mut canvases {
-                            canvas.invalidate(DirtyReason::Content);
-                        }
-                    }
-                }
             }
             if app.screenshot.active()
                 && app.screenshot.recover_mouse_drag(mouse_released())
