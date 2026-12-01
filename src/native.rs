@@ -298,6 +298,7 @@ extern "system" fn win32_window_event(
 #[cfg(target_os = "windows")]
 enum Win32Overlay<'a> {
     Raise(NativeWindowHandle<'a>),
+    FocusDrawing(NativeWindowHandle<'a>),
     Watch(&'a mut [Option<WinEventHook>; 2]),
     WindowShown(windows::Win32::Foundation::HWND),
 }
@@ -305,6 +306,17 @@ enum Win32Overlay<'a> {
 #[cfg(target_os = "windows")]
 pub(crate) fn raise_win32_overlay(window: &Window) -> Option<Result<(), String>> {
     Some(win32_overlay(Win32Overlay::Raise(window.win32_hwnd()?)))
+}
+
+/// Restore input focus only after an explicit drawing action, not on a repaint.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn focus_drawing(window: &Window) {
+    #[cfg(target_os = "macos")]
+    macos::overink_macos_focus_drawing(window.id.0);
+    #[cfg(target_os = "windows")]
+    if let Some(handle) = window.win32_hwnd() {
+        let _ = win32_overlay(Win32Overlay::FocusDrawing(handle));
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -317,17 +329,32 @@ fn win32_overlay(command: Win32Overlay<'_>) -> Result<(), String> {
             Accessibility::SetWinEventHook,
             WindowsAndMessaging::{
                 EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_EXSTYLE, GetAncestor,
-                GetWindowLongW, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos, WINEVENT_OUTOFCONTEXT,
+                GetForegroundWindow, GetWindowLongW, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
+                WINEVENT_OUTOFCONTEXT,
                 WINEVENT_SKIPOWNPROCESS, WS_EX_TOPMOST,
             },
         },
     };
-    // SAFETY: Raise borrows a live SDL-owned HWND. Watch uses a static
-    // out-of-context callback and unhooks on the installing thread.
-    // WindowShown queries a WinEvent HWND through checked Win32 APIs; both
-    // output structures are initialized and remain live for the queries.
+    // SAFETY: Raise and FocusDrawing borrow live SDL-owned HWNDs. Watch
+    // unhooks its static callback on the installing thread. Window queries
+    // use initialized output structures and do not retain the handles.
     unsafe {
+        let fullscreen = |window| {
+            let display = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+            let mut monitor = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let mut bounds = RECT::default();
+            !display.is_invalid()
+                && GetMonitorInfoW(display, &mut monitor).as_bool()
+                && GetWindowRect(window, &mut bounds).is_ok()
+                && bounds.left <= monitor.rcMonitor.left
+                && bounds.top <= monitor.rcMonitor.top
+                && bounds.right >= monitor.rcMonitor.right
+                && bounds.bottom >= monitor.rcMonitor.bottom
+        };
         match command {
             Win32Overlay::Raise(handle) => SetWindowPos(
                 handle.as_hwnd(),
@@ -339,6 +366,15 @@ fn win32_overlay(command: Win32Overlay<'_>) -> Result<(), String> {
                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             )
             .map_err(|error| error.to_string()),
+            Win32Overlay::FocusDrawing(handle) => {
+                let hwnd = handle.as_hwnd();
+                let foreground = GetForegroundWindow();
+                // Do not activate over a foreign fullscreen presentation.
+                if foreground != hwnd && !fullscreen(foreground) {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                Ok(())
+            }
             Win32Overlay::Watch(owners) => {
                 for (owner, event) in owners
                     .iter_mut()
@@ -367,20 +403,7 @@ fn win32_overlay(command: Win32Overlay<'_>) -> Result<(), String> {
                 {
                     return Ok(());
                 }
-                let display = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
-                let mut monitor = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                let mut bounds = RECT::default();
-                if !display.is_invalid()
-                    && GetMonitorInfoW(display, &mut monitor).as_bool()
-                    && GetWindowRect(window, &mut bounds).is_ok()
-                    && bounds.left <= monitor.rcMonitor.left
-                    && bounds.top <= monitor.rcMonitor.top
-                    && bounds.right >= monitor.rcMonitor.right
-                    && bounds.bottom >= monitor.rcMonitor.bottom
-                {
+                if fullscreen(window) {
                     notify_overlay_order_changed();
                 }
                 Ok(())

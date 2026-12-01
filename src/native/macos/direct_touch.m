@@ -260,6 +260,35 @@ bool overink_macos_raise_overlay(uint32_t window_id, bool keyboard) {
     return true;
 }
 
+void overink_macos_focus_drawing(uint32_t window_id) {
+    if (![NSThread isMainThread]) {
+        return;
+    }
+    __auto_type panel = OverInkCocoaWindow(SDL_GetWindowFromID(window_id));
+    if (![panel isKindOfClass:OverInkOverlayPanel.class] || !panel.isVisible
+        || panel.ignoresMouseEvents) {
+        return;
+    }
+    if (!NSApp.isActive) {
+        // Sidecar routes ChangeMode to the frontmost process, not just a
+        // nonactivating panel. Preserve foreign fullscreen presentation.
+        NSApplicationPresentationOptions presentation = NSApp.currentSystemPresentationOptions;
+        if ((presentation & NSApplicationPresentationFullScreen)
+            || ((presentation & NSApplicationPresentationHideDock)
+                && (presentation & NSApplicationPresentationHideMenuBar))) {
+            return;
+        }
+        if (@available(macOS 14.0, *)) {
+            [NSApp activate];
+        } else {
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+    }
+    if (!panel.isKeyWindow) {
+        [panel makeKeyWindow];
+    }
+}
+
 void overink_macos_order_toolbar(uint32_t canvas_id, uint32_t toolbar_id) {
     if (![NSThread isMainThread]) {
         return;

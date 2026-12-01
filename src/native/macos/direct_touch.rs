@@ -14,6 +14,7 @@ unsafe extern "C" {
         grip_height: f32,
     ) -> u32;
     pub(crate) safe fn overink_macos_raise_overlay(window_id: u32, keyboard: bool) -> bool;
+    pub(crate) safe fn overink_macos_focus_drawing(window_id: u32);
     pub(crate) safe fn overink_macos_order_toolbar(canvas_id: u32, toolbar_id: u32);
     pub(super) safe fn overink_macos_configure_metal(
         window_id: u32,

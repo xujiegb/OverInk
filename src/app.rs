@@ -1886,6 +1886,8 @@ fn run_inner(options: Options) -> Result<(), String> {
             let mut controller_bounds_changed = false;
             let mut toolbar_color_changed = false;
             let mut mode_changed = false;
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            let mut focus_drawing = false;
             #[cfg(target_os = "windows")]
             let mut overlay_order_lost = false;
             // Keep the rest of this event batch modal even if Escape ends the screenshot.
@@ -2216,6 +2218,10 @@ fn run_inner(options: Options) -> Result<(), String> {
                     }
                     let canvas = &mut canvases[index];
                     if activates {
+                        #[cfg(any(target_os = "windows", target_os = "macos"))]
+                        {
+                            focus_drawing |= ty == SDL_EVENT_PEN_DOWN;
+                        }
                         canvas.keep_toolbar_above(&toolbar);
                     }
                     let before = app.history_buttons();
@@ -2310,6 +2316,10 @@ fn run_inner(options: Options) -> Result<(), String> {
                         canvas.keep_toolbar_above(&toolbar);
                     }
                     mode_changed |= command.mode;
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    {
+                        focus_drawing |= command.mode;
+                    }
                     if command.quit {
                         running = false;
                         break;
@@ -2798,6 +2808,10 @@ fn run_inner(options: Options) -> Result<(), String> {
                 return Ok(());
             }
             mode_changed |= cmd.mode;
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            {
+                focus_drawing |= cmd.mode;
+            }
             if cmd.screenshot_folder && !file_dialog.pending() {
                 app.finish_all_contacts();
                 tooltips.clear();
@@ -3178,6 +3192,26 @@ fn run_inner(options: Options) -> Result<(), String> {
                     canvas.show(&toolbar, false)?;
                 }
             } else {
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                if focus_drawing
+                    && !options.smoke
+                    && !app.pass
+                    && !app.hidden
+                    && !app.picking
+                    && !app.screenshot.active()
+                    && !picker.active()
+                    && !file_dialog.pending()
+                    && !app.input.text.editing()
+                    && !toolbar_text_input
+                    && canvases[active].visible
+                {
+                    let canvas = &mut canvases[active];
+                    crate::native::focus_drawing(&canvas.window);
+                    canvas.keep_toolbar_above(&toolbar);
+                    if let Some(trace) = &mut pen_trace {
+                        trace.drawing_focus(canvas.window.input_focused());
+                    }
+                }
                 #[cfg(target_os = "windows")]
                 if refresh_stack && !toolbar_hidden {
                     // Raise the toolbar last, above all visible canvases.

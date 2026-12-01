@@ -111,6 +111,12 @@ impl Trace {
         );
     }
 
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub(super) fn drawing_focus(&mut self, focused: bool) {
+        use std::io::Write;
+        let _ = writeln!(self.file, "drawing-focus requested; SDL focused={focused}");
+    }
+
     pub(super) fn switched(&mut self, tool: crate::model::Tool) {
         use std::io::Write;
         let _ = writeln!(self.file, "switched -> {tool:?}");

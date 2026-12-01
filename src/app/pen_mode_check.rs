@@ -12,6 +12,9 @@ fn check_native_queue() -> Result<(), String> {
     let toolbar = Window::toolbar(&runtime)?;
     canvas.show(true)?;
     toolbar.show(true)?;
+    crate::native::focus_drawing(&canvas);
+    canvas.sync_and_pump_events();
+    println!("Native drawing focus: {}", canvas.input_focused());
     #[cfg(target_os = "macos")]
     let monitor = crate::native::macos::PencilModeMonitor::install()?;
     #[cfg(target_os = "macos")]
