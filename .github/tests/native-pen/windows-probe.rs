@@ -11,21 +11,27 @@ pub(crate) fn run() -> Result<(), String> {
     let injector = std::env::var_os("OVERINK_CI_PEN_INJECTOR")
         .ok_or("OVERINK_CI_PEN_INJECTOR missing")?;
     let mut failures = Vec::new();
-    for overlay in [false, true] {
+    for (overlay, warm) in [(false, false), (false, true), (true, false), (true, true)] {
         let window = Window::new(&runtime, "OverInk CI pen probe", 480, 320, overlay)?;
         let renderer = Renderer::new(&window, true)?;
         window.show(true)?;
+        window.set_geometry(64, 64, 480, 320)?;
         renderer.clear([1.; 4])?;
         renderer.present()?;
         window.raise();
         window.sync_and_pump_events();
+        if crate::sdl::overink_ci_trace_attach() == 0 {
+            failures.push(format!("overlay={overlay} warm={warm}: trace attach failed"));
+            continue;
+        }
         let mut app = App::new(false, 0, Vec::new(), base.path(), Preferences::default());
         app.suspended = false;
         app.use_tool(Tool::Marker);
         let mut event = SDL_Event::default();
         while poll_event(&mut event) {}
-        println!("CASE overlay={overlay} focused={}", window.input_focused());
+        println!("CASE overlay={overlay} warm={warm} focused={} position={:?} size={:?}", window.input_focused(), window.position()?, window.size());
         let mut child = std::process::Command::new(&injector)
+            .arg(if warm { "warm" } else { "cold" })
             .spawn()
             .map_err(|error| error.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -75,7 +81,7 @@ pub(crate) fn run() -> Result<(), String> {
             if exit.is_none() {
                 exit = child.try_wait().map_err(|error| error.to_string())?;
             }
-            if exit.is_some() && down >= 2 && up >= 2 {
+            if exit.is_some_and(|status| !status.success()) || (exit.is_some() && down >= 2 && up >= 2) {
                 break;
             }
         }
@@ -86,9 +92,9 @@ pub(crate) fn run() -> Result<(), String> {
                 child.wait().map_err(|error| error.to_string())?
             }
         };
-        println!("RESULT overlay={overlay} injector={status} down={down} up={up} switched={switched} tool={:?}", app.tool);
+        println!("RESULT overlay={overlay} warm={warm} injector={status} down={down} up={up} switched={switched} tool={:?}", app.tool);
         if !status.success() || down != 2 || up != 2 || switched != 1 || app.tool != Tool::Pen {
-            failures.push(format!("overlay={overlay}: injection={status}, down={down}, up={up}, switches={switched}"));
+            failures.push(format!("overlay={overlay} warm={warm}: injection={status}, down={down}, up={up}, switches={switched}"));
         }
     }
     if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
