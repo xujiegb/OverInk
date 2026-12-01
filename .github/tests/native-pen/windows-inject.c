@@ -3,6 +3,7 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
 
 static BOOL packet(HSYNTHETICPOINTERDEVICE device, POINT pos,
                    POINTER_FLAGS flags, BOOL barrel, BOOL contact)
@@ -25,21 +26,56 @@ static BOOL packet(HSYNTHETICPOINTERDEVICE device, POINT pos,
     return ok;
 }
 
-int main(void)
+// Wait for an actual hit, not merely a successfully created HWND. Avoid
+// forcing foreground focus: the nonactivating case is part of the probe.
+static BOOL target_point(HWND window, POINT *pos)
 {
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    HWND window = FindWindowW(NULL, L"OverInk CI pen probe");
-    RECT rect;
-    if (!window || !GetClientRect(window, &rect)) {
-        fprintf(stderr, "TARGET_WINDOW_UNAVAILABLE error=%lu\n", GetLastError());
-        return 2;
+    for (unsigned attempt = 0; attempt < 40; ++attempt) {
+        RECT rect;
+        if (!GetClientRect(window, &rect)) return FALSE;
+        POINT center = {(rect.right - rect.left) / 2, (rect.bottom - rect.top) / 2};
+        if (!ClientToScreen(window, &center)) return FALSE;
+        HWND hit = WindowFromPoint(center);
+        HWND root = hit ? GetAncestor(hit, GA_ROOT) : NULL;
+        if (attempt == 0 || attempt == 39 || root == window) {
+            DWORD pid = 0;
+            wchar_t cls[128] = L"";
+            if (hit) {
+                GetWindowThreadProcessId(hit, &pid);
+                GetClassNameW(hit, cls, ARRAYSIZE(cls));
+            }
+            RECT bounds = {0};
+            GetWindowRect(window, &bounds);
+            printf("TARGET attempt=%u foreground=%d hit=%d visible=%d iconic=%d dpi=%u screen=(%ld,%ld) rect=(%ld,%ld,%ld,%ld) hit_pid=%lu hit_class=%ls\n",
+                   attempt, GetForegroundWindow() == window, root == window,
+                   IsWindowVisible(window), IsIconic(window), GetDpiForWindow(window),
+                   center.x, center.y, bounds.left, bounds.top, bounds.right, bounds.bottom,
+                   (unsigned long)pid, cls);
+            fflush(stdout);
+        }
+        if (root == window) {
+            *pos = center;
+            return TRUE;
+        }
+        Sleep(50);
     }
-    POINT pos = {(rect.right - rect.left) / 2, (rect.bottom - rect.top) / 2};
-    if (!ClientToScreen(window, &pos)) return 2;
-    // InjectSyntheticPointerInput uses virtual-screen-relative pixel coordinates.
-    HWND hit = WindowFromPoint(pos);
-    printf("TARGET foreground=%d hit=%d screen=(%ld,%ld)\n",
-           GetForegroundWindow() == window, hit == window, pos.x, pos.y);
+    return FALSE;
+}
+
+int main(int argc, char **argv)
+{
+    BOOL warm = argc > 1 && strcmp(argv[1], "warm") == 0;
+    BOOL dpi = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    printf("INJECTOR warm=%d dpi_context_set=%d virtual=(%d,%d,%d,%d)\n",
+           warm, dpi, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+           GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    HWND window = FindWindowW(NULL, L"OverInk CI pen probe");
+    POINT pos;
+    if (!window || !target_point(window, &pos)) {
+        fprintf(stderr, "TARGET_NOT_HIT: injection skipped; not an SDL failure\n");
+        return 5;
+    }
+    // The documented injection coordinate space is relative to the virtual screen.
     pos.x -= GetSystemMetrics(SM_XVIRTUALSCREEN);
     pos.y -= GetSystemMetrics(SM_YVIRTUALSCREEN);
 
@@ -51,6 +87,7 @@ int main(void)
     }
     const POINTER_FLAGS hover = POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
     BOOL ok = packet(device, pos, hover, FALSE, FALSE);
+    if (warm && ok) Sleep(600);
     for (int i = 0; ok && i < 2; ++i) {
         ok = packet(device, pos, hover | POINTER_FLAG_SECONDBUTTON, TRUE, FALSE)
           && packet(device, pos, hover, FALSE, FALSE);
