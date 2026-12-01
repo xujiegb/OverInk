@@ -287,11 +287,8 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             SdlNativeAction::ReadError => {
                 // SDL and system errors can contain bytes outside UTF-8.
                 let message = SDL_GetError();
-                let text = if message.is_null() {
-                    None
-                } else {
-                    Some(CStr::from_ptr(message).to_string_lossy().into_owned())
-                };
+                let text = (!message.is_null())
+                    .then(|| CStr::from_ptr(message).to_string_lossy().into_owned());
                 SdlNativeResult::Text(text)
             }
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1304,11 +1301,11 @@ pub struct Window {
     owner: Option<sdl3::video::Window>,
 }
 impl Window {
-    fn query_metric(&self, query: WindowMetric<'_>) -> SdlNativeResult {
+    fn query_metric<'a>(&'a self, query: WindowMetric<'a>) -> SdlNativeResult {
         sdl_native(SdlNativeAction::WindowMetric(self, query))
     }
 
-    fn query_bool(&self, query: WindowMetric<'_>) -> bool {
+    fn query_bool<'a>(&'a self, query: WindowMetric<'a>) -> bool {
         self.query_metric(query).succeeded()
     }
 

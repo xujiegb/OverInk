@@ -1580,10 +1580,9 @@ impl StrokePainter {
                         y: draw.y - y,
                         ..draw
                     };
-                    let tile = InkClip::new(covered, [x, y], frame.scale).bounds;
                     let painted = std::cell::Cell::new(None);
                     let skip = segment_skip(
-                        tile,
+                        InkClip::new(covered, [x, y], frame.scale).bounds,
                         samples,
                         input.blocks,
                         margin,
@@ -1598,14 +1597,15 @@ impl StrokePainter {
                     self.queued = 0;
                     renderer.with_target(mask, || {
                         let clear = [1., 1., 1., 0.];
-                        let cropped = software
-                            && (local.x != 0 || local.y != 0 || [local.w, local.h] != size);
+                        let crop = (software
+                            && (local.x != 0 || local.y != 0 || [local.w, local.h] != size))
+                            .then_some(local);
                         // SDL stores each target's clip independently. Set it
                         // on entry; switching targets restores the parent view.
                         if software {
-                            renderer.try_set_clip_rect(cropped.then_some(&local))?;
+                            renderer.try_set_clip_rect(crop.as_ref())?;
                         }
-                        if cropped {
+                        if crop.is_some() {
                             renderer.replace_rect(&float_rect(local), clear)?;
                         } else {
                             renderer.clear(clear)?;
@@ -1627,7 +1627,7 @@ impl StrokePainter {
                             }
                             submit_marker(
                                 renderer,
-                                (size, cropped.then_some(local)),
+                                (size, crop),
                                 &self.vertices,
                                 &mut self.mesh.indices,
                                 &mut self.queued,

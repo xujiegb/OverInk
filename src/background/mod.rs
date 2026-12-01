@@ -385,7 +385,7 @@ impl Snapshot {
         }
         let stride = self.width as usize * self.encoding.bytes_per_pixel();
         let rows = self.rows_per_block(stride);
-        let mut buffer = vec![0; rows * stride + 1];
+        let mut buffer = Vec::new();
         let mut decoder = None;
         let mut bytes = self.bytes.as_slice();
         let mut blocks = self.blocks.iter();
@@ -403,11 +403,12 @@ impl Snapshot {
                 .split_at_checked(stored)
                 .ok_or("Invalid frozen desktop snapshot size")?;
             bytes = remaining;
+            if stored == len && !convert {
+                upload(first, data)?;
+                continue;
+            }
+            buffer.resize(rows * stride + 1, 0);
             if stored == len {
-                if !convert {
-                    upload(first, data)?;
-                    continue;
-                }
                 buffer[..len].copy_from_slice(data);
             } else {
                 let decoder = decoder.get_or_insert_with(|| flate2::Decompress::new(true));
