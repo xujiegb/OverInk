@@ -1580,7 +1580,6 @@ impl StrokePainter {
                         y: draw.y - y,
                         ..draw
                     };
-                    let src = float_rect(local);
                     let tile = InkClip::new(covered, [x, y], frame.scale).bounds;
                     let painted = std::cell::Cell::new(None);
                     let skip = segment_skip(
@@ -1607,7 +1606,7 @@ impl StrokePainter {
                             renderer.try_set_clip_rect(cropped.then_some(&local))?;
                         }
                         if cropped {
-                            renderer.replace_rect(&src, clear)?;
+                            renderer.replace_rect(&float_rect(local), clear)?;
                         } else {
                             renderer.clear(clear)?;
                         }
@@ -1846,7 +1845,7 @@ fn submit_banded(
 }
 
 fn triangle_strip(
-    points: [[f64; 2]; 3],
+    [a, b, c]: [[f64; 2]; 3],
     top: i32,
     bottom: i32,
     left: i32,
@@ -1854,9 +1853,7 @@ fn triangle_strip(
 ) -> Option<(i32, i32)> {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
-    for i in 0..3 {
-        let [ax, ay] = points[i];
-        let [bx, by] = points[(i + 1) % 3];
+    for ([ax, ay], [bx, by]) in [(a, b), (b, c), (c, a)] {
         let y0 = ay.min(by).max(f64::from(top));
         let y1 = ay.max(by).min(f64::from(bottom));
         if y0 > y1 {

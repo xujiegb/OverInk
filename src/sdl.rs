@@ -102,7 +102,7 @@ enum SdlNativeAction<'a> {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     WaylandScaleToDisplay,
     WindowIccProfile(&'a Window, &'a mut dyn FnMut(Option<&[u8]>)),
-    WindowMetric(&'a Window, WindowMetric),
+    WindowMetric(&'a Window, WindowMetric<'a>),
     #[cfg(target_os = "windows")]
     WindowsMonitor(u32),
     IndirectTouch(SDL_TouchID),
@@ -327,6 +327,45 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             SdlNativeAction::WindowMetric(window, query) => {
                 let native = window.raw.as_ptr();
                 match query {
+                    WindowMetric::Boolean(query) => {
+                        use WindowBooleanQuery::*;
+                        SdlNativeResult::Success(match query {
+                            Size(in_pixels, output) => {
+                                let [width, height] = output;
+                                if in_pixels {
+                                    SDL_GetWindowSizeInPixels(native, width, height)
+                                } else {
+                                    SDL_GetWindowSize(native, width, height)
+                                }
+                            }
+                            Position(output) => {
+                                let [x, y] = output;
+                                SDL_GetWindowPosition(native, x, y)
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            Borders(output) => {
+                                let [top, left, bottom, right] = output;
+                                SDL_GetWindowBordersSize(native, top, left, bottom, right)
+                            }
+                            TextInputActive => SDL_TextInputActive(native),
+                            Flags(flags) => SDL_GetWindowFlags(native) & flags == flags,
+                            HdrEnabled => {
+                                SDL_GetBooleanProperty(
+                                    SDL_GetWindowProperties(native),
+                                    SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN,
+                                    false,
+                                ) || {
+                                    let display = SDL_GetDisplayForWindow(native);
+                                    display.0 != 0
+                                        && SDL_GetBooleanProperty(
+                                            SDL_GetDisplayProperties(display),
+                                            SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN,
+                                            false,
+                                        )
+                                }
+                            }
+                        })
+                    }
                     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
                     WindowMetric::Pointer(property) => {
                         use NativeWindowProperty::*;
@@ -1190,7 +1229,8 @@ enum WindowBooleanQuery<'a> {
 }
 
 /// Window queries accept only known SDL properties.
-enum WindowMetric {
+enum WindowMetric<'a> {
+    Boolean(WindowBooleanQuery<'a>),
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     Pointer(NativeWindowProperty),
     DisplayId,
@@ -1269,54 +1309,12 @@ pub struct Window {
     owner: Option<sdl3::video::Window>,
 }
 impl Window {
-    fn query_metric(&self, query: WindowMetric) -> SdlNativeResult {
+    fn query_metric(&self, query: WindowMetric<'_>) -> SdlNativeResult {
         sdl_native(SdlNativeAction::WindowMetric(self, query))
     }
 
-    /// Read native Window state or checked, synchronous output coordinates.
-    /// An existing unsafe FFI block handles all SDL_Window pointer queries.
     fn query_bool(&self, query: WindowBooleanQuery<'_>) -> bool {
-        // SAFETY: Window owns the live SDL window on the SDL thread.
-        // Each branch reads only scalar flags or boolean SDL properties.
-        unsafe {
-            let native = self.raw.as_ptr();
-            match query {
-                WindowBooleanQuery::Size(in_pixels, output) => {
-                    let [width, height] = output;
-                    if in_pixels {
-                        SDL_GetWindowSizeInPixels(native, width, height)
-                    } else {
-                        SDL_GetWindowSize(native, width, height)
-                    }
-                }
-                WindowBooleanQuery::Position(output) => {
-                    let [x, y] = output;
-                    SDL_GetWindowPosition(native, x, y)
-                }
-                #[cfg(not(target_os = "windows"))]
-                WindowBooleanQuery::Borders(output) => {
-                    let [top, left, bottom, right] = output;
-                    SDL_GetWindowBordersSize(native, top, left, bottom, right)
-                }
-                WindowBooleanQuery::TextInputActive => SDL_TextInputActive(native),
-                WindowBooleanQuery::Flags(flags) => SDL_GetWindowFlags(native) & flags == flags,
-                WindowBooleanQuery::HdrEnabled => {
-                    SDL_GetBooleanProperty(
-                        SDL_GetWindowProperties(native),
-                        SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN,
-                        false,
-                    ) || {
-                        let display = SDL_GetDisplayForWindow(native);
-                        display.0 != 0
-                            && SDL_GetBooleanProperty(
-                                SDL_GetDisplayProperties(display),
-                                SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN,
-                                false,
-                            )
-                    }
-                }
-            }
-        }
+        self.query_metric(WindowMetric::Boolean(query)).succeeded()
     }
 
     /// Dispatch a closed set of window operations on SDL's owning thread.
