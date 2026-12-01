@@ -33,32 +33,6 @@ impl PenDoubleTap {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn switches_only_after_two_matching_presses() {
-        let mut detector = PenDoubleTap::default();
-        assert!(!detector.pressed(1, 1, 1_000_000_000));
-        assert!(detector.pressed(1, 1, 1_300_000_000));
-        assert!(!detector.pressed(1, 1, 1_320_000_000));
-        assert!(detector.pressed(1, 1, 1_500_000_000));
-    }
-
-    #[test]
-    fn ignores_different_pens_buttons_and_old_timestamps() {
-        let mut detector = PenDoubleTap::default();
-        assert!(!detector.pressed(1, 1, 1_000_000_000));
-        assert!(!detector.pressed(2, 1, 1_100_000_000));
-        assert!(!detector.pressed(2, 2, 1_200_000_000));
-        assert!(!detector.pressed(2, 2, 900_000_000));
-        assert!(!detector.pressed(2, 2, 1_500_000_000));
-        detector.clear();
-        assert!(!detector.pressed(2, 2, 1_600_000_000));
-    }
-}
-
 pub(super) struct Trace {
     file: std::fs::File,
     motion_state: Option<(u32, u32)>,
@@ -140,5 +114,31 @@ impl Trace {
     pub(super) fn switched(&mut self, tool: crate::model::Tool) {
         use std::io::Write;
         let _ = writeln!(self.file, "switched -> {tool:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switches_only_after_two_matching_presses() {
+        let mut detector = PenDoubleTap::default();
+        assert!(!detector.pressed(1, 1, 1_000_000_000));
+        assert!(detector.pressed(1, 1, 1_300_000_000));
+        assert!(!detector.pressed(1, 1, 1_320_000_000));
+        assert!(detector.pressed(1, 1, 1_500_000_000));
+    }
+
+    #[test]
+    fn ignores_different_pens_buttons_and_old_timestamps() {
+        let mut detector = PenDoubleTap::default();
+        assert!(!detector.pressed(1, 1, 1_000_000_000));
+        assert!(!detector.pressed(2, 1, 1_100_000_000));
+        assert!(!detector.pressed(2, 2, 1_200_000_000));
+        assert!(!detector.pressed(2, 2, 900_000_000));
+        assert!(!detector.pressed(2, 2, 1_500_000_000));
+        detector.clear();
+        assert!(!detector.pressed(2, 2, 1_600_000_000));
     }
 }
