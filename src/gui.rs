@@ -8,7 +8,7 @@ use crate::{
 };
 use egui::{Context, Event, Key, Modifiers, RawInput, TextureId};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     time::{Duration, Instant},
 };
 /// The single source of application UI scaling, read from the owning SDL
@@ -598,24 +598,31 @@ impl Gui {
         } else {
             self.input_area = None;
         }
-        let free = std::mem::take(&mut output.textures_delta.free);
         for (id, deltas) in output.textures_delta.set.drain() {
             for delta in deltas {
                 let egui::ImageData::Color(image) = delta.image;
                 let [w, h] = image.size;
                 self.pixels.clear();
                 self.pixels
+                    .try_reserve_exact(image.pixels.len().saturating_mul(4))
+                    .map_err(|error| error.to_string())?;
+                self.pixels
                     .extend(image.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()));
                 if id == TextureId::default() {
                     color.map_atlas_rgba8(&mut self.pixels);
                 }
-                if delta.pos.is_none() {
-                    self.textures.insert(id, GuiTexture::new(r, w, h)?);
-                }
-                let texture = self
-                    .textures
-                    .get(&id)
-                    .ok_or("Missing partial egui texture")?;
+                let texture = match self.textures.entry(id) {
+                    Entry::Occupied(mut entry) => {
+                        if delta.pos.is_none() && entry.get().dimensions() != [w, h] {
+                            entry.insert(GuiTexture::new(r, w, h)?);
+                        }
+                        entry.into_mut()
+                    }
+                    Entry::Vacant(entry) if delta.pos.is_none() => {
+                        entry.insert(GuiTexture::new(r, w, h)?)
+                    }
+                    Entry::Vacant(_) => return Err("Missing partial egui texture".into()),
+                };
                 let rect = delta.pos.map(|pos| SDL_Rect {
                     x: pos[0] as i32,
                     y: pos[1] as i32,
@@ -638,7 +645,7 @@ impl Gui {
             let restored = r.set_render_scale(scale);
             drawn.and(clip).and(restored)?;
         }
-        for id in free {
+        for id in output.textures_delta.free.drain() {
             self.textures.remove(&id);
         }
         for command in output.platform_output.commands {
@@ -724,7 +731,7 @@ impl Gui {
                     },
                 }
             }));
-            texture.geometry(r, &self.vertices, &mesh.indices)?;
+            r.geometry(GeometryTexture::Gui(texture), &self.vertices, &mesh.indices)?;
         }
         Ok(())
     }

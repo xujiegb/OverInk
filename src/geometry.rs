@@ -74,7 +74,7 @@ fn ribbon(m: &mut Mesh, p: &[Point], range: RangeInclusive<usize>, stroke: &Stro
     let (first, last) = (*range.start(), *range.end());
     let segments = last - first;
     let caps = usize::from(first == 0) + usize::from(last + 1 == p.len());
-    let cap_stride = if aa > 0. { 2 } else { 1 };
+    let cap_stride = stride as usize / 2;
     // Reserve the complete ribbon and its end caps together instead of
     // growing the two buffers repeatedly during mesh construction.
     m.vertices
@@ -82,8 +82,9 @@ fn ribbon(m: &mut Mesh, p: &[Point], range: RangeInclusive<usize>, stroke: &Stro
     m.indices
         .reserve(segments * (stride as usize - 1) * 6 + caps * 16 * (cap_stride * 6 - 3));
     let direction = |a: Point, b: Point| {
-        let length = a.dist(b).max(1e-6);
-        [(b.x - a.x) / length, (b.y - a.y) / length]
+        let [dx, dy] = [b.x - a.x, b.y - a.y];
+        let length = dx.hypot(dy).max(1e-6);
+        [dx / length, dy / length]
     };
     let mut d0 = if first == 0 {
         [0.; 2]
@@ -129,37 +130,25 @@ fn ribbon(m: &mut Mesh, p: &[Point], range: RangeInclusive<usize>, stroke: &Stro
             }
         }
     }
-    let a = p[0];
-    let b = p[1];
-    let end = p[p.len() - 1];
-    let prev = p[p.len() - 2];
-    if first == 0 {
-        fan(
-            m,
-            a,
-            stroke.radius(a),
-            [
-                (b.y - a.y).atan2(b.x - a.x) + std::f32::consts::FRAC_PI_2,
-                std::f32::consts::PI,
-            ],
-            16,
-            aa,
-            coverage(a),
-        );
-    }
-    if last + 1 == p.len() {
-        fan(
-            m,
-            end,
-            stroke.radius(end),
-            [
-                (end.y - prev.y).atan2(end.x - prev.x) - std::f32::consts::FRAC_PI_2,
-                std::f32::consts::PI,
-            ],
-            16,
-            aa,
-            coverage(end),
-        );
+    for (enabled, a, b, sign) in [
+        (first == 0, p[0], p[1], 1.),
+        (last + 1 == p.len(), p[p.len() - 2], p[p.len() - 1], -1.),
+    ] {
+        if enabled {
+            let center = if sign > 0. { a } else { b };
+            fan(
+                m,
+                center,
+                stroke.radius(center),
+                [
+                    (b.y - a.y).atan2(b.x - a.x) + sign * std::f32::consts::FRAC_PI_2,
+                    std::f32::consts::PI,
+                ],
+                16,
+                aa,
+                coverage(center),
+            );
+        }
     }
 }
 pub fn mesh(stroke: &Stroke, aa: f32) -> Mesh {
@@ -252,20 +241,19 @@ pub fn mesh_ranges(
             first = first.saturating_add(chunk).min(end);
             return (first > start).then_some(start..=first);
         };
-        while first < end {
+        let mut start = first;
+        while first < end && first - start < chunk {
             let count = skip(first);
             if count == 0 {
-                break;
-            }
-            first = (first + count).min(end);
-        }
-        let start = first;
-        // The initial segment was already accepted by the preceding scan.
-        if first < end && chunk != 0 {
-            first += 1;
-            while first < end && first - start < chunk && skip(first) == 0 {
                 first += 1;
+                continue;
             }
+            let last = first;
+            first = (first + count).min(end);
+            if last > start {
+                return Some(start..=last);
+            }
+            start = first;
         }
         (first > start).then_some(start..=first)
     })

@@ -44,17 +44,14 @@ impl Encoding {
 fn pixel_delta<const N: usize, const INVERSE: bool>(bytes: &mut [u8]) {
     let mut previous = [0_u8; N];
     for pixel in bytes.as_chunks_mut::<N>().0 {
-        if INVERSE {
-            for (value, last) in pixel.iter_mut().zip(previous) {
-                *value = value.wrapping_add(last);
-            }
-            previous = *pixel;
-        } else {
-            let current = *pixel;
-            for (value, last) in pixel.iter_mut().zip(previous) {
-                *value = value.wrapping_sub(last);
-            }
-            previous = current;
+        for (value, last) in pixel.iter_mut().zip(&mut previous) {
+            let current = *value;
+            *value = if INVERSE {
+                current.wrapping_add(*last)
+            } else {
+                current.wrapping_sub(*last)
+            };
+            *last = if INVERSE { *value } else { current };
         }
     }
 }
@@ -388,7 +385,7 @@ impl Snapshot {
         }
         let stride = self.width as usize * self.encoding.bytes_per_pixel();
         let rows = self.rows_per_block(stride);
-        let mut buffer = vec![0; rows * stride + 1];
+        let mut buffer = Vec::new();
         let mut decoder = None;
         let mut bytes = self.bytes.as_slice();
         let mut blocks = self.blocks.iter();
@@ -406,11 +403,12 @@ impl Snapshot {
                 .split_at_checked(stored)
                 .ok_or("Invalid frozen desktop snapshot size")?;
             bytes = remaining;
+            if stored == len && !convert {
+                upload(first, data)?;
+                continue;
+            }
+            buffer.resize(rows * stride + 1, 0);
             if stored == len {
-                if !convert {
-                    upload(first, data)?;
-                    continue;
-                }
                 buffer[..len].copy_from_slice(data);
             } else {
                 let decoder = decoder.get_or_insert_with(|| flate2::Decompress::new(true));

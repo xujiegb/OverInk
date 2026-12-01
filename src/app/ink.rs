@@ -286,6 +286,9 @@ impl Ink {
             return Some(deadline);
         }
         self.invalidate_layer();
+        self.painter.samples = Vec::new();
+        self.painter.mesh = Mesh::default();
+        self.painter.vertices = Vec::new();
         None
     }
 
@@ -1415,7 +1418,8 @@ impl StrokePainter {
         let skip = visibility
             .filter(|_| stroke.tool != Tool::Arrow)
             .map(|region| segment_skip(region.bounds, samples, input.blocks, margin, None));
-        let scale = region.map_or([1.; 2], |_| frame.scale);
+        let (origin, scale) =
+            region.map_or(([0; 2], [1.; 2]), |region| (region.origin, frame.scale));
         if let Some(cache) = &mut live {
             let [r, g, b] = rgb;
             cache.retain_stable(
@@ -1439,46 +1443,31 @@ impl StrokePainter {
         let paper = if use_paper { self.paper.as_ref() } else { None };
         for (index, range) in geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, skip).enumerate()
         {
-            if let Some(batch) = live.as_ref().and_then(|cache| cache.batches.get(index)) {
-                #[cfg(test)]
-                {
-                    self.submitted_indices += batch.indices.len();
-                }
-                submit_ribbon(
-                    frame,
-                    region,
-                    paper,
-                    &batch.vertices,
-                    &batch.indices,
-                    &mut self.queued,
-                )?;
-                continue;
-            }
             let through_neighbor = *range.end() + 2;
-            self.mesh
-                .update(stroke, samples, range, frame.aa, !use_paper);
-            set_vertices(
-                &self.mesh,
-                &mut self.vertices,
-                rgb,
-                stroke.opacity,
-                scale,
-                region.map_or([0; 2], |region| region.origin),
-                use_paper,
-            );
+            let cached = live.as_ref().and_then(|cache| cache.batches.get(index));
+            let (vertices, indices) = if let Some(batch) = cached {
+                (&batch.vertices, &batch.indices)
+            } else {
+                self.mesh
+                    .update(stroke, samples, range, frame.aa, !use_paper);
+                set_vertices(
+                    &self.mesh,
+                    &mut self.vertices,
+                    rgb,
+                    stroke.opacity,
+                    scale,
+                    origin,
+                    use_paper,
+                );
+                (&self.vertices, &self.mesh.indices)
+            };
             #[cfg(test)]
             {
-                self.submitted_indices += self.mesh.indices.len();
+                self.submitted_indices += indices.len();
             }
-            submit_ribbon(
-                frame,
-                region,
-                paper,
-                &self.vertices,
-                &self.mesh.indices,
-                &mut self.queued,
-            )?;
-            if let Some(cache) = &mut live
+            submit_ribbon(frame, region, paper, vertices, indices, &mut self.queued)?;
+            if cached.is_none()
+                && let Some(cache) = &mut live
                 && index < LIVE_PREFIX_BATCHES
                 && through_neighbor <= samples.len()
             {
@@ -1591,11 +1580,9 @@ impl StrokePainter {
                         y: draw.y - y,
                         ..draw
                     };
-                    let src = float_rect(local);
-                    let tile = InkClip::new(covered, [x, y], frame.scale).bounds;
                     let painted = std::cell::Cell::new(None);
                     let skip = segment_skip(
-                        tile,
+                        InkClip::new(covered, [x, y], frame.scale).bounds,
                         samples,
                         input.blocks,
                         margin,
@@ -1610,15 +1597,16 @@ impl StrokePainter {
                     self.queued = 0;
                     renderer.with_target(mask, || {
                         let clear = [1., 1., 1., 0.];
-                        let cropped = software
-                            && (local.x != 0 || local.y != 0 || [local.w, local.h] != size);
+                        let crop = (software
+                            && (local.x != 0 || local.y != 0 || [local.w, local.h] != size))
+                            .then_some(local);
                         // SDL stores each target's clip independently. Set it
                         // on entry; switching targets restores the parent view.
                         if software {
-                            renderer.try_set_clip_rect(cropped.then_some(&local))?;
+                            renderer.try_set_clip_rect(crop.as_ref())?;
                         }
-                        if cropped {
-                            renderer.replace_rect(&src, clear)?;
+                        if crop.is_some() {
+                            renderer.replace_rect(&float_rect(local), clear)?;
                         } else {
                             renderer.clear(clear)?;
                         }
@@ -1639,7 +1627,7 @@ impl StrokePainter {
                             }
                             submit_marker(
                                 renderer,
-                                (size, cropped.then_some(local)),
+                                (size, crop),
                                 &self.vertices,
                                 &mut self.mesh.indices,
                                 &mut self.queued,
@@ -1857,7 +1845,7 @@ fn submit_banded(
 }
 
 fn triangle_strip(
-    points: [[f64; 2]; 3],
+    [a, b, c]: [[f64; 2]; 3],
     top: i32,
     bottom: i32,
     left: i32,
@@ -1865,9 +1853,7 @@ fn triangle_strip(
 ) -> Option<(i32, i32)> {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
-    for i in 0..3 {
-        let [ax, ay] = points[i];
-        let [bx, by] = points[(i + 1) % 3];
+    for ([ax, ay], [bx, by]) in [(a, b), (b, c), (c, a)] {
         let y0 = ay.min(by).max(f64::from(top));
         let y1 = ay.max(by).min(f64::from(bottom));
         if y0 > y1 {
@@ -1928,13 +1914,18 @@ fn submit_marker(
             .iter()
             .any(|&index| vertices[index as usize].color.a != 1.)
         {
-            triangles.swap(edge_count, i);
+            if edge_count != i {
+                triangles.swap(edge_count, i);
+            }
             edge_count += 1;
         }
     }
     let (edges, core) = indices.split_at(edge_count * 3);
     for (indices, opaque) in [(edges, false), (core, true)] {
-        renderer.with_opaque_geometry(opaque && !indices.is_empty(), || {
+        if indices.is_empty() {
+            continue;
+        }
+        renderer.with_opaque_geometry(opaque, || {
             submit_banded(
                 renderer,
                 target,
@@ -3830,13 +3821,22 @@ mod tests {
         }
         let last = start + Duration::from_secs(1);
         ink.activity.observe(last, EXPENSIVE_REPLAY);
+        ink.painter.samples.reserve(1024);
+        ink.painter.mesh.vertices.reserve(1024);
+        ink.painter.mesh.indices.reserve(4096);
+        ink.painter.vertices.reserve(1024);
         assert_eq!(ink.activity.last_use, Some(last));
         assert_eq!(
             ink.release_idle_layer(last + CACHE_IDLE_EXPIRY - Duration::from_millis(1)),
             Some(last + CACHE_IDLE_EXPIRY)
         );
         assert_eq!(ink.activity.last_use, Some(last));
+        assert!(ink.painter.samples.capacity() >= 1024);
         assert_eq!(ink.release_idle_layer(last + CACHE_IDLE_EXPIRY), None);
+        assert_eq!(ink.painter.samples.capacity(), 0);
+        assert_eq!(ink.painter.mesh.vertices.capacity(), 0);
+        assert_eq!(ink.painter.mesh.indices.capacity(), 0);
+        assert_eq!(ink.painter.vertices.capacity(), 0);
         assert!(ink.activity.last_use.is_none());
         ink.activity
             .observe(last + CACHE_IDLE_EXPIRY, EXPENSIVE_REPLAY);

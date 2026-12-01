@@ -297,14 +297,14 @@ extern "system" fn win32_window_event(
 
 #[cfg(target_os = "windows")]
 enum Win32Overlay<'a> {
-    Raise(&'a Window),
+    Raise(NativeWindowHandle<'a>),
     Watch(&'a mut [Option<WinEventHook>; 2]),
     WindowShown(windows::Win32::Foundation::HWND),
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn raise_win32_overlay(window: &Window) -> Result<(), String> {
-    win32_overlay(Win32Overlay::Raise(window))
+pub(crate) fn raise_win32_overlay(window: &Window) -> Option<Result<(), String>> {
+    Some(win32_overlay(Win32Overlay::Raise(window.win32_hwnd()?)))
 }
 
 #[cfg(target_os = "windows")]
@@ -329,19 +329,16 @@ fn win32_overlay(command: Win32Overlay<'_>) -> Result<(), String> {
     // output structures are initialized and remain live for the queries.
     unsafe {
         match command {
-            Win32Overlay::Raise(window) => {
-                let handle = window.win32_hwnd().ok_or("No Win32 window handle")?;
-                SetWindowPos(
-                    handle.as_hwnd(),
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                )
-                .map_err(|error| error.to_string())
-            }
+            Win32Overlay::Raise(handle) => SetWindowPos(
+                handle.as_hwnd(),
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+            .map_err(|error| error.to_string()),
             Win32Overlay::Watch(owners) => {
                 for (owner, event) in owners
                     .iter_mut()
@@ -443,9 +440,6 @@ pub fn controller_bounds(canvas: &Window, controller: &Window) -> Option<[f32; 4
             checked_native_rect_size(rect.left, rect.top, rect.right, rect.bottom)?;
         let logical = canvas.size();
         let pixels = canvas.pixel_size();
-        if pixels[0] <= 0 || pixels[1] <= 0 {
-            return None;
-        }
         let scale = [logical[0] / pixels[0] as f32, logical[1] / pixels[1] as f32];
         Some([
             point.x as f32 * scale[0],
