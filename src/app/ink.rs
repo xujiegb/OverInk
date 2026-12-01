@@ -1681,7 +1681,8 @@ fn segment_skip<'a>(
             return 1;
         }
         if let Some(painted) = painted {
-            painted.set(Some(painted.get().map_or(segment, |area| area.union(segment))));
+            let area = painted.get().map_or(segment, |area| area.union(segment));
+            painted.set(Some(area));
         }
         0
     }

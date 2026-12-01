@@ -35,9 +35,8 @@ fn pen_mode_switch_survives_window_focus_changes_and_rejects_mouse_mode() {
     };
     let focus = event_packet!(window: SDL_WindowEvent; r#type: SDL_EVENT_WINDOW_FOCUS_LOST,
         windowID: CANVAS);
-    let mut dispatch = |event: SDL_Event, drawing| {
-        app.pen_mode_event(&event, event_type(&event), None, drawing)
-    };
+    let mut dispatch =
+        |event: SDL_Event, drawing| app.pen_mode_event(&event, event_type(&event), None, drawing);
     assert!(!dispatch(press(1_000_000_000, CANVAS), true));
     assert!(!dispatch(focus, true));
     assert!(dispatch(press(1_200_000_000, OTHER_WINDOW), true));

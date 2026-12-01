@@ -114,8 +114,8 @@ mod tests {
     use super::{
         overink_macos_configure_metal, overink_macos_create_overlay, overink_macos_destroy_overlay,
         overink_macos_install_pencil, overink_macos_install_touch, overink_macos_raise_overlay,
-        overink_macos_set_passthrough, overink_macos_uninstall_pencil, overink_macos_uninstall_touch,
-        wake_pencil,
+        overink_macos_set_passthrough, overink_macos_uninstall_pencil,
+        overink_macos_uninstall_touch, wake_pencil,
     };
 
     #[test]
