@@ -311,8 +311,8 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                         // The callback borrows the SDL-owned bytes only while the
                         // allocation guard is live; it cannot retain that borrow.
                         let mut size = 0;
-                        let profile =
-                            NonNull::new(SDL_GetWindowICCProfile(native, &mut size)).map(SdlAllocation);
+                        let profile = NonNull::new(SDL_GetWindowICCProfile(native, &mut size))
+                            .map(SdlAllocation);
                         if profile.is_none() {
                             // A missing ICC profile is normal; clear SDL's stale error.
                             sdl3::clear_error();
