@@ -57,6 +57,26 @@ jobs:
           try {
             & cl.exe /nologo /W4 /O2 /MT (Join-Path $fixtures 'windows-inject.c') "/Fe:$env:OVERINK_CI_PEN_INJECTOR" user32.lib
             if ($LASTEXITCODE -ne 0) { throw 'Native injector compilation failed' }
+            # Attach a read-only native observer in the disposable worktree.
+            # The scalar-only FFI declaration never enters committed src/ files.
+            Copy-Item (Join-Path $fixtures 'windows-trace.c') 'ci-windows-trace.c'
+            $build = Get-Content 'build.rs' -Raw
+            $buildEntry = @'
+          fn main() {
+              if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+                  cc::Build::new().file("ci-windows-trace.c").static_crt(true).compile("overink_ci_trace");
+                  println!("cargo:rustc-link-lib=comctl32");
+                  println!("cargo:rustc-link-lib=user32");
+              }
+          '@
+            if (!$build.Contains('fn main() {')) { throw 'build.rs anchor changed' }
+            $build.Replace('fn main() {', $buildEntry) | Set-Content -Encoding utf8 'build.rs'
+            Add-Content -Encoding utf8 'src/sdl.rs' @'
+
+          unsafe extern "C" {
+              pub(crate) safe fn overink_ci_trace_attach() -> i32;
+          }
+          '@
             Copy-Item (Join-Path $fixtures 'windows-probe.rs') 'src/app/ci_pen_probe.rs'
             Add-Content -Encoding utf8 'src/app.rs' "`npub(crate) mod ci_pen_probe;"
             $main = Get-Content 'src/main.rs' -Raw
