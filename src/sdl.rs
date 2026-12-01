@@ -836,8 +836,10 @@ fn push_scalar_event(mut event: SDL_Event) -> bool {
 pub fn push_pen_button_sample(button: SDL_PenButtonEvent) -> bool {
     let mut event = SDL_Event::default();
     event.pbutton = button;
-    matches!(button.r#type, SDL_EVENT_PEN_BUTTON_DOWN | SDL_EVENT_PEN_BUTTON_UP)
-        && push_scalar_event(event)
+    matches!(
+        button.r#type,
+        SDL_EVENT_PEN_BUTTON_DOWN | SDL_EVENT_PEN_BUTTON_UP
+    ) && push_scalar_event(event)
 }
 
 /// Push a macOS 27 AppKit *direct finger* sample into the existing checked

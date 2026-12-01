@@ -8,11 +8,11 @@ mod osk;
 mod panel;
 #[cfg(test)]
 mod pen_input_tests;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod pen_mode_check;
 mod screenshot;
 mod stylus;
 mod text;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-mod pen_mode_check;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub use pen_mode_check::run as pen_mode_test;
 

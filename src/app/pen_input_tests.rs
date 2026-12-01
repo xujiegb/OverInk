@@ -63,7 +63,14 @@ fn native_pencil_mode_event_switches_once_and_respects_modal_input() {
     for tool in Tool::ALL {
         app.use_tool(tool);
         assert!(app.pen_mode_event(&event, ty, native, true));
-        assert_eq!(app.tool, if tool == Tool::Pen { Tool::Eraser } else { Tool::Pen });
+        assert_eq!(
+            app.tool,
+            if tool == Tool::Pen {
+                Tool::Eraser
+            } else {
+                Tool::Pen
+            }
+        );
     }
     app.use_mouse();
     assert!(!app.pen_mode_event(&event, ty, native, true));

@@ -75,8 +75,12 @@ impl Trace {
             .append(true)
             .open(path)
             .map_err(|error| error.to_string())?;
-        writeln!(file, "OverInk {}: video={video} pencil_event={pencil:?}", crate::VERSION)
-            .map_err(|error| error.to_string())?;
+        writeln!(
+            file,
+            "OverInk {}: video={video} pencil_event={pencil:?}",
+            crate::VERSION
+        )
+        .map_err(|error| error.to_string())?;
         Ok(Some(Self {
             file,
             motion_state: None,
@@ -100,7 +104,10 @@ impl Trace {
                 button.which.0, button.button, button.down, button.pen_state.0, button.timestamp
             )
         } else if let Some(tip) = pen_touch_event(event) {
-            format!("pen={} tip={} flags={}", tip.which.0, tip.down, tip.pen_state.0)
+            format!(
+                "pen={} tip={} flags={}",
+                tip.which.0, tip.down, tip.pen_state.0
+            )
         } else if let Some(motion) = pen_motion_event(event) {
             let state = (motion.which.0, motion.pen_state.0);
             if self.motion_state.replace(state) == Some(state) {
@@ -109,7 +116,10 @@ impl Trace {
             format!("pen={} motion-flags={}", state.0, state.1)
         } else if let Some(proximity) = pen_proximity_event(event) {
             format!("pen={} proximity", proximity.which.0)
-        } else if matches!(ty, SDL_EVENT_WINDOW_FOCUS_GAINED | SDL_EVENT_WINDOW_FOCUS_LOST) {
+        } else if matches!(
+            ty,
+            SDL_EVENT_WINDOW_FOCUS_GAINED | SDL_EVENT_WINDOW_FOCUS_LOST
+        ) {
             String::from("focus")
         } else {
             return;
