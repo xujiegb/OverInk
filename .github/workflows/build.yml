@@ -139,6 +139,20 @@ jobs:
           if ($imports -match '^\s*(?:VCRUNTIME|MSVCP|CONCRT)\d[^\s]*\.dll\s*$') {
             throw 'The OverInk executable still requires the Visual C++ redistributable'
           }
+      - name: Replay pen mode gestures on the native SDL event queue
+        shell: bash
+        env:
+          OVERINK_TARGET: ${{ matrix.target }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, subprocess, tempfile
+          target = os.environ['OVERINK_TARGET']
+          name = 'overink.exe' if 'windows' in target else 'overink'
+          binary = (pathlib.Path('target') / target / 'release' / name).resolve()
+          with tempfile.TemporaryDirectory() as directory:
+              env = dict(os.environ, OVERINK_STATE_DIR=directory)
+              subprocess.run([str(binary), '--pen-mode-test'], env=env, check=True, timeout=60)
+          PY
       - name: Package executable
         shell: bash
         env:

@@ -75,9 +75,7 @@ bool overink_macos_install_pencil(uint32_t event_type, bool wake(uint32_t)) {
     if (![NSThread isMainThread] || event_type == 0 || OverInkPencilMonitor != nil) {
         return false;
     }
-    // NSEventMaskChangeMode, also when building against an older SDK.
-    const NSEventMask changeMode = 1ULL << 38;
-    OverInkPencilMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:changeMode
+    OverInkPencilMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskChangeMode
         handler:^NSEvent *(NSEvent *event) {
             wake(event_type);
             return event;

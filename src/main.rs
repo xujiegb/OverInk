@@ -74,6 +74,8 @@ fn start() -> Result<(), String> {
             "--x11" => options.x11 = true,
             "--sdr" => options.sdr = true,
             "--smoke-test" => options.smoke = true,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            "--pen-mode-test" => return app::pen_mode_test(),
             "--display" => {
                 options.display = args
                     .next()

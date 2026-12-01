@@ -84,6 +84,11 @@ impl PencilModeMonitor {
     pub fn event_type(&self) -> u32 {
         self.event
     }
+
+    /// Replay the same scalar callback used by the installed AppKit monitor.
+    pub fn replay(&self) -> bool {
+        wake_pencil(self.event)
+    }
 }
 
 extern "C" fn wake_pencil(event: u32) -> bool {

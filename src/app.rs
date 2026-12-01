@@ -11,6 +11,10 @@ mod pen_input_tests;
 mod screenshot;
 mod stylus;
 mod text;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod pen_mode_check;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub use pen_mode_check::run as pen_mode_test;
 
 use crate::sdl::dialog::{DialogKind, FileDialog};
 use crate::{
@@ -669,10 +673,10 @@ impl App {
         {
             return false;
         }
-        let next = match self.tool {
-            Tool::Pen => Tool::Eraser,
-            Tool::Eraser => Tool::Pen,
-            _ => Tool::Pen,
+        let next = if self.tool == Tool::Pen {
+            Tool::Eraser
+        } else {
+            Tool::Pen
         };
         self.use_tool(next);
         self.panel = None;
@@ -1814,6 +1818,7 @@ fn run_inner(options: Options) -> Result<(), String> {
     let pencil_event = pencil_mode.as_ref().map(|monitor| monitor.event_type());
     #[cfg(not(target_os = "macos"))]
     let pencil_event = None;
+    let mut pen_trace = stylus::Trace::open(video, pencil_event)?;
     if !options.smoke {
         let _ = with_autorelease_pool(|| toolbar.arrange_toolbar(false, app.pages.active));
         with_autorelease_pool(|| {
@@ -1888,6 +1893,9 @@ fn run_inner(options: Options) -> Result<(), String> {
             // Handle a waited event before SDL can recycle its text payload.
             while std::mem::take(&mut event_ready) || poll_event(&mut event) {
                 let ty = event_type(&event);
+                if let Some(trace) = &mut pen_trace {
+                    trace.event(&event, ty, pencil_event, &app);
+                }
                 #[cfg(target_os = "windows")]
                 if overlay_order
                     .as_ref()
@@ -2106,6 +2114,22 @@ fn run_inner(options: Options) -> Result<(), String> {
                 let active = canvas::active_index(&canvases, app.pages.active);
                 let was_picking = picker.active();
                 picker.event(&event, &canvases[active].window, &toolbar);
+                let drawing = !app.picking
+                    && !was_picking
+                    && !toolbar_hidden
+                    && !app.suspended
+                    && !file_dialog.pending();
+                if app.pen_mode_event(&event, ty, pencil_event, drawing) {
+                    if let Some(trace) = &mut pen_trace {
+                        trace.switched(app.tool);
+                    }
+                    mode_changed = true;
+                    toolbar_dirty = true;
+                    for canvas in &mut canvases {
+                        canvas.invalidate(DirtyReason::Content);
+                    }
+                    continue;
+                }
                 if ty == SDL_EVENT_MOUSE_MOTION && id == Some(toolbar.id) {
                     if !file_dialog.pending()
                         && let Some(motion) = motion
@@ -2142,19 +2166,6 @@ fn run_inner(options: Options) -> Result<(), String> {
                 } else {
                     addressed
                 };
-                let drawing = !app.picking
-                    && !was_picking
-                    && !toolbar_hidden
-                    && !app.suspended
-                    && !file_dialog.pending();
-                if app.pen_mode_event(&event, ty, pencil_event, drawing) {
-                    mode_changed = true;
-                    toolbar_dirty = true;
-                    for canvas in &mut canvases {
-                        canvas.invalidate(DirtyReason::Content);
-                    }
-                    continue;
-                }
                 if !file_dialog.pending() && ty != SDL_EVENT_MOUSE_MOTION {
                     gui.event(&event, toolbar.id, toolbar.size());
                 }
@@ -2809,6 +2820,7 @@ fn run_inner(options: Options) -> Result<(), String> {
                 app.finish_all_contacts();
                 gui.suspend_input(&toolbar);
                 gui.clear_events();
+                app.pen_double.clear();
                 app.screenshot
                     .start(&canvas.window, app.preferences.screenshot_hdr);
                 mode_changed = true;

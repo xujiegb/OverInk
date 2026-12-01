@@ -824,7 +824,20 @@ pub fn push_user_event(ty: u32) -> bool {
     // zeroed and carries no borrowed native data.
     let mut event = SDL_Event::default();
     event.r#type = ty;
+    push_scalar_event(event)
+}
+
+fn push_scalar_event(mut event: SDL_Event) -> bool {
     sdl_native(SdlNativeAction::PushEvent(&mut event)).succeeded()
+}
+
+/// Replay a typed pen button packet; no event payload contains a native reference.
+#[cfg(target_os = "windows")]
+pub fn push_pen_button_sample(button: SDL_PenButtonEvent) -> bool {
+    let mut event = SDL_Event::default();
+    event.pbutton = button;
+    matches!(button.r#type, SDL_EVENT_PEN_BUTTON_DOWN | SDL_EVENT_PEN_BUTTON_UP)
+        && push_scalar_event(event)
 }
 
 /// Push a macOS 27 AppKit *direct finger* sample into the existing checked
@@ -862,7 +875,7 @@ pub fn push_macos_direct_touch(window_id: u32, finger_id: u64, phase: u32, x: f3
         pressure: 1.,
         ..Default::default()
     };
-    sdl_native(SdlNativeAction::PushEvent(&mut event)).succeeded()
+    push_scalar_event(event)
 }
 
 /// Copy display metadata before releasing SDL's native allocation.
