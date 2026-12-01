@@ -4343,10 +4343,12 @@ mod touch_tests {
             assert!(!a.pen_button_shortcut(&packet(SDL_EVENT_PEN_BUTTON_UP, 200), true));
             assert_eq!(a.tool, tool);
             assert!(a.pen_button_shortcut(&packet(SDL_EVENT_PEN_BUTTON_DOWN, 300), true));
-            assert_eq!(
-                a.tool,
-                if tool == Tool::Pen { Tool::Eraser } else { Tool::Pen }
-            );
+            let expected = if tool == Tool::Pen {
+                Tool::Eraser
+            } else {
+                Tool::Pen
+            };
+            assert_eq!(a.tool, expected);
         }
         a.use_tool(Tool::Marker);
         assert!(!a.pen_button_shortcut(&packet(SDL_EVENT_PEN_BUTTON_DOWN, 400), true));
