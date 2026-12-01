@@ -627,12 +627,14 @@ impl App {
     fn use_mouse(&mut self) {
         self.pass = true;
         self.wait_for_mouse_up = true;
+        self.pen_double.clear();
         self.panel = None;
         self.status = Self::mouse_mode_status();
         self.finish_all_contacts();
     }
     fn use_tool(&mut self, tool: Tool) {
         self.finish_all_contacts();
+        self.pen_double.clear();
         self.tool = tool;
         self.pass = false;
         self.wait_for_mouse_up = false;
@@ -647,14 +649,27 @@ impl App {
             self.status = hint.into();
         }
     }
+    fn pen_button_shortcut(&mut self, event: &SDL_Event, drawing: bool) -> bool {
+        if !drawing || self.pass || self.picking || self.screenshot.active() {
+            self.pen_double.clear();
+            return false;
+        }
+        pen_button_event(event).is_some_and(|button| {
+            button.r#type == SDL_EVENT_PEN_BUTTON_DOWN
+                && self
+                    .pen_double
+                    .pressed(button.which.0, button.button, button.timestamp)
+        }) && self.switch_pen_eraser()
+    }
+
     fn switch_pen_eraser(&mut self) -> bool {
         if self.pass || self.picking || self.screenshot.active() {
             return false;
         }
-        let next = match self.tool {
-            Tool::Pen => Tool::Eraser,
-            Tool::Eraser => Tool::Pen,
-            _ => Tool::Pen,
+        let next = if self.tool == Tool::Pen {
+            Tool::Eraser
+        } else {
+            Tool::Pen
         };
         self.use_tool(next);
         self.panel = None;
@@ -2056,6 +2071,7 @@ fn run_inner(options: Options) -> Result<(), String> {
 
                 let pen = PenEvent::read(&event, ty);
                 if screenshot_owns_input {
+                    app.pen_double.clear();
                     // Keep pen proximity and palm rejection current even while
                     // screenshot selection owns the event batch.
                     if let Some(pen) = pen {
@@ -2125,15 +2141,7 @@ fn run_inner(options: Options) -> Result<(), String> {
                     && !toolbar_hidden
                     && !app.suspended
                     && !file_dialog.pending();
-                if drawing
-                    && ty == SDL_EVENT_PEN_BUTTON_DOWN
-                    && !app.pass
-                    && pen_button_event(&event).is_some_and(|button| {
-                        app.pen_double
-                            .pressed(button.which.0, button.button, button.timestamp)
-                    })
-                    && app.switch_pen_eraser()
-                {
+                if ty == SDL_EVENT_PEN_BUTTON_DOWN && app.pen_button_shortcut(&event, drawing) {
                     mode_changed = true;
                     toolbar_dirty = true;
                     for canvas in &mut canvases {
@@ -2150,7 +2158,10 @@ fn run_inner(options: Options) -> Result<(), String> {
                 {
                     gui.sync_text_input(&toolbar, false);
                 }
-                if ty == SDL_EVENT_WINDOW_FOCUS_LOST {
+                if ty == SDL_EVENT_WINDOW_FOCUS_LOST
+                    && !toolbar.input_focused()
+                    && !canvases.iter().any(|canvas| canvas.window.input_focused())
+                {
                     app.pen_double.clear();
                 }
                 if let Some(pen @ PenEvent::Proximity(left)) =
@@ -4305,6 +4316,46 @@ mod touch_tests {
         assert!(app.keyboard(&space, false).mode);
         assert!(app.pass);
         Ok(())
+    }
+
+    #[test]
+    fn pen_button_packets_switch_tools_only_on_enabled_double_press() {
+        let mut a = app();
+        let packet = |ty, timestamp| {
+            event_packet!(pbutton: SDL_PenButtonEvent; r#type: ty, timestamp,
+                which: SDL_PenID(4), button: 1, windowID: SDL_WindowID(1))
+        };
+        for tool in [
+            Tool::Pen,
+            Tool::Pencil,
+            Tool::Marker,
+            Tool::Line,
+            Tool::Arrow,
+            Tool::Rectangle,
+            Tool::Ellipse,
+            Tool::Eraser,
+            Tool::Laser,
+            Tool::Text,
+            Tool::Select,
+        ] {
+            a.use_tool(tool);
+            assert!(!a.pen_button_shortcut(&packet(SDL_EVENT_PEN_BUTTON_DOWN, 100), true));
+            assert!(!a.pen_button_shortcut(&packet(SDL_EVENT_PEN_BUTTON_UP, 200), true));
+            assert_eq!(a.tool, tool);
+            assert!(a.pen_button_shortcut(&packet(SDL_EVENT_PEN_BUTTON_DOWN, 300), true));
+            assert_eq!(
+                a.tool,
+                if tool == Tool::Pen { Tool::Eraser } else { Tool::Pen }
+            );
+        }
+        a.use_tool(Tool::Marker);
+        assert!(!a.pen_button_shortcut(&packet(SDL_EVENT_PEN_BUTTON_DOWN, 400), true));
+        assert!(!a.pen_button_shortcut(&packet(SDL_EVENT_PEN_BUTTON_DOWN, 500), false));
+        assert!(!a.pen_button_shortcut(&packet(SDL_EVENT_PEN_BUTTON_DOWN, 600), true));
+        assert_eq!(a.tool, Tool::Marker);
+        a.pass = true;
+        assert!(!a.pen_button_shortcut(&packet(SDL_EVENT_PEN_BUTTON_DOWN, 700), true));
+        assert_eq!(a.tool, Tool::Marker);
     }
 
     #[test]
