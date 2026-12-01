@@ -331,8 +331,7 @@ fn win32_overlay(command: Win32Overlay<'_>) -> Result<(), String> {
                 EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_EXSTYLE, GetAncestor,
                 GetForegroundWindow, GetWindowLongW, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE,
                 SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
-                WINEVENT_OUTOFCONTEXT,
-                WINEVENT_SKIPOWNPROCESS, WS_EX_TOPMOST,
+                WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOPMOST,
             },
         },
     };
