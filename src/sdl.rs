@@ -101,7 +101,6 @@ enum SdlNativeAction<'a> {
     ReadError,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     WaylandScaleToDisplay,
-    WindowIccProfile(&'a Window, &'a mut dyn FnMut(Option<&[u8]>)),
     WindowMetric(&'a Window, WindowMetric<'a>),
     #[cfg(target_os = "windows")]
     WindowsMonitor(u32),
@@ -305,67 +304,68 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                     false,
                 ))
             }
-            SdlNativeAction::WindowIccProfile(window, read) => {
-                // The callback borrows the SDL-owned bytes only while the
-                // allocation guard is live; it cannot retain that borrow.
-                let mut size = 0;
-                let profile = NonNull::new(SDL_GetWindowICCProfile(window.raw.as_ptr(), &mut size))
-                    .map(SdlAllocation);
-                if profile.is_none() {
-                    // A missing ICC profile is normal; clear SDL's stale error.
-                    sdl3::clear_error();
-                }
-                let bytes = profile
-                    .as_ref()
-                    .filter(|_| size > 0 && size <= 16 * 1024 * 1024)
-                    .map(|profile| {
-                        NonNull::slice_from_raw_parts(profile.0.cast::<u8>(), size).as_ref()
-                    });
-                read(bytes);
-                SdlNativeResult::Done
-            }
             SdlNativeAction::WindowMetric(window, query) => {
                 let native = window.raw.as_ptr();
                 match query {
-                    WindowMetric::Boolean(query) => {
-                        use WindowBooleanQuery::*;
-                        SdlNativeResult::Success(match query {
-                            Size(in_pixels, output) => {
-                                let [width, height] = output;
-                                if in_pixels {
-                                    SDL_GetWindowSizeInPixels(native, width, height)
-                                } else {
-                                    SDL_GetWindowSize(native, width, height)
-                                }
-                            }
-                            Position(output) => {
-                                let [x, y] = output;
-                                SDL_GetWindowPosition(native, x, y)
-                            }
-                            #[cfg(not(target_os = "windows"))]
-                            Borders(output) => {
-                                let [top, left, bottom, right] = output;
-                                SDL_GetWindowBordersSize(native, top, left, bottom, right)
-                            }
-                            TextInputActive => SDL_TextInputActive(native),
-                            Flags(flags) => SDL_GetWindowFlags(native) & flags == flags,
-                            HdrEnabled => {
-                                SDL_GetBooleanProperty(
-                                    SDL_GetWindowProperties(native),
-                                    SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN,
-                                    false,
-                                ) || {
-                                    let display = SDL_GetDisplayForWindow(native);
-                                    display.0 != 0
-                                        && SDL_GetBooleanProperty(
-                                            SDL_GetDisplayProperties(display),
-                                            SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN,
-                                            false,
-                                        )
-                                }
-                            }
+                    WindowMetric::IccProfile(read) => {
+                        // The callback borrows the SDL-owned bytes only while the
+                        // allocation guard is live; it cannot retain that borrow.
+                        let mut size = 0;
+                        let profile =
+                            NonNull::new(SDL_GetWindowICCProfile(native, &mut size)).map(SdlAllocation);
+                        if profile.is_none() {
+                            // A missing ICC profile is normal; clear SDL's stale error.
+                            sdl3::clear_error();
+                        }
+                        let bytes = profile
+                            .as_ref()
+                            .filter(|_| size > 0 && size <= 16 * 1024 * 1024)
+                            .map(|profile| {
+                                NonNull::slice_from_raw_parts(profile.0.cast::<u8>(), size).as_ref()
+                            });
+                        read(bytes);
+                        SdlNativeResult::Done
+                    }
+                    WindowMetric::Size(in_pixels, output) => {
+                        let [width, height] = output;
+                        SdlNativeResult::Success(if in_pixels {
+                            SDL_GetWindowSizeInPixels(native, width, height)
+                        } else {
+                            SDL_GetWindowSize(native, width, height)
                         })
                     }
+                    WindowMetric::Position(output) => {
+                        let [x, y] = output;
+                        SdlNativeResult::Success(SDL_GetWindowPosition(native, x, y))
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    WindowMetric::Borders(output) => {
+                        let [top, left, bottom, right] = output;
+                        SdlNativeResult::Success(SDL_GetWindowBordersSize(
+                            native, top, left, bottom, right,
+                        ))
+                    }
+                    WindowMetric::TextInputActive => {
+                        SdlNativeResult::Success(SDL_TextInputActive(native))
+                    }
+                    WindowMetric::Flags(flags) => {
+                        SdlNativeResult::Success(SDL_GetWindowFlags(native) & flags == flags)
+                    }
+                    WindowMetric::HdrEnabled => SdlNativeResult::Success(
+                        SDL_GetBooleanProperty(
+                            SDL_GetWindowProperties(native),
+                            SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN,
+                            false,
+                        ) || {
+                            let display = SDL_GetDisplayForWindow(native);
+                            display.0 != 0
+                                && SDL_GetBooleanProperty(
+                                    SDL_GetDisplayProperties(display),
+                                    SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN,
+                                    false,
+                                )
+                        },
+                    ),
                     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
                     WindowMetric::Pointer(property) => {
                         use NativeWindowProperty::*;
@@ -1216,21 +1216,16 @@ pub fn wait_for_event(event: &mut SDL_Event, timeout_ms: i32) -> bool {
     is_main_thread() && sdl_native(SdlNativeAction::WaitEvent(event, timeout_ms)).succeeded()
 }
 
-/// Boolean window queries return owned scalars rather than native flags.
-enum WindowBooleanQuery<'a> {
+/// Window queries accept only known SDL properties and typed output borrows.
+enum WindowMetric<'a> {
     TextInputActive,
     Flags(SDL_WindowFlags),
     HdrEnabled,
-    // Typed output borrows are valid for the synchronous SDL queries.
     Size(bool, &'a mut [i32; 2]),
     Position(&'a mut [i32; 2]),
     #[cfg(not(target_os = "windows"))]
     Borders(&'a mut [i32; 4]),
-}
-
-/// Window queries accept only known SDL properties.
-enum WindowMetric<'a> {
-    Boolean(WindowBooleanQuery<'a>),
+    IccProfile(&'a mut dyn FnMut(Option<&[u8]>)),
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     Pointer(NativeWindowProperty),
     DisplayId,
@@ -1313,8 +1308,8 @@ impl Window {
         sdl_native(SdlNativeAction::WindowMetric(self, query))
     }
 
-    fn query_bool(&self, query: WindowBooleanQuery<'_>) -> bool {
-        self.query_metric(WindowMetric::Boolean(query)).succeeded()
+    fn query_bool(&self, query: WindowMetric<'_>) -> bool {
+        self.query_metric(query).succeeded()
     }
 
     /// Dispatch a closed set of window operations on SDL's owning thread.
@@ -1436,7 +1431,7 @@ impl Window {
 
     /// Query whether this window currently accepts text input.
     pub fn text_input_active(&self) -> bool {
-        self.query_bool(WindowBooleanQuery::TextInputActive)
+        self.query_bool(WindowMetric::TextInputActive)
     }
 
     pub fn set_text_input_area(&self, area: &SDL_Rect) -> bool {
@@ -1486,16 +1481,16 @@ impl Window {
     }
 
     pub fn input_focused(&self) -> bool {
-        self.query_bool(WindowBooleanQuery::Flags(SDL_WINDOW_INPUT_FOCUS))
+        self.query_bool(WindowMetric::Flags(SDL_WINDOW_INPUT_FOCUS))
     }
 
     pub fn hidden(&self) -> bool {
-        self.query_bool(WindowBooleanQuery::Flags(SDL_WINDOW_HIDDEN))
+        self.query_bool(WindowMetric::Flags(SDL_WINDOW_HIDDEN))
     }
 
     /// Read the actual SDL window transparency flag.
     pub fn transparent(&self) -> bool {
-        self.query_bool(WindowBooleanQuery::Flags(SDL_WINDOW_TRANSPARENT))
+        self.query_bool(WindowMetric::Flags(SDL_WINDOW_TRANSPARENT))
     }
 
     /// Protect the controller from canvas input, or clear the canvas mask.
@@ -1689,7 +1684,7 @@ impl Window {
     /// Query dimensions without another native thread-identity check.
     fn query_size(&self, in_pixels: bool) -> Option<[i32; 2]> {
         let mut output = [0; 2];
-        self.query_bool(WindowBooleanQuery::Size(in_pixels, &mut output))
+        self.query_bool(WindowMetric::Size(in_pixels, &mut output))
             .then_some(output)
     }
 
@@ -1809,13 +1804,13 @@ impl Window {
     #[cfg(not(target_os = "windows"))]
     pub fn border_size(&self) -> [i32; 4] {
         let mut borders = [0; 4];
-        let _ = self.query_bool(WindowBooleanQuery::Borders(&mut borders));
+        let _ = self.query_bool(WindowMetric::Borders(&mut borders));
         borders
     }
 
     pub fn position(&self) -> Result<[i32; 2], String> {
         let mut position = [0; 2];
-        check(self.query_bool(WindowBooleanQuery::Position(&mut position)))?;
+        check(self.query_bool(WindowMetric::Position(&mut position)))?;
         Ok(position)
     }
     pub fn pixel_size(&self) -> [i32; 2] {
@@ -1849,7 +1844,7 @@ impl Window {
     pub fn show(&self, show: bool) -> Result<(), String> {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if show
-            && self.query_bool(WindowBooleanQuery::Flags(
+            && self.query_bool(WindowMetric::Flags(
                 SDL_WINDOW_HIDDEN | SDL_WINDOW_TRANSPARENT,
             ))
         {
@@ -1912,11 +1907,11 @@ impl Window {
     }
 
     pub fn with_icc_profile(&self, mut read: impl FnMut(Option<&[u8]>)) {
-        let _ = sdl_native(SdlNativeAction::WindowIccProfile(self, &mut read));
+        let _ = self.query_metric(WindowMetric::IccProfile(&mut read));
     }
 
     pub fn hdr_enabled(&self) -> bool {
-        self.query_bool(WindowBooleanQuery::HdrEnabled)
+        self.query_bool(WindowMetric::HdrEnabled)
     }
     pub fn place_on_display(&self, id: u32, overlay: bool) -> Result<(), String> {
         let video = driver();
