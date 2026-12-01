@@ -1,0 +1,153 @@
+name: Native pen event simulation
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/native-pen-simulation.yml'
+      - '.github/tests/native-pen/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }} native pen
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-2022, arch: x64, target: x86_64-pc-windows-msvc}
+          - {os: windows-11-arm, arch: arm64, target: aarch64-pc-windows-msvc}
+          - {os: windows-2022, arch: x86, target: i686-pc-windows-msvc}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.1'
+          targets: ${{ matrix.target }}
+      - name: Build and run native probe in disposable worktree
+        shell: pwsh
+        env:
+          OVERINK_TARGET: ${{ matrix.target }}
+          RUSTFLAGS: '-C target-feature=+crt-static'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-Location).Path
+          $fixtures = Join-Path $root '.github/tests/native-pen'
+          $logs = Join-Path $root 'native-pen-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $probe = Join-Path $env:RUNNER_TEMP 'pen-probe'
+          git worktree add --detach $probe HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot create disposable worktree' }
+          $tools = Join-Path $env:VCToolsInstallDir "bin/Host$env:VSCMD_ARG_HOST_ARCH/$env:VSCMD_ARG_TGT_ARCH"
+          $env:PATH = "$tools;$env:PATH"
+          $crt = Join-Path $env:RUNNER_TEMP 'pen-static-crt.cmake'
+          @('set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)',
+            'set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING "")') |
+            Set-Content -Encoding ascii $crt
+          $env:CMAKE_TOOLCHAIN_FILE = $crt
+          $env:OVERINK_CI_PEN_INJECTOR = Join-Path $env:RUNNER_TEMP 'pen-inject.exe'
+          Push-Location $probe
+          try {
+            & cl.exe /nologo /W4 /O2 /MT (Join-Path $fixtures 'windows-inject.c') "/Fe:$env:OVERINK_CI_PEN_INJECTOR" user32.lib
+            if ($LASTEXITCODE -ne 0) { throw 'Native injector compilation failed' }
+            Copy-Item (Join-Path $fixtures 'windows-probe.rs') 'src/app/ci_pen_probe.rs'
+            Add-Content -Encoding utf8 'src/app.rs' "`npub(crate) mod ci_pen_probe;"
+            $main = Get-Content 'src/main.rs' -Raw
+            $anchor = 'fn main() {'
+            if (($main.Split(@($anchor), [System.StringSplitOptions]::None)).Count -ne 2) { throw 'main anchor changed' }
+            $entry = @'
+          fn main() {
+              if std::env::var_os("OVERINK_CI_PEN_INJECTOR").is_some() {
+                  if let Err(error) = app::ci_pen_probe::run() {
+                      eprintln!("NATIVE_PEN_FAILED: {error}");
+                      std::process::exit(1);
+                  }
+                  return;
+              }
+          '@
+            $main.Replace($anchor, $entry) | Set-Content -Encoding utf8 'src/main.rs'
+            # Debug build keeps the console subsystem; the fixture is never packaged.
+            cargo build --locked --target $env:OVERINK_TARGET
+            if ($LASTEXITCODE -ne 0) { throw 'SDL probe compilation failed' }
+            $exe = Join-Path $probe "target/$env:OVERINK_TARGET/debug/overink.exe"
+            & $exe 2>&1 | Tee-Object -FilePath (Join-Path $logs 'windows.log')
+            if ($LASTEXITCODE -ne 0) { throw 'Native pen simulation failed; inspect windows.log' }
+          } finally {
+            Pop-Location
+            git worktree remove --force $probe
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-pen-windows-${{ matrix.arch }}
+          path: native-pen-logs/
+          if-no-files-found: warn
+
+  macos:
+    name: macOS ${{ matrix.arch }} AppKit bridge
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15, arch: arm64}
+          - {os: macos-15-intel, arch: x64}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Probe actual AppKit bridge and supported event control
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p native-pen-logs
+          probe="$(mktemp -d)"
+          trap 'rm -rf "$probe"' EXIT
+          cp .github/tests/native-pen/macos-probe.m "$probe/"
+          # Compile the exact existing monitor functions, without editing src/.
+          python3 - "$probe" <<'PY'
+          import pathlib, sys
+          source = pathlib.Path("src/native/macos/direct_touch.m").read_text()
+          start = source.index("// AppKit owns the event and the monitor token.")
+          end = source.index("// SDL invalidates", start)
+          bridge = source[start:end]
+          pathlib.Path(sys.argv[1], "pencil-bridge.inc").write_text(bridge)
+          PY
+          clang -fobjc-arc -framework AppKit "$probe/macos-probe.m" -o "$probe/actual"
+          set +e
+          "$probe/actual" 2>&1 | tee native-pen-logs/change-mode.log
+          actual=${PIPESTATUS[0]}
+          set -e
+          if [ "$actual" -eq 77 ]; then
+            echo '::warning::AppKit does not expose a supported ChangeMode constructor; Sidecar hardware delivery remains untested.'
+          fi
+          # Positive control only: use a documented application-defined event
+          # to exercise the otherwise identical native monitor/counter bridge.
+          python3 - "$probe/pencil-bridge.inc" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          source = p.read_text()
+          old = "const NSEventMask changeMode = 1ULL << 38;"
+          if source.count(old) != 1:
+              raise SystemExit("ChangeMode mask anchor changed")
+          p.write_text(source.replace(old, "const NSEventMask changeMode = NSEventMaskApplicationDefined;"))
+          PY
+          clang -fobjc-arc -DOVERINK_CONTROL -framework AppKit "$probe/macos-probe.m" -o "$probe/control"
+          "$probe/control" 2>&1 | tee native-pen-logs/appkit-control.log
+          if [ "$actual" -ne 0 ] && [ "$actual" -ne 77 ]; then
+            exit "$actual"
+          fi
+          printf 'ChangeMode synthetic probe exit: %s (77 = unavailable)\n' "$actual" >> "$GITHUB_STEP_SUMMARY"
+          echo 'ApplicationDefined bridge control: passed; physical Sidecar delivery is not covered.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-pen-macos-${{ matrix.arch }}
+          path: native-pen-logs/
+          if-no-files-found: warn
