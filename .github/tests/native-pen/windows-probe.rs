@@ -13,8 +13,10 @@ pub(crate) fn run() -> Result<(), String> {
     let mut failures = Vec::new();
     for overlay in [false, true] {
         let window = Window::new(&runtime, "OverInk CI pen probe", 480, 320, overlay)?;
-        let _renderer = Renderer::new(&window, true)?;
+        let renderer = Renderer::new(&window, true)?;
         window.show(true)?;
+        renderer.clear([1.; 4])?;
+        renderer.present()?;
         window.raise();
         window.sync_and_pump_events();
         let mut app = App::new(false, 0, Vec::new(), base.path(), Preferences::default());
