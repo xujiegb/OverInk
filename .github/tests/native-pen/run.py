@@ -48,6 +48,12 @@ def probe(checkout, target):
             cwd=checkout, env=env, check=True,
         )
         env["OVERINK_CI_PEN_INJECTOR"] = str(injector)
+
+        append(checkout / "src/sdl.rs", """
+pub(crate) fn ci_queue_pen_button(event: &mut SDL_Event) -> bool {
+    sdl_native(SdlNativeAction::PushEvent(event)).succeeded()
+}
+""")
         name += ".exe"
     elif "apple-darwin" in target:
         bridge = checkout / "src/native/macos/direct_touch.m"

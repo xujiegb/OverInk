@@ -53,43 +53,84 @@ pub(crate) fn run() -> Result<(), String> {
                     .map_err(|error| error.to_string())
             };
             send(b'h')?;
-            receive(|event, ty| {
+            if let Err(error) = receive(|event, ty| {
                 matches!(ty, SDL_EVENT_PEN_PROXIMITY_IN | SDL_EVENT_PEN_MOTION)
                     && event_window(event, ty) == Some(window.id)
-            })?;
-            exercise(&mut app, &window, |app| {
-                let mut switched = false;
-                for (index, command) in b"dudu".iter().copied().enumerate() {
-                    send(command)?;
-                    let down = command == b'd';
-                    let event = receive(|event, _| {
-                        pen_button_event(event).is_some_and(|button| {
-                            button.windowID == window.id
-                                && button.button == 1
-                                && button.down == down
-                        })
-                    })?;
-                    let changed = app.pen_mode_event(&event, true, false);
-                    if index == 2 {
-                        switched = changed;
-                    } else if changed {
-                        return Err("A single side-button press or release switched tools".into());
-                    }
+            }) {
+                if cfg!(target_arch = "aarch64")
+                    && child
+                        .try_wait()
+                        .map_err(|error| error.to_string())?
+                        .is_some_and(|status| status.code() == Some(77))
+                {
+                    return Ok(false);
                 }
-                Ok(switched)
+                return Err(error);
+            }
+            exercise(&mut app, &window, |app| {
+                side_buttons(app, |down| {
+                    send(if down { b'd' } else { b'u' })?;
+                    receive_button(window.id, down)
+                })
             })?;
-            send(b'q')
+            send(b'q')?;
+            Ok(true)
         })();
         if result.is_err() {
             let _ = child.kill();
         }
         let status = child.wait().map_err(|error| error.to_string())?;
-        result?;
+        if !result? {
+            println!(
+                "::warning::Windows ARM64 desktop blocked native window hits. Running SDL queue replay instead."
+            );
+            return exercise(&mut app, &window, |app| {
+                side_buttons(app, |down| {
+                    let ty = if down {
+                        SDL_EVENT_PEN_BUTTON_DOWN
+                    } else {
+                        SDL_EVENT_PEN_BUTTON_UP
+                    };
+                    let mut event = event_packet!(pbutton: SDL_PenButtonEvent;
+                        r#type: ty, windowID: window.id, which: SDL_PenID(1), button: 1, down);
+                    if !crate::sdl::ci_queue_pen_button(&mut event) {
+                        return Err("Could not queue the replay side-button packet".into());
+                    }
+                    receive_button(window.id, down)
+                })
+            });
+        }
         if !status.success() {
             return Err(format!("Windows pen injector exited with {status}"));
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "windows")]
+fn side_buttons(
+    app: &mut App,
+    mut edge: impl FnMut(bool) -> Result<SDL_Event, String>,
+) -> Result<bool, String> {
+    let mut switched = false;
+    for (index, down) in [true, false, true, false].into_iter().enumerate() {
+        let changed = app.pen_mode_event(&edge(down)?, true, false);
+        if index == 2 {
+            switched = changed;
+        } else if changed {
+            return Err("A single side-button press or release switched tools".into());
+        }
+    }
+    Ok(switched)
+}
+
+#[cfg(target_os = "windows")]
+fn receive_button(window: SDL_WindowID, down: bool) -> Result<SDL_Event, String> {
+    receive(|event, _| {
+        pen_button_event(event).is_some_and(|button| {
+            button.windowID == window && button.button == 1 && button.down == down
+        })
+    })
 }
 
 fn exercise(
