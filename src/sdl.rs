@@ -93,7 +93,6 @@ enum SdlNativeAction<'a> {
     RegisterUserEvent,
     FreeAllocation(NonNull<c_void>),
     CreateProperties,
-    DestroyRenderer(NonNull<SDL_Renderer>),
     DestroyWindow(SDL_WindowID, NonNull<SDL_Window>),
     Texture(&'a OwnedTexture, TextureCommand<'a>),
     ClipboardRead,
@@ -208,10 +207,6 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
             }
             SdlNativeAction::CreateProperties => {
                 SdlNativeResult::Properties(SDL_CreateProperties())
-            }
-            SdlNativeAction::DestroyRenderer(renderer) => {
-                SDL_DestroyRenderer(renderer.as_ptr());
-                SdlNativeResult::Done
             }
             SdlNativeAction::DestroyWindow(id, window) => {
                 let native = SDL_GetWindowFromID(id);
@@ -2511,8 +2506,10 @@ enum RenderCommand<'a> {
     Geometry(GeometryTexture<'a>, &'a [SDL_Vertex], &'a [u32], i32, i32),
     Flush,
     Present,
+    Destroy,
 }
 
+#[derive(Default)]
 pub struct Renderer {
     // Only the SDL adapter may create, use or destroy this native handle.
     // Callers draw through checked, borrowed APIs rather than raw pointers.
@@ -2672,17 +2669,25 @@ impl Renderer {
                 }
                 RenderCommand::Flush => check(SDL_FlushRenderer(native)),
                 RenderCommand::Present => check(SDL_RenderPresent(native)),
+                RenderCommand::Destroy => {
+                    SDL_DestroyRenderer(native);
+                    Ok(())
+                }
             }
         }
     }
 
     /// Release this renderer once, including when macOS recreates the Metal
     /// output. Drop uses the same path to avoid accidental double-destruction.
-    fn destroy_native(&mut self) {
-        // Take ownership once, including during Metal output recreation.
-        if let Some(raw) = self.raw.take() {
-            let _ = sdl_native(SdlNativeAction::DestroyRenderer(raw));
+    pub(crate) fn destroy_native(&mut self) {
+        if self.raw.is_some() {
+            let _ = self.run_command(RenderCommand::Destroy);
+            self.raw = None;
         }
+    }
+
+    pub(crate) fn is_allocated(&self) -> bool {
+        self.raw.is_some()
     }
 
     pub fn new(window: &Window, force_sdr: bool) -> Result<Self, String> {
