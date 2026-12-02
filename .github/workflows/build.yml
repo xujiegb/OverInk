@@ -106,6 +106,7 @@ jobs:
           cargo clippy --locked --target "$OVERINK_TARGET" --all-targets -- -D warnings
           cargo test --locked --release --target "$OVERINK_TARGET"
           cargo build --locked --release --target "$OVERINK_TARGET"
+          python3 .github/tests/native-pen/run.py "$OVERINK_TARGET"
       - name: Check and build with the MSVC linker
         if: runner.os == 'Windows'
         shell: pwsh
@@ -139,6 +140,7 @@ jobs:
           if ($imports -match '^\s*(?:VCRUNTIME|MSVCP|CONCRT)\d[^\s]*\.dll\s*$') {
             throw 'The OverInk executable still requires the Visual C++ redistributable'
           }
+          python .github/tests/native-pen/run.py $env:OVERINK_TARGET
       - name: Package executable
         shell: bash
         env:

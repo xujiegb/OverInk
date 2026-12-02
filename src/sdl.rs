@@ -2135,47 +2135,15 @@ impl OwnedTexture {
         blend: SDL_BlendMode,
         scale: SDL_ScaleMode,
     ) -> Result<Self, String> {
-        let [width, height] = size;
-        let renderer = renderer.raw.ok_or("Renderer has been destroyed")?;
-        // SAFETY: Both constructors yield a unique caller-owned texture on
-        // the SDL thread. Properties live through construction; the texture
-        // guard destroys the result if configuration fails.
-        unsafe {
-            let renderer = renderer.as_ptr();
-            let raw = match source {
-                TextureSource::Standard(format, access) => {
-                    SDL_CreateTexture(renderer, format, access, width, height)
-                }
-                TextureSource::LinearSnapshot => {
-                    let props = OwnedProperties::new()?;
-                    for (key, value) in [
-                        (
-                            SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
-                            SDL_PIXELFORMAT_RGBA64_FLOAT.0 as i64,
-                        ),
-                        (
-                            SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
-                            SDL_COLORSPACE_SRGB_LINEAR.0 as i64,
-                        ),
-                        (SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, i64::from(width)),
-                        (SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, i64::from(height)),
-                    ] {
-                        check(SDL_SetNumberProperty(props.id(), key, value))?;
-                    }
-                    // The captured desktop is already mapped; do not tone-map again.
-                    check(SDL_SetFloatProperty(
-                        props.id(),
-                        SDL_PROP_TEXTURE_CREATE_HDR_HEADROOM_FLOAT,
-                        0.,
-                    ))?;
-                    SDL_CreateTextureWithProperties(renderer, props.id())
-                }
-            };
-            let texture = Self(NonNull::new(raw).ok_or_else(error)?);
-            check(SDL_SetTextureBlendMode(raw, blend))?;
-            check(SDL_SetTextureScaleMode(raw, scale))?;
-            Ok(texture)
-        }
+        let mut texture = None;
+        renderer.run_command(RenderCommand::CreateTexture {
+            source,
+            size,
+            blend,
+            scale,
+            output: &mut texture,
+        })?;
+        texture.ok_or_else(error)
     }
 
     fn upload(&self, rect: Option<&SDL_Rect>, pixels: &[u8], pitch: i32) -> Result<(), String> {
@@ -2526,6 +2494,13 @@ enum RenderCommand<'a> {
         Option<&'a SDL_Rect>,
         &'a mut Option<sdl3::surface::Surface<'static>>,
     ),
+    CreateTexture {
+        source: TextureSource,
+        size: [i32; 2],
+        blend: SDL_BlendMode,
+        scale: SDL_ScaleMode,
+        output: &'a mut Option<OwnedTexture>,
+    },
     ReadTarget(&'a mut Option<NonNull<SDL_Texture>>),
     SetTarget(RenderTarget<'a>),
     DrawTexture(
@@ -2565,6 +2540,7 @@ impl Renderer {
         // Each command passes only initialized scalars or a borrowed SDL_Rect
         // whose lifetime covers the synchronous native call. ReadSurface
         // transfers SDL's returned allocation to the Rust surface owner.
+        // CreateTexture guards each new allocation before configuring it.
         unsafe {
             let native = renderer.as_ptr();
             match command {
@@ -2618,6 +2594,48 @@ impl Renderer {
                         SDL_RenderReadPixels(native, region.map_or(ptr::null(), |rect| rect));
                     *surface =
                         NonNull::new(result).map(|_| sdl3::surface::Surface::from_ll(result));
+                    Ok(())
+                }
+                RenderCommand::CreateTexture {
+                    source,
+                    size: [width, height],
+                    blend,
+                    scale,
+                    output,
+                } => {
+                    let raw = match source {
+                        TextureSource::Standard(format, access) => {
+                            SDL_CreateTexture(native, format, access, width, height)
+                        }
+                        TextureSource::LinearSnapshot => {
+                            let props = OwnedProperties::new()?;
+                            for (key, value) in [
+                                (
+                                    SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                                    SDL_PIXELFORMAT_RGBA64_FLOAT.0 as i64,
+                                ),
+                                (
+                                    SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
+                                    SDL_COLORSPACE_SRGB_LINEAR.0 as i64,
+                                ),
+                                (SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, i64::from(width)),
+                                (SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, i64::from(height)),
+                            ] {
+                                check(SDL_SetNumberProperty(props.id(), key, value))?;
+                            }
+                            // The captured desktop is already mapped; do not tone-map again.
+                            check(SDL_SetFloatProperty(
+                                props.id(),
+                                SDL_PROP_TEXTURE_CREATE_HDR_HEADROOM_FLOAT,
+                                0.,
+                            ))?;
+                            SDL_CreateTextureWithProperties(native, props.id())
+                        }
+                    };
+                    let texture = OwnedTexture(NonNull::new(raw).ok_or_else(error)?);
+                    check(SDL_SetTextureBlendMode(raw, blend))?;
+                    check(SDL_SetTextureScaleMode(raw, scale))?;
+                    *output = Some(texture);
                     Ok(())
                 }
                 RenderCommand::ReadTarget(previous) => {

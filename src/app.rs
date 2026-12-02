@@ -648,7 +648,7 @@ impl App {
         }
     }
     fn pen_mode_event(&mut self, event: &SDL_Event, drawing: bool, pencil_gesture: bool) -> bool {
-        if !drawing || self.pass || self.hidden {
+        if !drawing || self.pass || self.hidden || self.screenshot.active() {
             self.pen_double.clear();
             return false;
         }
