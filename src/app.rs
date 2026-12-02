@@ -647,14 +647,25 @@ impl App {
             self.status = hint.into();
         }
     }
-    fn switch_pen_eraser(&mut self) -> bool {
-        if self.pass || self.picking || self.screenshot.active() {
+    fn pen_mode_event(&mut self, event: &SDL_Event, drawing: bool, pencil_gesture: bool) -> bool {
+        if !drawing || self.pass || self.hidden {
+            self.pen_double.clear();
             return false;
         }
-        let next = match self.tool {
-            Tool::Pen => Tool::Eraser,
-            Tool::Eraser => Tool::Pen,
-            _ => Tool::Pen,
+        if !pencil_gesture
+            && !pen_button_event(event).is_some_and(|button| {
+                button.down
+                    && self
+                        .pen_double
+                        .pressed(button.which.0, button.button, button.timestamp)
+            })
+        {
+            return false;
+        }
+        let next = if self.tool == Tool::Pen {
+            Tool::Eraser
+        } else {
+            Tool::Pen
         };
         self.use_tool(next);
         self.panel = None;
@@ -757,6 +768,7 @@ impl App {
         }
     }
     fn finish_all_contacts(&mut self) {
+        self.pen_double.clear();
         self.for_each_page(|app| {
             app.stop();
             app.reset_contacts();
@@ -1843,6 +1855,7 @@ fn run_inner(options: Options) -> Result<(), String> {
     let mut text_focus = text::ToolbarTextFocus::default();
     let mut text_pick = None;
     let mut performance = std::env::var_os("OVERINK_PROFILE").map(|_| PerformanceMonitor::new());
+    let trace_pen = std::env::var_os("OVERINK_PEN_TRACE").is_some();
     let mut event = SDL_Event::default();
     let mut event_ready = false;
     while running {
@@ -1859,6 +1872,8 @@ fn run_inner(options: Options) -> Result<(), String> {
             let mut controller_bounds_changed = false;
             let mut toolbar_color_changed = false;
             let mut mode_changed = false;
+            #[cfg(target_os = "macos")]
+            let mut focus_for_pencil = false;
             #[cfg(target_os = "windows")]
             let mut overlay_order_lost = false;
             // Keep the rest of this event batch modal even if Escape ends the screenshot.
@@ -2101,6 +2116,40 @@ fn run_inner(options: Options) -> Result<(), String> {
                 {
                     continue;
                 }
+                let drawing = !app.picking
+                    && !was_picking
+                    && !toolbar_hidden
+                    && !app.suspended
+                    && !file_dialog.pending();
+                #[cfg(target_os = "macos")]
+                let pencil_gesture = pencil_mode
+                    .as_ref()
+                    .is_some_and(|monitor| monitor.matches(ty));
+                #[cfg(not(target_os = "macos"))]
+                let pencil_gesture = false;
+                if pencil_gesture
+                    || matches!(ty, SDL_EVENT_PEN_BUTTON_DOWN | SDL_EVENT_PEN_BUTTON_UP)
+                {
+                    let switched = app.pen_mode_event(&event, drawing, pencil_gesture);
+                    if trace_pen {
+                        if let Some(button) = pen_button_event(&event) {
+                            eprintln!(
+                                "OverInk: pen={} button={} down={} window={} ns={} drawing={} switched={switched}",
+                                button.which.0,
+                                button.button,
+                                button.down,
+                                button.windowID.0,
+                                button.timestamp,
+                                drawing && !app.pass && !app.hidden
+                            );
+                        } else {
+                            eprintln!("OverInk: AppKit ChangeMode switched={switched}");
+                        }
+                    }
+                    mode_changed |= switched;
+                    toolbar_dirty |= switched;
+                    continue;
+                }
                 let addressed = id.and_then(|id| canvases.iter().position(|c| c.window.id == id));
                 // A release may carry a different window ID or no window at all.
                 let target = if matches!(ty, SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_CANCELED) {
@@ -2120,27 +2169,6 @@ fn run_inner(options: Options) -> Result<(), String> {
                 } else {
                     addressed
                 };
-                let drawing = !app.picking
-                    && !was_picking
-                    && !toolbar_hidden
-                    && !app.suspended
-                    && !file_dialog.pending();
-                if drawing
-                    && ty == SDL_EVENT_PEN_BUTTON_DOWN
-                    && !app.pass
-                    && pen_button_event(&event).is_some_and(|button| {
-                        app.pen_double
-                            .pressed(button.which.0, button.button, button.timestamp)
-                    })
-                    && app.switch_pen_eraser()
-                {
-                    mode_changed = true;
-                    toolbar_dirty = true;
-                    for canvas in &mut canvases {
-                        canvas.invalidate(DirtyReason::Content);
-                    }
-                    continue;
-                }
                 if !file_dialog.pending() && ty != SDL_EVENT_MOUSE_MOTION {
                     gui.event(&event, toolbar.id, toolbar.size());
                 }
@@ -2150,7 +2178,10 @@ fn run_inner(options: Options) -> Result<(), String> {
                 {
                     gui.sync_text_input(&toolbar, false);
                 }
-                if ty == SDL_EVENT_WINDOW_FOCUS_LOST {
+                if ty == SDL_EVENT_WINDOW_FOCUS_LOST
+                    && !toolbar.input_focused()
+                    && !canvases.iter().any(|canvas| canvas.window.input_focused())
+                {
                     app.pen_double.clear();
                 }
                 if let Some(pen @ PenEvent::Proximity(left)) =
@@ -2195,6 +2226,10 @@ fn run_inner(options: Options) -> Result<(), String> {
                     let canvas = &mut canvases[index];
                     if activates {
                         canvas.keep_toolbar_above(&toolbar);
+                        #[cfg(target_os = "macos")]
+                        {
+                            focus_for_pencil |= ty == SDL_EVENT_PEN_DOWN;
+                        }
                     }
                     let before = app.history_buttons();
                     let selection_before = app.input.text.selected;
@@ -2288,6 +2323,10 @@ fn run_inner(options: Options) -> Result<(), String> {
                         canvas.keep_toolbar_above(&toolbar);
                     }
                     mode_changed |= command.mode;
+                    #[cfg(target_os = "macos")]
+                    {
+                        focus_for_pencil |= command.mode;
+                    }
                     if command.quit {
                         running = false;
                         break;
@@ -2314,33 +2353,6 @@ fn run_inner(options: Options) -> Result<(), String> {
             }
             if toolbar_color_changed {
                 toolbar_color.refresh(&toolbar, toolbar_render.extended);
-            }
-            #[cfg(target_os = "macos")]
-            if let Some(monitor) = &pencil_mode {
-                let taps = monitor.take();
-                // AppKit callbacks do not mutate App inside the Cocoa pump.
-                // Apply gestures only after SDL's event batch, outside modal
-                // pickers and native dialogs.
-                if taps > 0
-                    && !file_dialog.pending()
-                    && !picker.active()
-                    && !toolbar_hidden
-                    && !app.suspended
-                    && !app.picking
-                    && !app.screenshot.active()
-                {
-                    for _ in 0..taps.min(16) {
-                        if app.switch_pen_eraser() {
-                            mode_changed = true;
-                            toolbar_dirty = true;
-                        }
-                    }
-                    if mode_changed {
-                        for canvas in &mut canvases {
-                            canvas.invalidate(DirtyReason::Content);
-                        }
-                    }
-                }
             }
             if app.screenshot.active()
                 && app.screenshot.recover_mouse_drag(mouse_released())
@@ -2803,6 +2815,10 @@ fn run_inner(options: Options) -> Result<(), String> {
                 return Ok(());
             }
             mode_changed |= cmd.mode;
+            #[cfg(target_os = "macos")]
+            {
+                focus_for_pencil |= cmd.mode;
+            }
             if cmd.screenshot_folder && !file_dialog.pending() {
                 app.finish_all_contacts();
                 tooltips.clear();
@@ -3169,6 +3185,18 @@ fn run_inner(options: Options) -> Result<(), String> {
                         app.status = canvas::failure(error);
                         unsafe_layer = true;
                         break;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if index == active
+                        && focus_for_pencil
+                        && !options.smoke
+                        && !app.pass
+                        && !app.input.text.editing()
+                        && !picker.active()
+                        && !app.screenshot.active()
+                        && let Some(monitor) = &pencil_mode
+                    {
+                        monitor.focus(&canvas.window);
                     }
                 }
                 ink_texture_bytes += canvas.ink_texture_bytes();

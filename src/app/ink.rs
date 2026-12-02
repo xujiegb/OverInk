@@ -1746,6 +1746,9 @@ fn submit_ribbon(
     indices: &[u32],
     queued: &mut usize,
 ) -> Result<(), String> {
+    if indices.is_empty() {
+        return Ok(());
+    }
     if texture.is_none()
         && frame.renderer.name == "software"
         && (region.is_some() || frame.scale == [1.; 2])
@@ -1778,9 +1781,6 @@ fn submit_banded(
     queued: &mut usize,
     limit: i64,
 ) -> Result<(), String> {
-    if indices.is_empty() {
-        return Ok(());
-    }
     let surface = SDL_Rect {
         x: 0,
         y: 0,

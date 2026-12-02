@@ -19,8 +19,9 @@ impl PenDoubleTap {
         if previous.is_some_and(|(old_pen, old_button, old_timestamp)| {
             pen == old_pen
                 && button == old_button
-                && timestamp >= old_timestamp
-                && timestamp - old_timestamp <= DOUBLE_CLICK_NS
+                && timestamp
+                    .checked_sub(old_timestamp)
+                    .is_some_and(|elapsed| elapsed <= DOUBLE_CLICK_NS)
         }) {
             return true;
         }

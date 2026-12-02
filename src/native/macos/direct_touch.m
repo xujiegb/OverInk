@@ -68,40 +68,25 @@ bool overink_macos_set_passthrough(uint32_t window_id, bool pass, bool refresh_m
     return true;
 }
 
-// AppKit owns the event and the monitor token. Only counts cross to Rust.
+// Translate AppKit's completed double-tap into one queued SDL event.
 static id OverInkPencilMonitor;
-static uint32_t OverInkPencilPending;
 
-bool overink_macos_install_pencil(void) {
-    if (![NSThread isMainThread] || OverInkPencilMonitor != nil) {
+bool overink_macos_install_pencil(uint32_t event_type, bool wake(uint32_t)) {
+    if (![NSThread isMainThread] || !event_type || OverInkPencilMonitor != nil) {
         return false;
     }
-    // NSEventMaskChangeMode, also when building against an older SDK.
-    const NSEventMask changeMode = 1ULL << 38;
-    OverInkPencilMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:changeMode
+    OverInkPencilMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskChangeMode
         handler:^NSEvent *(NSEvent *event) {
-            if (OverInkPencilPending < UINT32_MAX) {
-                OverInkPencilPending++;
-            }
+            wake(event_type);
             return event;
         }];
     return OverInkPencilMonitor != nil;
-}
-
-uint32_t overink_macos_take_pencil(void) {
-    if (![NSThread isMainThread]) {
-        return 0;
-    }
-    uint32_t pending = OverInkPencilPending;
-    OverInkPencilPending = 0;
-    return pending;
 }
 
 void overink_macos_uninstall_pencil(void) {
     if ([NSThread isMainThread] && OverInkPencilMonitor != nil) {
         [NSEvent removeMonitor:OverInkPencilMonitor];
         OverInkPencilMonitor = nil;
-        OverInkPencilPending = 0;
     }
 }
 
@@ -273,6 +258,34 @@ bool overink_macos_raise_overlay(uint32_t window_id, bool keyboard) {
         }
     }
     return true;
+}
+
+void overink_macos_focus_pencil(uint32_t window_id) {
+    if (![NSThread isMainThread]) {
+        return;
+    }
+    __auto_type panel = OverInkCocoaWindow(SDL_GetWindowFromID(window_id));
+    if (![panel isKindOfClass:OverInkOverlayPanel.class] || !panel.isVisible
+        || panel.ignoresMouseEvents) {
+        return;
+    }
+    if (!NSApp.isActive) {
+        // AppKit sends Sidecar ChangeMode to the frontmost process.
+        NSApplicationPresentationOptions presentation = NSApp.currentSystemPresentationOptions;
+        NSApplicationPresentationOptions hidden = NSApplicationPresentationHideDock
+            | NSApplicationPresentationHideMenuBar;
+        if ((presentation & NSApplicationPresentationFullScreen) || (presentation & hidden) == hidden) {
+            return;
+        }
+        if (@available(macOS 14.0, *)) {
+            [NSApp activate];
+        } else {
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+    }
+    if (!panel.isKeyWindow) {
+        [panel makeKeyWindow];
+    }
 }
 
 void overink_macos_order_toolbar(uint32_t canvas_id, uint32_t toolbar_id) {
