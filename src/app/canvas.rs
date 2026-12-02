@@ -54,6 +54,7 @@ pub(super) enum DirtyReason {
 // immediate-mode and are composited on top. The GUI owns its glyph atlas.
 // Full-screen text targets waste tens of MiB for a few labels. Keep only
 // the text's clipped pixel bounds, capped to 8 MiB per visible canvas.
+const LARGE_SOFTWARE_SURFACE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_STATIC_TEXT_TEXTURE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STATIC_TEXT_REGIONS: usize = 16;
 const STATIC_TEXT_ATLAS_IDLE: Duration = Duration::from_secs(15);
@@ -242,6 +243,7 @@ pub(super) struct Canvas {
     pub text_repaint_at: Option<Instant>,
     keyboard_work_area: KeyboardWorkArea,
     pub render: Renderer,
+    force_sdr: bool,
     native: Passthrough,
     // Must drop before the SDL window; AppKit owns this view-attached monitor.
     #[cfg(target_os = "macos")]
@@ -261,6 +263,11 @@ pub(super) struct Canvas {
     extended_unavailable: bool,
 }
 
+fn large_surface(window: &Window) -> bool {
+    super::ink::layer_bytes(window.pixel_size(), SDL_PIXELFORMAT_RGBA32)
+        >= LARGE_SOFTWARE_SURFACE_BYTES
+}
+
 impl Canvas {
     pub fn new(
         window: Window,
@@ -273,13 +280,12 @@ impl Canvas {
         {
             return Err(format!("Positioning the drawing canvas failed ({error})"));
         }
-        let render =
-            Renderer::new(&window, options.sdr || cfg!(target_os = "macos")).map_err(|error| {
-                format!(
-                    "Creating the canvas renderer on {} failed ({error})",
-                    driver()
-                )
-            })?;
+        let force_sdr = options.sdr || cfg!(target_os = "macos");
+        let render = if large_surface(&window) {
+            Renderer::default()
+        } else {
+            Renderer::new(&window, force_sdr)?
+        };
         let native = Passthrough::new(&window);
         #[cfg(target_os = "macos")]
         let direct_touch = if options.smoke {
@@ -306,6 +312,7 @@ impl Canvas {
             text_repaint_at: None,
             keyboard_work_area: KeyboardWorkArea::default(),
             render,
+            force_sdr,
             native,
             #[cfg(target_os = "macos")]
             _direct_touch: direct_touch,
@@ -390,7 +397,29 @@ impl Canvas {
         Ok(())
     }
 
+    pub fn can_hide_empty_canvas(&self, app: &App) -> bool {
+        !app.multi
+            && !app.picking
+            && !app.screenshot.active()
+            && app.history.active.is_none()
+            && app.history.strokes().is_empty()
+            && app.history.text_boxes().is_empty()
+            && app.input.laser.is_empty()
+            && !app.input.text.editing()
+            && !app.has_contacts()
+            && (self.render.name.is_empty() || self.render.name == "software")
+            && large_surface(&self.window)
+    }
+
     pub fn show(&mut self, toolbar: &Window, visible: bool) -> Result<(), String> {
+        if visible && !self.render.is_allocated() {
+            self.render = if self.render.name == "software" {
+                Renderer::software(&self.window)?
+            } else {
+                Renderer::new(&self.window, self.force_sdr)?
+            };
+            self.color.refresh(&self.window, self.render.extended);
+        }
         if self.visible != visible {
             native::show_canvas(&self.window, toolbar, visible).map_err(|error| {
                 format!(
@@ -422,6 +451,16 @@ impl Canvas {
                 self.window.set_always_on_top(true);
                 self.keep_toolbar_above(toolbar);
             }
+        }
+        if !visible
+            && self.render.name == "software"
+            && self.render.is_allocated()
+            && large_surface(&self.window)
+        {
+            // SDL's software renderer owns its window framebuffer. Drop
+            // renderer-backed textures first, then reclaim the framebuffer.
+            self.renderer_reset();
+            self.render.destroy_native();
         }
         Ok(())
     }

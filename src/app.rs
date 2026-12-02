@@ -1817,7 +1817,9 @@ fn run_inner(options: Options) -> Result<(), String> {
     let mut toolbar_color = ColorManager::default();
     with_autorelease_pool(|| toolbar_color.refresh(&toolbar, toolbar_render.extended));
     for canvas in &mut canvases {
-        with_autorelease_pool(|| canvas.show(&toolbar, options.smoke || !app.suspended))?;
+        let visible =
+            options.smoke || !app.suspended && !(app.pass && canvas.can_hide_empty_canvas(&app));
+        with_autorelease_pool(|| canvas.show(&toolbar, visible))?;
     }
     with_autorelease_pool(|| toolbar.show(true))
         .map_err(|error| format!("Showing the toolbar on {video} failed ({error})"))?;
@@ -3107,6 +3109,7 @@ fn run_inner(options: Options) -> Result<(), String> {
                                 && canvas.output.is_some_and(|id| connected.contains(&id)))
                             && (app.multi || index == active)
                             && (!picker.choosing() || index == active)
+                            && (options.smoke || !mouse || !canvas.can_hide_empty_canvas(&app))
                 };
                 let raise_for_screenshot =
                     visible && screenshot && (cmd.screenshot || !canvas.visible);
