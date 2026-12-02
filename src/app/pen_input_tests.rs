@@ -5,6 +5,32 @@ const OTHER_WINDOW: SDL_WindowID = SDL_WindowID(2);
 const PEN: SDL_PenID = SDL_PenID(73);
 const SIZE: [f32; 2] = [1000., 700.];
 
+#[test]
+fn pen_mode_gestures_switch_tools_and_respect_drawing_mode() {
+    let mut app = super::touch_tests::app();
+    let button = |window, down, timestamp| {
+        event_packet!(pbutton: SDL_PenButtonEvent;
+            r#type: if down { SDL_EVENT_PEN_BUTTON_DOWN } else { SDL_EVENT_PEN_BUTTON_UP },
+            windowID: window, which: PEN, button: 1, down, timestamp)
+    };
+    app.use_tool(Tool::Marker);
+    assert!(!app.pen_mode_event(&button(CANVAS, true, 100), true, false));
+    assert!(!app.pen_mode_event(&button(CANVAS, false, 200), true, false));
+    assert!(app.pen_mode_event(&button(OTHER_WINDOW, true, 300), true, false));
+    assert_eq!(app.tool, Tool::Pen);
+    assert!(app.pen_mode_event(&SDL_Event::default(), true, true));
+    assert_eq!(app.tool, Tool::Eraser);
+
+    assert!(!app.pen_mode_event(&button(CANVAS, true, 400), true, false));
+    assert!(!app.pen_mode_event(&button(CANVAS, true, 500), false, false));
+    assert!(!app.pen_mode_event(&button(CANVAS, true, 600), true, false));
+    assert!(!app.pen_mode_event(&SDL_Event::default(), false, true));
+    assert_eq!(app.tool, Tool::Eraser);
+    app.use_mouse();
+    assert!(!app.pen_mode_event(&SDL_Event::default(), true, true));
+    assert!(app.pass);
+}
+
 fn contact(app: &mut App, window: SDL_WindowID, down: bool, x: f32) {
     app.event(
         &event_packet!(ptouch: SDL_PenTouchEvent;

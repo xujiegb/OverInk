@@ -1557,6 +1557,14 @@ impl StrokePainter {
             });
         // Restrict iteration without moving the original mask grid.
         let software = renderer.name == "software";
+        let visible = if software && let [point] = samples {
+            let bounds = Bounds::between(*point, *point).padded(stroke.radius(*point) + frame.aa);
+            pixel_rect(bounds, frame.pixels, frame.scale)
+                .and_then(|pixels| pixel_intersection(visible, pixels))
+                .unwrap_or(visible)
+        } else {
+            visible
+        };
         let first_x = left + (visible.x - left) / tile_width * tile_width;
         let first_y = top + (visible.y - top) / tile_height * tile_height;
         renderer.with_pixel_scale_and_clip(scale, clip, || {
@@ -1746,6 +1754,9 @@ fn submit_ribbon(
     indices: &[u32],
     queued: &mut usize,
 ) -> Result<(), String> {
+    if indices.is_empty() {
+        return Ok(());
+    }
     if texture.is_none()
         && frame.renderer.name == "software"
         && (region.is_some() || frame.scale == [1.; 2])
@@ -1778,9 +1789,6 @@ fn submit_banded(
     queued: &mut usize,
     limit: i64,
 ) -> Result<(), String> {
-    if indices.is_empty() {
-        return Ok(());
-    }
     let surface = SDL_Rect {
         x: 0,
         y: 0,
@@ -3571,6 +3579,19 @@ mod tests {
         canvas.history(&mut ink, &mut app)?;
         assert_eq!(canvas.pixel(64, 124)?, small);
         assert_eq!(canvas.pixel(124, 124)?, [0; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn software_marker_dot_draws_at_the_canvas_edge() -> TestResult {
+        let canvas = TestCanvas::new([96, 96])?;
+        let mut app = app();
+        let mut ink = Ink::default();
+        commit(&mut app, Tool::Marker, [255, 200, 0], &[[1.5, 48.25]]);
+        canvas.history(&mut ink, &mut app)?;
+        assert!(canvas.pixel(0, 48)?[3] > 0);
+        assert!(canvas.pixel(2, 48)?[3] > 0);
+        assert_eq!(canvas.pixel(20, 48)?, [0; 4]);
         Ok(())
     }
 
