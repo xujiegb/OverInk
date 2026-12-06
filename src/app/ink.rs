@@ -29,6 +29,7 @@ const GEOMETRY_BATCH: usize = 24_576;
 // triangle's clipped bounding rectangle, even for a very thin diagonal.
 const SOFTWARE_TRIANGLE_PIXELS: i64 = 512 * 1024;
 const SOFTWARE_TRIANGLE_BAND_ROWS: i32 = 64;
+const SOFTWARE_THIN_TRIANGLE_BAND_ROWS: i32 = 8;
 // Bound all retained ink and composition targets across displays, regardless
 // of pixel format. Dense HDR pages can replay directly without a second FP16 surface.
 pub(super) const MAX_INK_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
@@ -1900,8 +1901,19 @@ fn submit_banded(
         submit(&indices[first..offset])?;
         // SDL truncates vertices; intersect integer edges and pad for rounding.
         let points = [a, b, c].map(|p| [f64::from(p.x as i32), f64::from(p.y as i32)]);
-        let max_rows = (limit / i64::from(right - left))
-            .clamp(1, i64::from(SOFTWARE_TRIANGLE_BAND_ROWS)) as i32;
+        let [[ax, ay], [bx, by], [cx, cy]] = points;
+        let twice_area = ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)).abs();
+        let width = ax.max(bx).max(cx) - ax.min(bx).min(cx);
+        let height = ay.max(by).max(cy) - ay.min(by).min(cy);
+        // Extra SDL submissions pay off for shallow triangles spanning
+        // thousands of pixels, where each wide strip still contains mostly air.
+        let band_rows =
+            if right - left > 1024 && width >= height * 4. && twice_area * 8. < width * height {
+                SOFTWARE_THIN_TRIANGLE_BAND_ROWS
+            } else {
+                SOFTWARE_TRIANGLE_BAND_ROWS
+            };
+        let max_rows = (limit / i64::from(right - left)).clamp(1, i64::from(band_rows)) as i32;
         let rows = ((bottom - top) / 4).clamp(1, max_rows);
         let result = (|| {
             for y in (top..bottom).step_by(rows as usize) {
@@ -2522,7 +2534,8 @@ mod tests {
 
     #[test]
     fn large_software_triangles_match_unbanded_pixels_and_restore_clip() -> TestResult {
-        let canvas = TestCanvas::new([320, 200])?;
+        let pixels = [1600, 200];
+        let canvas = TestCanvas::new(pixels)?;
         let stroke = Stroke {
             width: 18.,
             points: [
@@ -2532,8 +2545,10 @@ mod tests {
                 [303.5, 10.25],
                 [15.25, 10.25],
                 [15.25, 185.75],
+                [319.75, 131.25],
+                [-4.5, 98.5],
             ]
-            .map(|[x, y]| Point::new(x, y, 1., [0.; 2]))
+            .map(|[x, y]| Point::new(x * 5., y, 1., [0.; 2]))
             .to_vec(),
             ..Stroke::default()
         };
@@ -2551,7 +2566,7 @@ mod tests {
         let clip = SDL_Rect {
             x: 17,
             y: 13,
-            w: 285,
+            w: 1565,
             h: 164,
         };
         for clip in [None, Some(clip)] {
@@ -2564,7 +2579,7 @@ mod tests {
             canvas.renderer.clear(ORDINARY_BACKGROUND)?;
             submit_banded(
                 &canvas.renderer,
-                ([320, 200], clip),
+                (pixels, clip),
                 &vertices,
                 &mesh.indices,
                 &mut 0,
@@ -2576,7 +2591,7 @@ mod tests {
                 &SDL_FRect {
                     x: 0.,
                     y: 0.,
-                    w: 320.,
+                    w: pixels[0] as f32,
                     h: 200.,
                 },
                 [1.; 4],

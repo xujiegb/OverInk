@@ -16,7 +16,7 @@ base64 = "0.23"
 epaint = { version = "=0.38.0", features = ["color_fonts"] }
 harfrust = "=0.16.1"
 sdl3 = { version = "=0.23.0", default-features = false }
-sdl3-sys = { version = "=0.7.3", default-features = false, features = ["build-from-source-static", "no-default-subsystems", "sdl-video", "sdl-render", "sdl-dialog"] }
+sdl3-sys = { version = "=0.7.4", default-features = false, features = ["build-from-source-static", "no-default-subsystems", "sdl-video", "sdl-render", "sdl-dialog"] }
 skrifa = "=0.50.0"
 unicode-segmentation = "1"
 serde = { version = "1", features = ["derive", "rc"] }

@@ -104,15 +104,21 @@ pub fn brand(ctx: &egui::Context) -> egui::TextureHandle {
     )
 }
 
-pub fn button(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Response {
+pub fn button(ui: &mut Ui, icon: Icon, label: &'static str, selected: bool) -> Response {
     button_sized(ui, icon, label, selected, vec2(38., 30.))
 }
 
-pub fn rail_button(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Response {
+pub fn rail_button(ui: &mut Ui, icon: Icon, label: &'static str, selected: bool) -> Response {
     button_sized(ui, icon, label, selected, RAIL_BUTTON_SIZE)
 }
 
-fn button_sized(ui: &mut Ui, icon: Icon, label: &str, selected: bool, size: Vec2) -> Response {
+fn button_sized(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &'static str,
+    selected: bool,
+    size: Vec2,
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
@@ -138,8 +144,8 @@ fn button_sized(ui: &mut Ui, icon: Icon, label: &str, selected: bool, size: Vec2
     hint(response, label)
 }
 
-pub fn swatch(ui: &mut Ui, size: Vec2, rgb: [u8; 3], label: &str, selected: bool) -> Response {
-    hint(swatch_button(ui, size, rgb, label, selected), label)
+pub fn swatch(ui: &mut Ui, size: Vec2, rgb: [u8; 3], label: String, selected: bool) -> Response {
+    hint(swatch_button(ui, size, rgb, &label, selected), label)
 }
 
 // Canvas-embedded text menus use egui's own tooltip. The native toolbar

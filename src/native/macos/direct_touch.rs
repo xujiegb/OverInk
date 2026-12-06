@@ -7,9 +7,9 @@ use std::{marker::PhantomData, rc::Rc};
 
 unsafe extern "C" {
     pub(crate) safe fn overink_macos_create_overlay(
+        props: u32,
         width: i32,
         height: i32,
-        flags: u64,
         grip_width: f32,
         grip_height: f32,
     ) -> u32;
@@ -127,7 +127,7 @@ mod tests {
     fn off_main_thread_rejects_overlay_calls() -> Result<(), String> {
         let result = std::thread::spawn(|| {
             (
-                overink_macos_create_overlay(100, 60, 0, 0., 0.),
+                overink_macos_create_overlay(u32::MAX, 100, 60, 0., 0.),
                 overink_macos_raise_overlay(u32::MAX, false),
                 overink_macos_destroy_overlay(u32::MAX),
                 overink_macos_set_passthrough(u32::MAX, true, true),
