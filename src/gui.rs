@@ -601,13 +601,14 @@ impl Gui {
         for (id, deltas) in output.textures_delta.set.drain() {
             for delta in deltas {
                 let egui::ImageData::Color(image) = delta.image;
-                let [w, h] = image.size;
+                let [w, h] = image.resolution();
+                let pixels = image.pixels();
                 self.pixels.clear();
                 self.pixels
-                    .try_reserve_exact(image.pixels.len().saturating_mul(4))
+                    .try_reserve_exact(pixels.len().saturating_mul(4))
                     .map_err(|error| error.to_string())?;
                 self.pixels
-                    .extend(image.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()));
+                    .extend(pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()));
                 if id == TextureId::default() {
                     color.map_atlas_rgba8(&mut self.pixels);
                 }

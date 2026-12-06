@@ -1417,7 +1417,7 @@ impl StrokePainter {
         };
         let skip = visibility
             .filter(|_| stroke.tool != Tool::Arrow)
-            .map(|region| segment_skip(region.bounds, samples, input.blocks, margin, None));
+            .map(|region| segment_skip(region.bounds, samples, input.blocks, margin));
         let (origin, scale) =
             region.map_or(([0; 2], [1.; 2]), |region| (region.origin, frame.scale));
         if let Some(cache) = &mut live {
@@ -1588,13 +1588,12 @@ impl StrokePainter {
                         y: draw.y - y,
                         ..draw
                     };
-                    let painted = software.then(|| MarkerCoverage::new(y, frame.scale));
+                    let mut painted = software.then(|| MarkerCoverage::new(local));
                     let skip = segment_skip(
                         InkClip::new(covered, [x, y], frame.scale).bounds,
                         samples,
                         input.blocks,
                         margin,
-                        painted.as_ref(),
                     );
                     let mut ranges =
                         geometry::mesh_ranges(samples.len(), MESH_SEGMENTS, Some(skip)).peekable();
@@ -1629,6 +1628,9 @@ impl StrokePainter {
                                 [x, y],
                                 false,
                             );
+                            if let Some(painted) = &mut painted {
+                                painted.include(&self.vertices, &self.mesh.indices);
+                            }
                             #[cfg(test)]
                             {
                                 self.submitted_indices += self.mesh.indices.len();
@@ -1645,28 +1647,16 @@ impl StrokePainter {
                     })?;
                     self.queued = 0;
                     renderer.with_color_scale(white, || {
-                        let blend = |draw: SDL_Rect| {
-                            let src = float_rect(SDL_Rect {
-                                x: draw.x - x,
-                                y: draw.y - y,
-                                ..draw
-                            });
+                        let blend = |source: SDL_Rect| {
+                            let src = float_rect(source);
                             let dst = SDL_FRect {
-                                x: (draw.x - origin[0]) as f32,
-                                y: (draw.y - origin[1]) as f32,
+                                x: (x - origin[0] + source.x) as f32,
+                                y: (y - origin[1] + source.y) as f32,
                                 ..src
                             };
                             mask.draw(renderer, Some(&src), Some(&dst))
                         };
-                        if let Some(painted) = painted
-                            && let Some(bounds) = painted.bounds.get()
-                            && let Some(area) = pixel_rect(bounds, frame.pixels, frame.scale)
-                            && let Some(draw) = pixel_intersection(draw, area)
-                        {
-                            painted.blend_rows(draw, blend)
-                        } else {
-                            blend(draw)
-                        }
+                        painted.map_or_else(|| blend(local), |painted| painted.blend(blend))
                     })?;
                 }
             }
@@ -1675,93 +1665,85 @@ impl StrokePainter {
     }
 }
 
-// Track occupied rows of the existing software mask. Transparent gaps between
-// disjoint pieces of a stroke need no SDL modulation or destination read.
+// Bound the tinted blit in each band of the existing software mask.
+const MARKER_BAND_ROWS: i32 = 32;
+
 struct MarkerCoverage {
-    bounds: std::cell::Cell<Option<Bounds>>,
-    rows: [std::cell::Cell<u32>; MARKER_TILE as usize / u32::BITS as usize],
-    origin: i32,
-    scale: [f32; 2],
+    clip: SDL_Rect,
+    bands: [Option<SDL_Rect>; (MARKER_TILE / MARKER_BAND_ROWS) as usize],
 }
 
 impl MarkerCoverage {
-    fn new(origin: i32, scale: [f32; 2]) -> Self {
+    fn new(clip: SDL_Rect) -> Self {
         Self {
-            bounds: Default::default(),
-            rows: [const { std::cell::Cell::new(0) }; MARKER_TILE as usize / u32::BITS as usize],
-            origin,
-            scale,
+            clip,
+            bands: [None; (MARKER_TILE / MARKER_BAND_ROWS) as usize],
         }
     }
 
-    fn include(&self, mut bounds: Bounds, clip: Bounds, [a, b]: [Point; 2], margin: f32) {
-        // A join vertex lies at most margin from its sample. Clip the
-        // segment's centerline to the cell widened by that distance before
-        // estimating occupied rows, with extra room for pixel truncation.
-        if a.x != b.x && a.y != b.y {
-            let [a, b] = if a.x < b.x { [a, b] } else { [b, a] };
-            let margin = f64::from(margin);
-            let fringe_x = 2. / f64::from(self.scale[0]);
-            let [left, right] = [
-                f64::from(clip.min[0]) - margin - fringe_x,
-                f64::from(clip.max[0]) + margin + fringe_x,
-            ];
-            if f64::from(a.x) < left || f64::from(b.x) > right {
-                let y = |x: f64| {
-                    let t =
-                        ((x - f64::from(a.x)) / (f64::from(b.x) - f64::from(a.x))).clamp(0., 1.);
-                    f64::from(a.y) + t * (f64::from(b.y) - f64::from(a.y))
+    fn include(&mut self, vertices: &[SDL_Vertex], indices: &[u32]) {
+        let SDL_Rect { x, y, w, h } = self.clip;
+        for triangle in indices.as_chunks::<3>().0 {
+            // The software renderer truncates vertices before rasterization.
+            let points = triangle.map(|index| {
+                let point = vertices[index as usize].position;
+                [point.x as i32, point.y as i32]
+            });
+            let [[ax, ay], [bx, by], [cx, cy]] = points;
+            let top = ay.min(by).min(cy).clamp(y, y + h);
+            let bottom = ay.max(by).max(cy).clamp(y, y + h);
+            let left = ax.min(bx).min(cx).saturating_sub(1).clamp(x, x + w);
+            let right = ax.max(bx).max(cx).saturating_add(1).clamp(x, x + w);
+            if top >= bottom || left >= right {
+                continue;
+            }
+            let first = top / MARKER_BAND_ROWS;
+            let last = (bottom - 1) / MARKER_BAND_ROWS;
+            // Short triangles already have a tight horizontal extent.
+            let edges = (last - first >= 2 && right - left > 2 * MARKER_BAND_ROWS)
+                .then(|| points.map(|point| point.map(f64::from)));
+            for band in first..=last {
+                let top = top.max(band * MARKER_BAND_ROWS);
+                let bottom = bottom.min((band + 1) * MARKER_BAND_ROWS);
+                let Some((left, width)) = edges.map_or(Some((left, right - left)), |points| {
+                    triangle_strip(points, top, bottom, left, right)
+                }) else {
+                    continue;
                 };
-                let [y0, y1] = [y(left), y(right)];
-                let fringe = 2. / f64::from(self.scale[1]);
-                bounds.min[1] = bounds.min[1].max((y0.min(y1) - margin - fringe) as f32);
-                bounds.max[1] = bounds.max[1].min((y0.max(y1) + margin + fringe) as f32);
+                let span = &mut self.bands[band as usize];
+                let (left, right, top, bottom) =
+                    span.map_or((left, left + width, top, bottom), |rect| {
+                        (
+                            left.min(rect.x),
+                            (left + width).max(rect.x + rect.w),
+                            top.min(rect.y),
+                            bottom.max(rect.y + rect.h),
+                        )
+                    });
+                *span = Some(SDL_Rect {
+                    x: left,
+                    y: top,
+                    w: right - left,
+                    h: bottom - top,
+                });
             }
-        }
-        self.bounds.set(Some(
-            self.bounds
-                .get()
-                .map_or(bounds, |current| current.union(bounds)),
-        ));
-        let bits = u32::BITS;
-        let first = ((bounds.min[1] * self.scale[1]).floor() as i32)
-            .saturating_sub(self.origin)
-            .clamp(0, MARKER_TILE) as u32;
-        let last = ((bounds.max[1] * self.scale[1]).ceil() as i32)
-            .saturating_sub(self.origin)
-            .clamp(0, MARKER_TILE) as u32;
-        for row in first / bits..last.div_ceil(bits) {
-            let start = row * bits;
-            let lo = first.saturating_sub(start);
-            let hi = (last - start).min(bits);
-            let mask = (u32::MAX << lo) & (u32::MAX >> (bits - hi));
-            let word = &self.rows[row as usize];
-            word.set(word.get() | mask);
         }
     }
 
-    fn blend_rows(
-        &self,
-        area: SDL_Rect,
-        mut blend: impl FnMut(SDL_Rect) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let mut start = None;
-        let end = area.y + area.h;
-        for y in area.y..=end {
-            let row = (y - self.origin) as u32;
-            if y < end
-                && self.rows[(row / u32::BITS) as usize].get() & (1 << (row % u32::BITS)) != 0
+    fn blend(&self, mut blit: impl FnMut(SDL_Rect) -> Result<(), String>) -> Result<(), String> {
+        let mut pending: Option<SDL_Rect> = None;
+        for rect in self.bands.iter().copied().flatten() {
+            if let Some(previous) = &mut pending
+                && previous.x == rect.x
+                && previous.w == rect.w
+                && previous.y + previous.h == rect.y
             {
-                start.get_or_insert(y);
-            } else if let Some(top) = start.take() {
-                blend(SDL_Rect {
-                    y: top,
-                    h: y - top,
-                    ..area
-                })?;
+                previous.h += rect.h;
+            } else if let Some(previous) = pending.replace(rect) {
+                blit(previous)?;
             }
         }
-        Ok(())
+        pending.map_or(Ok(()), blit)
     }
 }
 
@@ -1770,7 +1752,6 @@ fn segment_skip<'a>(
     samples: &'a [Point],
     blocks: &'a [StrokeBounds],
     margin: f32,
-    painted: Option<&'a MarkerCoverage>,
 ) -> impl Fn(usize) -> usize + 'a {
     move |segment| {
         if segment.is_multiple_of(STROKE_BLOCK_SEGMENTS)
@@ -1782,11 +1763,7 @@ fn segment_skip<'a>(
         }
         let [a, b] = [samples[segment], samples[segment + 1]];
         let segment = Bounds::between(a, b).padded(margin);
-        let visible = bounds.intersects(segment);
-        if let Some(painted) = painted.filter(|_| visible) {
-            painted.include(segment, bounds, [a, b], margin);
-        }
-        usize::from(!visible)
+        usize::from(!bounds.intersects(segment))
     }
 }
 
@@ -2646,6 +2623,39 @@ mod tests {
             &mut 0,
         )?;
         assert_eq!(canvas.pixels()?, expected);
+
+        // Modulated strips must produce the same output as blitting the full
+        // mask, including antialiasing at strip boundaries and clipped joins.
+        let renderer = &canvas.renderer;
+        let mask = Texture::new(
+            renderer,
+            canvas.pixels,
+            SDL_TEXTUREACCESS_TARGET,
+            SDL_BLENDMODE_BLEND,
+        )?;
+        renderer.with_target(&mask, || {
+            renderer.clear([1., 1., 1., 0.])?;
+            renderer.geometry(GeometryTexture::Solid, &vertices, &mesh.indices)
+        })?;
+        mask.set_modulation([0.3, 0.6, 0.9], stroke.opacity)?;
+        let clip = SDL_Rect {
+            x: 0,
+            y: 0,
+            w: canvas.pixels[0],
+            h: canvas.pixels[1],
+        };
+        let mut coverage = MarkerCoverage::new(clip);
+        coverage.include(&vertices, &mesh.indices);
+        let background = [0.7, 0.8, 0.2, 1.];
+        renderer.clear(background)?;
+        mask.draw(renderer, None, None)?;
+        let full = canvas.pixels()?;
+        renderer.clear(background)?;
+        coverage.blend(|rect| {
+            let rect = float_rect(rect);
+            mask.draw(renderer, Some(&rect), Some(&rect))
+        })?;
+        assert_eq!(canvas.pixels()?, full);
         Ok(())
     }
 
@@ -3679,31 +3689,26 @@ mod tests {
     }
 
     #[test]
-    fn marker_blit_joins_occupied_rows_and_skips_gaps() -> TestResult {
-        let coverage = MarkerCoverage::new(64, [1.; 2]);
-        let clip = Bounds {
-            min: [100., 64.],
-            max: [200., 1088.],
+    fn diagonal_marker_blits_only_occupied_bands() -> TestResult {
+        let clip = SDL_Rect {
+            x: 0,
+            y: 0,
+            w: 1024,
+            h: 1024,
         };
-        for y in [94., 98., 211.] {
-            let a = Point::new(110., y, 1., [0.; 2]);
-            let b = Point::new(180., y, 1., [0.; 2]);
-            coverage.include(Bounds::between(a, b).padded(3.), clip, [a, b], 3.);
-        }
-        let mut spans = Vec::new();
-        coverage.blend_rows(
-            SDL_Rect {
-                x: 100,
-                y: 64,
-                w: 100,
-                h: 1024,
-            },
-            |rect| {
-                spans.push((rect.y, rect.h));
-                Ok(())
-            },
-        )?;
-        assert_eq!(spans, [(91, 10), (208, 6)]);
+        let mut coverage = MarkerCoverage::new(clip);
+        let vertices = [(0., 0.), (1024., 1024.), (1016., 1024.)].map(|(x, y)| SDL_Vertex {
+            position: SDL_FPoint { x, y },
+            ..Default::default()
+        });
+        coverage.include(&vertices, &[0, 1, 2]);
+        let mut area = 0;
+        coverage.blend(|rect| {
+            assert!(rect.w <= MARKER_BAND_ROWS + 10);
+            area += rect_area(rect);
+            Ok(())
+        })?;
+        assert!(area > 0 && area < rect_area(clip) / 16);
         Ok(())
     }
 

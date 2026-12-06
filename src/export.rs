@@ -118,7 +118,7 @@ fn svg_text(out: &mut String, doc: &Document, fonts: &TextFonts) -> Result<(), S
                         let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
                         for y in usize::from(uv.min[1])..usize::from(uv.max[1]) {
                             for x in usize::from(uv.min[0])..usize::from(uv.max[0]) {
-                                let pixel = atlas.pixels[y * atlas.size[0] + x];
+                                let pixel = atlas.pixels()[y * atlas.resolution()[0] + x];
                                 rgba.extend(match tint {
                                     Some([red, green, blue]) => [red, green, blue, pixel.a()],
                                     None => pixel.to_srgba_unmultiplied(),

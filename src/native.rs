@@ -85,17 +85,15 @@ pub fn set_controller_region(
 #[deny(clippy::undocumented_unsafe_blocks)]
 impl Passthrough {
     pub fn set(&mut self, window: &Window, pass: bool) -> Result<(), String> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SetWindowPos, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        };
         #[cfg(target_pointer_width = "64")]
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW};
         #[cfg(target_pointer_width = "32")]
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW};
-        use windows::Win32::{
-            Foundation::{ERROR_SUCCESS, GetLastError, SetLastError},
-            UI::WindowsAndMessaging::{
-                GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                SWP_NOZORDER, SetWindowPos, WS_EX_LAYERED, WS_EX_TRANSPARENT,
-            },
-        };
+        use winsafe::{GetLastError, SetLastError, co::ERROR};
 
         if self.applied == Some((window.id, pass)) {
             return Ok(());
@@ -109,12 +107,12 @@ impl Passthrough {
         // windows bindings preserve the system ABI. Clearing last-error
         // distinguishes a valid zero style from an API failure.
         unsafe {
-            SetLastError(ERROR_SUCCESS);
+            SetLastError(ERROR::SUCCESS);
             #[cfg(target_pointer_width = "64")]
             let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             #[cfg(target_pointer_width = "32")]
             let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as isize;
-            if style == 0 && GetLastError() != ERROR_SUCCESS {
+            if style == 0 && GetLastError() != ERROR::SUCCESS {
                 return Err(std::io::Error::last_os_error().to_string());
             }
             let (desired, layered_for_passthrough) = passthrough_style(
@@ -125,12 +123,12 @@ impl Passthrough {
                 WS_EX_LAYERED.0 as isize,
             );
             if desired != style {
-                SetLastError(ERROR_SUCCESS);
+                SetLastError(ERROR::SUCCESS);
                 #[cfg(target_pointer_width = "64")]
                 let prev = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
                 #[cfg(target_pointer_width = "32")]
                 let prev = SetWindowLongW(hwnd, GWL_EXSTYLE, desired as i32) as isize;
-                if prev == 0 && GetLastError() != ERROR_SUCCESS {
+                if prev == 0 && GetLastError() != ERROR::SUCCESS {
                     return Err(std::io::Error::last_os_error().to_string());
                 }
             }
