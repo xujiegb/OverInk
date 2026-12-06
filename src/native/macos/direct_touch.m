@@ -8,9 +8,6 @@
 #include <math.h>
 
 typedef struct SDL_Window SDL_Window;
-extern uint32_t SDL_CreateProperties(void);
-extern void SDL_DestroyProperties(uint32_t);
-extern bool SDL_SetNumberProperty(uint32_t, const char *, int64_t);
 extern bool SDL_SetPointerProperty(uint32_t, const char *, void *);
 extern SDL_Window *SDL_CreateWindowWithProperties(uint32_t);
 extern uint32_t SDL_GetWindowID(SDL_Window *);
@@ -177,9 +174,9 @@ void overink_macos_overlay_crosshair(bool crosshair) {
 }
 @end
 
-uint32_t overink_macos_create_overlay(int32_t width, int32_t height, uint64_t flags,
+uint32_t overink_macos_create_overlay(uint32_t props, int32_t width, int32_t height,
                                     float grip_width, float grip_height) {
-    if (![NSThread isMainThread] || width <= 0 || height <= 0) {
+    if (![NSThread isMainThread] || props == 0 || width <= 0 || height <= 0) {
         return 0;
     }
     NSRect rect = NSMakeRect(0, 0, width, height);
@@ -217,16 +214,9 @@ uint32_t overink_macos_create_overlay(int32_t width, int32_t height, uint64_t fl
     OverInkOverlayView *view = [[OverInkOverlayView alloc] initWithFrame:rect];
     panel.contentView = view;
 
-    uint32_t props = SDL_CreateProperties();
     SDL_Window *window = NULL;
-    if (props != 0) {
-        if (SDL_SetPointerProperty(props, "SDL.window.create.cocoa.window", (__bridge void *)panel)
-            && SDL_SetNumberProperty(props, "SDL.window.create.width", width)
-            && SDL_SetNumberProperty(props, "SDL.window.create.height", height)
-            && SDL_SetNumberProperty(props, "SDL.window.create.flags", (int64_t)flags)) {
-            window = SDL_CreateWindowWithProperties(props);
-        }
-        SDL_DestroyProperties(props);
+    if (SDL_SetPointerProperty(props, "SDL.window.create.cocoa.window", (__bridge void *)panel)) {
+        window = SDL_CreateWindowWithProperties(props);
     }
     if (window == NULL) {
         [panel close];

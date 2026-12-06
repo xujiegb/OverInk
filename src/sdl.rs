@@ -10,8 +10,6 @@ pub use sdl3_sys::{
     mouse::*, pen::*, pixels::*, properties::*, rect::*, render::*, stdinc::*, surface::*,
     touch::*, video::*,
 };
-#[cfg(any(target_os = "macos", test))]
-use std::ffi::CString;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
 use std::marker::PhantomData;
 use std::{
@@ -460,10 +458,6 @@ fn without_nuls(value: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn cstring(v: &str) -> CString {
-    CString::new(without_nuls(v).as_bytes()).unwrap_or_default()
-}
 /// Read only the known Win32 HMONITOR SDL display property. This returns an
 /// opaque handle value, not a dereferenceable pointer, and does not expose
 /// the SDL properties table to asynchronous capture workers.
@@ -1243,7 +1237,7 @@ enum WindowCommand<'a> {
 /// references only until native creation completes.
 enum WindowCreation<'a> {
     #[cfg(target_os = "macos")]
-    CocoaOverlay(&'a CStr, i32, i32, WindowStyle),
+    CocoaOverlay(&'a str, i32, i32, WindowStyle),
     Tooltip(&'a Window, [i32; 4]),
 }
 
@@ -1486,31 +1480,49 @@ impl Window {
             let raw = match &kind {
                 #[cfg(target_os = "macos")]
                 WindowCreation::CocoaOverlay(title, w, h, style) => {
-                    let flags = main_window_flags(*style);
+                    use sdl3::properties::Setter;
+
                     sdl3::clear_error();
+                    let props = OwnedProperties::new()?;
+                    props
+                        .owner
+                        .set("SDL.window.create.title", without_nuls(title).as_ref())
+                        .map_err(|error| error.to_string())?;
+                    for (name, value) in [
+                        ("SDL.window.create.width", i64::from(*w)),
+                        ("SDL.window.create.height", i64::from(*h)),
+                        (
+                            "SDL.window.create.flags",
+                            main_window_flags(*style).0 as i64,
+                        ),
+                    ] {
+                        props
+                            .owner
+                            .set(name, value)
+                            .map_err(|error| error.to_string())?;
+                    }
                     let [grip_width, grip_height] = if *style == WindowStyle::Toolbar {
                         [crate::toolbar::WIDTH, crate::toolbar::GRIP_HEIGHT]
                     } else {
                         [0.; 2]
                     };
                     let id = crate::native::macos::overink_macos_create_overlay(
+                        props.id().0,
                         *w,
                         *h,
-                        flags.0,
                         grip_width,
                         grip_height,
                     );
                     if id == 0 {
                         return Err(format!(
                             "Creating the nonactivating {} panel failed ({})",
-                            title.to_string_lossy(),
+                            title,
                             error()
                         ));
                     }
                     let id = SDL_WindowID(id);
                     let native = SDL_GetWindowFromID(id);
                     let raw = NonNull::new(native).ok_or_else(error)?;
-                    SDL_SetWindowTitle(native, title.as_ptr());
                     return Ok(Self {
                         raw,
                         id,
@@ -1558,7 +1570,7 @@ impl Window {
         };
         #[cfg(target_os = "macos")]
         if overlay && driver() == "cocoa" {
-            return Self::construct(WindowCreation::CocoaOverlay(&cstring(title), w, h, style));
+            return Self::construct(WindowCreation::CocoaOverlay(title, w, h, style));
         }
         let owner = Self::build_owned(runtime, title, [w, h], style)?;
         let window = Self::from_owner(owner)?;
@@ -1615,7 +1627,7 @@ impl Window {
         #[cfg(target_os = "macos")]
         if driver() == "cocoa" {
             return Self::construct(WindowCreation::CocoaOverlay(
-                c"OverInk",
+                TITLE,
                 width,
                 height,
                 WindowStyle::Toolbar,
@@ -3280,10 +3292,10 @@ mod tests {
     }
 
     #[test]
-    fn cstring_keeps_valid_strings_and_strips_embedded_nuls() {
-        assert_eq!(cstring("OverInk").as_c_str(), c"OverInk");
-        assert_eq!(cstring("Over\0Ink\0").as_c_str(), c"OverInk");
-        assert_eq!(cstring("\0").as_c_str(), c"");
+    fn window_and_clipboard_text_strip_embedded_nuls() {
+        assert_eq!(without_nuls("OverInk"), "OverInk");
+        assert_eq!(without_nuls("Over\0Ink\0"), "OverInk");
+        assert_eq!(without_nuls("\0"), "");
     }
 
     #[test]

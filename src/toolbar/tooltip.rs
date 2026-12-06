@@ -2,6 +2,7 @@
 
 use crate::{gui::Gui, icc::ColorManager, sdl::*};
 use egui::{Color32, FontId, Id, Response, Theme, Tooltip, Vec2, pos2, vec2};
+use std::borrow::Cow;
 
 const WRAP_WIDTH: f32 = 280.;
 const PAD_X: f32 = 8.;
@@ -9,7 +10,7 @@ const PAD_Y: f32 = 5.;
 
 #[derive(Clone, Default, PartialEq)]
 struct Hint {
-    text: String,
+    text: Cow<'static, str>,
     left: f32,
     right: f32,
     center_y: f32,
@@ -32,17 +33,18 @@ pub fn hovered_rect(ctx: &egui::Context) -> Option<egui::Rect> {
     ctx.data(|data| data.get_temp::<Option<egui::Rect>>(hover_id()).flatten())
 }
 
-pub fn hint(response: Response, text: &str) -> Response {
+pub fn hint(response: Response, text: impl Into<Cow<'static, str>>) -> Response {
     if response.hovered() {
         response
             .ctx
             .data_mut(|data| data.insert_temp(hover_id(), Some(response.rect)));
     }
     if response.contains_pointer() && Tooltip::should_show_tooltip(&response, false) {
+        let text = text.into();
         let size = response.ctx.fonts_mut(|fonts| {
             fonts
                 .layout(
-                    text.to_owned(),
+                    text.as_ref().to_owned(),
                     FontId::proportional(13.),
                     Color32::WHITE,
                     WRAP_WIDTH,
@@ -53,7 +55,7 @@ pub fn hint(response: Response, text: &str) -> Response {
             data.insert_temp(
                 hint_id(),
                 Hint {
-                    text: text.to_owned(),
+                    text,
                     left: response.rect.left(),
                     right: response.rect.right(),
                     center_y: response.rect.center().y,
@@ -219,7 +221,7 @@ impl Popup {
         let frame = self.gui.ctx.run_ui(input, |ui| {
             let painter = ui.painter();
             let galley = painter.layout(
-                self.content.hint.text.clone(),
+                self.content.hint.text.as_ref().to_owned(),
                 FontId::proportional(13.),
                 ui.visuals().text_color(),
                 WRAP_WIDTH,

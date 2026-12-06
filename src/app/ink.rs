@@ -29,6 +29,7 @@ const GEOMETRY_BATCH: usize = 24_576;
 // triangle's clipped bounding rectangle, even for a very thin diagonal.
 const SOFTWARE_TRIANGLE_PIXELS: i64 = 512 * 1024;
 const SOFTWARE_TRIANGLE_BAND_ROWS: i32 = 64;
+const SOFTWARE_THIN_TRIANGLE_BAND_ROWS: i32 = 8;
 // Bound all retained ink and composition targets across displays, regardless
 // of pixel format. Dense HDR pages can replay directly without a second FP16 surface.
 pub(super) const MAX_INK_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
@@ -1900,8 +1901,17 @@ fn submit_banded(
         submit(&indices[first..offset])?;
         // SDL truncates vertices; intersect integer edges and pad for rounding.
         let points = [a, b, c].map(|p| [f64::from(p.x as i32), f64::from(p.y as i32)]);
-        let max_rows = (limit / i64::from(right - left))
-            .clamp(1, i64::from(SOFTWARE_TRIANGLE_BAND_ROWS)) as i32;
+        let [[ax, ay], [bx, by], [cx, cy]] = points;
+        let twice_area = ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)).abs();
+        let bounds_area =
+            (ax.max(bx).max(cx) - ax.min(bx).min(cx)) * (ay.max(by).max(cy) - ay.min(by).min(cy));
+        // Long, narrow triangles leave most of a broad SDL clip empty.
+        let band_rows = if twice_area * 8. < bounds_area {
+            SOFTWARE_THIN_TRIANGLE_BAND_ROWS
+        } else {
+            SOFTWARE_TRIANGLE_BAND_ROWS
+        };
+        let max_rows = (limit / i64::from(right - left)).clamp(1, i64::from(band_rows)) as i32;
         let rows = ((bottom - top) / 4).clamp(1, max_rows);
         let result = (|| {
             for y in (top..bottom).step_by(rows as usize) {
@@ -2532,6 +2542,8 @@ mod tests {
                 [303.5, 10.25],
                 [15.25, 10.25],
                 [15.25, 185.75],
+                [319.75, 131.25],
+                [-4.5, 98.5],
             ]
             .map(|[x, y]| Point::new(x, y, 1., [0.; 2]))
             .to_vec(),

@@ -269,7 +269,7 @@ impl App {
                                     ui,
                                     vec2(18., 18.),
                                     *rgb,
-                                    &color.css(),
+                                    color.css(),
                                     self.color.srgb8() == *rgb,
                                 )
                                 .clicked()
@@ -288,7 +288,7 @@ impl App {
                         ui,
                         vec2(40., 22.),
                         self.color.srgb8(),
-                        &label,
+                        label,
                         self.panel == Some(Panel::Colors),
                     )
                     .clicked()
@@ -319,7 +319,7 @@ impl App {
         }
     }
 
-    fn panel_button(&mut self, ui: &mut Ui, icon: Icon, panel: Panel, label: &str) {
+    fn panel_button(&mut self, ui: &mut Ui, icon: Icon, panel: Panel, label: &'static str) {
         if toolbar::rail_button(ui, icon, label, self.panel == Some(panel)).clicked() {
             self.toggle_panel(panel);
         }
