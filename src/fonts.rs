@@ -580,11 +580,10 @@ fn layout_section(
     size: f32,
     color: Color32,
 ) -> LayoutSection {
-    LayoutSection {
-        leading_space: 0.,
-        byte_range: ByteIndex(byte_range.start)..ByteIndex(byte_range.end),
-        format: TextFormat::simple(FontId::new(size, FontFamily::Name(family)), color),
-    }
+    LayoutSection::new(
+        ByteIndex(byte_range.start)..ByteIndex(byte_range.end),
+        TextFormat::simple(FontId::new(size, FontFamily::Name(family)), color),
+    )
 }
 
 fn is_custom_id(id: &str) -> bool {

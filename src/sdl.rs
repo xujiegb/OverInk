@@ -44,13 +44,18 @@ thread_local! {
 static WAYLAND_SCALE_TO_DISPLAY_FORCED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(target_os = "windows")]
+type NativeWindowValue = windows::Win32::Foundation::HWND;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+type NativeWindowValue = NonNull<c_void>;
+
 /// A borrowed native backend handle whose lifetime is tied to the SDL
 /// Window that owns the underlying system object. This also inherits the
 /// Window's thread-safety restrictions rather than returning a free-floating
 /// NonNull pointer to safe callers.
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
 pub struct NativeWindowHandle<'a> {
-    raw: NonNull<c_void>,
+    raw: NativeWindowValue,
     _window: PhantomData<&'a Window>,
 }
 
@@ -63,7 +68,7 @@ impl NativeWindowHandle<'_> {
 
     #[cfg(target_os = "windows")]
     pub fn as_hwnd(&self) -> windows::Win32::Foundation::HWND {
-        windows::Win32::Foundation::HWND(self.raw.as_ptr())
+        self.raw
     }
 }
 
@@ -126,7 +131,7 @@ enum SdlNativeResult {
     Success(bool),
     Text(Option<String>),
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
-    NativePointer(Option<NonNull<c_void>>),
+    NativePointer(Option<NativeWindowValue>),
     Number(i64),
     Float(f32),
     #[cfg(target_os = "windows")]
@@ -157,7 +162,12 @@ impl SdlNativeResult {
     result_value!(text, Text, Option<String>, None);
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
-    result_value!(native_pointer, NativePointer, Option<NonNull<c_void>>, None);
+    result_value!(
+        native_pointer,
+        NativePointer,
+        Option<NativeWindowValue>,
+        None
+    );
 
     result_value!(number, Number, i64, 0);
 
@@ -339,11 +349,17 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                             WaylandDisplay => SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
                         };
-                        SdlNativeResult::NativePointer(NonNull::new(SDL_GetPointerProperty(
+                        let handle = SDL_GetPointerProperty(
                             SDL_GetWindowProperties(native),
                             key,
                             ptr::null_mut(),
-                        )))
+                        );
+                        #[cfg(target_os = "windows")]
+                        let handle =
+                            (!handle.is_null()).then_some(windows::Win32::Foundation::HWND(handle));
+                        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                        let handle = NonNull::new(handle);
+                        SdlNativeResult::NativePointer(handle)
                     }
                     WindowMetric::DisplayId => {
                         SdlNativeResult::Number(SDL_GetDisplayForWindow(native).0 as i64)
@@ -446,11 +462,7 @@ fn without_nuls(value: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(any(target_os = "macos", test))]
 fn cstring(v: &str) -> CString {
-    CString::new(v).unwrap_or_else(|error| {
-        let mut bytes = error.into_vec();
-        bytes.retain(|&byte| byte != 0);
-        CString::new(bytes).unwrap_or_default()
-    })
+    CString::new(without_nuls(v).as_bytes()).unwrap_or_default()
 }
 /// Read only the known Win32 HMONITOR SDL display property. This returns an
 /// opaque handle value, not a dereferenceable pointer, and does not expose
@@ -849,10 +861,7 @@ pub fn display_info() -> Result<Vec<crate::display::Display>, String> {
             .copied()
             .enumerate()
             .map(|(i, id)| {
-                let mut bounds = SDL_Rect::default();
-                if !SDL_GetDisplayBounds(id, &mut bounds) {
-                    return Err(error());
-                }
+                let bounds = query_display_bounds(id.0, DisplayBoundsKind::Full)?;
                 let name = SDL_GetDisplayName(id);
                 let refresh = SDL_GetCurrentDisplayMode(id).as_ref().map_or(0., |mode| {
                     if mode.refresh_rate_numerator > 0 && mode.refresh_rate_denominator > 0 {
@@ -869,7 +878,7 @@ pub fn display_info() -> Result<Vec<crate::display::Display>, String> {
                     } else {
                         Arc::from(CStr::from_ptr(name).to_string_lossy().as_ref())
                     },
-                    bounds: [bounds.x, bounds.y, bounds.w, bounds.h],
+                    bounds,
                     refresh,
                     scale: SDL_GetDisplayContentScale(id),
                 })
