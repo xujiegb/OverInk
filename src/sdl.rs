@@ -106,7 +106,6 @@ enum SdlNativeAction<'a> {
     #[cfg(target_os = "windows")]
     WindowsMonitor(u32),
     IndirectTouch(SDL_TouchID),
-    CaptureMouse(bool),
     MouseButtonsReleased,
     PollEvent(&'a mut SDL_Event),
     WaitEvent(&'a mut SDL_Event, i32),
@@ -406,10 +405,6 @@ fn sdl_native(action: SdlNativeAction<'_>) -> SdlNativeResult {
                 SDL_GetTouchDeviceType(device),
                 SDL_TOUCH_DEVICE_INDIRECT_ABSOLUTE | SDL_TOUCH_DEVICE_INDIRECT_RELATIVE
             )),
-            SdlNativeAction::CaptureMouse(enabled) => {
-                SdlNativeResult::Success(SDL_CaptureMouse(enabled))
-            }
-
             SdlNativeAction::MouseButtonsReleased => {
                 let (mut x, mut y) = (0.0, 0.0);
                 #[cfg(target_os = "macos")]
@@ -1054,11 +1049,13 @@ pub fn key_event(event: &SDL_Event) -> Option<SDL_KeyboardEvent> {
     tagged_event!(event, key, SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP)
 }
 
-pub fn capture_mouse(enable: bool) -> bool {
-    if !is_main_thread() {
-        return false;
+pub fn capture_mouse(enable: bool) {
+    if is_main_thread()
+        && SDL_VIDEO_READY.load(std::sync::atomic::Ordering::Acquire)
+        && let Ok(context) = sdl3::init()
+    {
+        context.mouse().capture(enable);
     }
-    sdl_native(SdlNativeAction::CaptureMouse(enable)).succeeded()
 }
 
 /// An SDL-owned cursor. SDL restores the default when dropping the active cursor.
@@ -2382,11 +2379,18 @@ impl GuiTexture {
         if w <= 0 || h <= 0 {
             return Err("egui texture dimensions must be positive".into());
         }
+        // SDL 3.4.22 blends premultiplied textured triangles in software,
+        // so the UI can upload egui's native pixel format directly.
+        let blend = if renderer.name == "software" {
+            SDL_BLENDMODE_BLEND_PREMULTIPLIED
+        } else {
+            SDL_BLENDMODE_BLEND
+        };
         let raw = OwnedTexture::create(
             renderer,
             TextureSource::Standard(SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC),
             [w, h],
-            SDL_BLENDMODE_BLEND,
+            blend,
             SDL_SCALEMODE_LINEAR,
         )?;
         Ok(Self {
@@ -2626,27 +2630,31 @@ impl Renderer {
                             SDL_CreateTexture(native, format, access, width, height)
                         }
                         TextureSource::LinearSnapshot => {
+                            use sdl3::properties::{Setter, names};
+
                             let props = OwnedProperties::new()?;
                             for (key, value) in [
                                 (
-                                    SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                                    names::TEXTURE_CREATE_FORMAT_NUMBER,
                                     SDL_PIXELFORMAT_RGBA64_FLOAT.0 as i64,
                                 ),
                                 (
-                                    SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
+                                    names::TEXTURE_CREATE_COLORSPACE_NUMBER,
                                     SDL_COLORSPACE_SRGB_LINEAR.0 as i64,
                                 ),
-                                (SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, i64::from(width)),
-                                (SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, i64::from(height)),
+                                (names::TEXTURE_CREATE_WIDTH_NUMBER, i64::from(width)),
+                                (names::TEXTURE_CREATE_HEIGHT_NUMBER, i64::from(height)),
                             ] {
-                                check(SDL_SetNumberProperty(props.id(), key, value))?;
+                                props
+                                    .owner
+                                    .set(key.value, value)
+                                    .map_err(|error| error.to_string())?;
                             }
                             // The captured desktop is already mapped; do not tone-map again.
-                            check(SDL_SetFloatProperty(
-                                props.id(),
-                                SDL_PROP_TEXTURE_CREATE_HDR_HEADROOM_FLOAT,
-                                0.,
-                            ))?;
+                            props
+                                .owner
+                                .set(names::TEXTURE_CREATE_HDR_HEADROOM_FLOAT.value, 0.)
+                                .map_err(|error| error.to_string())?;
                             SDL_CreateTextureWithProperties(native, props.id())
                         }
                     };
@@ -2718,7 +2726,7 @@ impl Renderer {
         Self::create(window, true, Some("software"))
     }
     fn create(window: &Window, force_sdr: bool, driver: Option<&str>) -> Result<Self, String> {
-        use sdl3::properties::Setter;
+        use sdl3::properties::{Getter, Properties, Setter, names};
         let props = OwnedProperties::new()?;
         if let Some(driver) = driver {
             props
@@ -2745,9 +2753,8 @@ impl Renderer {
             let extended_output = cfg!(target_os = "macos")
                 || (cfg!(target_os = "windows") && (!window.transparent() || window.hdr_enabled()));
             if !force_sdr && extended_output {
-                SDL_SetNumberProperty(
-                    props.id(),
-                    SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER,
+                let _ = props.owner.set(
+                    names::RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER.value,
                     SDL_COLORSPACE_SRGB_LINEAR.0 as i64,
                 );
                 sdl3::clear_error();
@@ -2758,9 +2765,8 @@ impl Renderer {
                 }
             }
             if raw.is_none() {
-                SDL_SetNumberProperty(
-                    props.id(),
-                    SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER,
+                let _ = props.owner.set(
+                    names::RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER.value,
                     SDL_COLORSPACE_SRGB.0 as i64,
                 );
                 sdl3::clear_error();
@@ -2772,10 +2778,11 @@ impl Renderer {
             };
             drop(props);
             let native = raw.as_ptr();
-            let p = SDL_GetRendererProperties(native);
-            let extended = SDL_GetNumberProperty(p, SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER, 0)
-                == SDL_COLORSPACE_SRGB_LINEAR.0 as i64;
-            let name = sdl3::properties::Properties::const_from_ll(p)
+            let props = Properties::const_from_ll(SDL_GetRendererProperties(native));
+            let extended = props
+                .get(names::RENDERER_OUTPUT_COLORSPACE_NUMBER.value, 0_i64)
+                .is_ok_and(|space| space == SDL_COLORSPACE_SRGB_LINEAR.0 as i64);
+            let name = props
                 .get_string("SDL.renderer.name", "unknown")
                 .unwrap_or_else(|_| "unknown".into());
             #[cfg(target_os = "macos")]
@@ -2956,6 +2963,35 @@ impl Renderer {
 
     pub(super) fn set_viewport(&self, viewport: &SDL_Rect) -> Result<(), String> {
         self.run_command(RenderCommand::Viewport(viewport))
+    }
+
+    pub(super) fn with_offset_viewport(
+        &self,
+        [left, top, width, height]: [i32; 4],
+        draw: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if [left, top] == [0; 2] {
+            return draw();
+        }
+        let local = SDL_Rect {
+            x: 0,
+            y: 0,
+            w: width,
+            h: height,
+        };
+        let viewport = SDL_Rect {
+            x: -left,
+            y: -top,
+            w: width + left,
+            h: height + top,
+        };
+        restore_after(
+            || {
+                self.set_viewport(&viewport)?;
+                draw()
+            },
+            || self.set_viewport(&local),
+        )
     }
 
     /// Temporarily replace SDL's color scale and restore it after drawing.

@@ -598,6 +598,7 @@ impl Gui {
         } else {
             self.input_area = None;
         }
+        let premultiplied = r.name == "software";
         for (id, deltas) in output.textures_delta.set.drain() {
             for delta in deltas {
                 let egui::ImageData::Color(image) = delta.image;
@@ -607,10 +608,26 @@ impl Gui {
                 self.pixels
                     .try_reserve_exact(pixels.len().saturating_mul(4))
                     .map_err(|error| error.to_string())?;
-                self.pixels
-                    .extend(pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()));
-                if id == TextureId::default() {
+                let map_atlas = id == TextureId::default() && !color.is_identity();
+                if premultiplied && !map_atlas {
+                    self.pixels
+                        .extend(pixels.iter().flat_map(egui::Color32::to_array));
+                } else {
+                    self.pixels
+                        .extend(pixels.iter().flat_map(egui::Color32::to_srgba_unmultiplied));
+                }
+                if map_atlas {
                     color.map_atlas_rgba8(&mut self.pixels);
+                    if premultiplied {
+                        for pixel in self.pixels.as_chunks_mut::<4>().0 {
+                            let [red, green, blue, alpha] = *pixel;
+                            if (1..255).contains(&alpha) {
+                                *pixel =
+                                    egui::Color32::from_rgba_unmultiplied(red, green, blue, alpha)
+                                        .to_array();
+                            }
+                        }
+                    }
                 }
                 let texture = match self.textures.entry(id) {
                     Entry::Occupied(mut entry) => {
@@ -666,75 +683,102 @@ impl Gui {
         scale: [f32; 2],
     ) -> Result<(), String> {
         let units = self.units;
+        let premultiplied = r.name == "software";
+        let map_color = !color.is_identity();
+        let screen_pixels =
+            |point: egui::Pos2| [point.x * units * scale[0], point.y * units * scale[1]];
         let local_pixels = |point: egui::Pos2| {
-            [
-                point.x * units * scale[0] - left as f32,
-                point.y * units * scale[1] - top as f32,
-            ]
+            let [x, y] = screen_pixels(point);
+            [x - left as f32, y - top as f32]
         };
-        let mut last_color = None;
-        let mut last_clip = None;
-        for shape in shapes {
-            let egui::epaint::Primitive::Mesh(mesh) = shape.primitive else {
-                continue;
-            };
-            if mesh.indices.is_empty() || mesh.vertices.is_empty() {
-                continue;
-            }
-            let Some(texture) = self.textures.get(&mesh.texture_id) else {
-                continue;
-            };
-            let [x, y] = local_pixels(shape.clip_rect.min);
-            let [right, bottom] = local_pixels(shape.clip_rect.max);
-            let x = x.floor().clamp(0., width as f32) as i32;
-            let y = y.floor().clamp(0., height as f32) as i32;
-            let right = right.ceil().clamp(0., width as f32) as i32;
-            let bottom = bottom.ceil().clamp(0., height as f32) as i32;
-            if right <= x || bottom <= y {
-                continue;
-            }
-            // Use physical pixels for both the vertices and scissor so a
-            // fractional HiDPI scale does not shift the clip of a cropped label.
-            let clip = SDL_Rect {
-                x,
-                y,
-                w: right - x,
-                h: bottom - y,
-            };
-            if last_clip != Some(clip) {
-                r.try_set_clip_rect(Some(&clip))?;
-                last_clip = Some(clip);
-            }
-            self.vertices.clear();
-            self.vertices.extend(mesh.vertices.iter().map(|v| {
-                let vertex_color = match last_color {
-                    Some((previous, converted)) if previous == v.color => converted,
-                    _ => {
-                        let [red, green, blue, alpha] = v.color.to_srgba_unmultiplied();
-                        let [r, g, b] = color.map([red, green, blue].map(|v| f32::from(v) / 255.));
-                        let converted = SDL_FColor {
-                            r,
-                            g,
-                            b,
-                            a: f32::from(alpha) / 255.,
-                        };
-                        last_color = Some((v.color, converted));
-                        converted
-                    }
+        let [clip_left, clip_top] = if premultiplied { [left, top] } else { [0; 2] };
+        let draw = || {
+            let mut last_color = None;
+            let mut last_clip = None;
+            for shape in shapes {
+                let egui::epaint::Primitive::Mesh(mesh) = shape.primitive else {
+                    continue;
                 };
-                let [x, y] = local_pixels(v.pos);
-                SDL_Vertex {
-                    position: SDL_FPoint { x, y },
-                    color: vertex_color,
-                    tex_coord: SDL_FPoint {
-                        x: v.uv.x,
-                        y: v.uv.y,
-                    },
+                if mesh.indices.is_empty() || mesh.vertices.is_empty() {
+                    continue;
                 }
-            }));
-            r.geometry(GeometryTexture::Gui(texture), &self.vertices, &mesh.indices)?;
+                let Some(texture) = self.textures.get(&mesh.texture_id) else {
+                    continue;
+                };
+                let [x, y] = local_pixels(shape.clip_rect.min);
+                let [right, bottom] = local_pixels(shape.clip_rect.max);
+                let x = x.floor().clamp(0., width as f32) as i32;
+                let y = y.floor().clamp(0., height as f32) as i32;
+                let right = right.ceil().clamp(0., width as f32) as i32;
+                let bottom = bottom.ceil().clamp(0., height as f32) as i32;
+                if right <= x || bottom <= y {
+                    continue;
+                }
+                // Use physical pixels for both the vertices and scissor so a
+                // fractional HiDPI scale does not shift the clip of a cropped label.
+                let clip = SDL_Rect {
+                    x: x + clip_left,
+                    y: y + clip_top,
+                    w: right - x,
+                    h: bottom - y,
+                };
+                if last_clip != Some(clip) {
+                    r.try_set_clip_rect(Some(&clip))?;
+                    last_clip = Some(clip);
+                }
+                self.vertices.clear();
+                self.vertices.extend(mesh.vertices.iter().map(|v| {
+                    let vertex_color = match last_color {
+                        Some((previous, converted)) if previous == v.color => converted,
+                        _ => {
+                            let [red, green, blue, alpha] = if premultiplied && !map_color {
+                                v.color.to_array()
+                            } else {
+                                v.color.to_srgba_unmultiplied()
+                            };
+                            let [r, g, b] =
+                                color.map([red, green, blue].map(|v| f32::from(v) / 255.));
+                            let a = f32::from(alpha) / 255.;
+                            let factor = if premultiplied && map_color && alpha != 0 {
+                                a
+                            } else {
+                                1.
+                            };
+                            let converted = SDL_FColor {
+                                r: r * factor,
+                                g: g * factor,
+                                b: b * factor,
+                                a,
+                            };
+                            last_color = Some((v.color, converted));
+                            converted
+                        }
+                    };
+                    let [x, y] = if premultiplied {
+                        screen_pixels(v.pos)
+                    } else {
+                        local_pixels(v.pos)
+                    };
+                    SDL_Vertex {
+                        position: SDL_FPoint { x, y },
+                        color: vertex_color,
+                        tex_coord: SDL_FPoint {
+                            x: v.uv.x,
+                            y: v.uv.y,
+                        },
+                    }
+                }));
+                r.geometry(GeometryTexture::Gui(texture), &self.vertices, &mesh.indices)?;
+            }
+            Ok(())
+        };
+        if premultiplied {
+            // SDL truncates software vertices before the viewport is added.
+            // Keep screen coordinates until then, including outside the crop.
+            r.with_offset_viewport([left, top, width, height], draw)
+        } else {
+            draw()
         }
-        Ok(())
     }
 }
 
@@ -840,7 +884,8 @@ mod tests {
         let renderer = TestSurface::new([320, 180])?.software_renderer()?;
         let mut gui = Gui::new();
         let texture = GuiTexture::new(&renderer, 1, 1)?;
-        texture.update([1, 1], &[255; 4], None)?;
+        let premultiplied = [64, 32, 16, 128];
+        texture.update([1, 1], &premultiplied, None)?;
         gui.textures.insert(TextureId::default(), texture);
         let layout = || {
             let mut mesh = epaint::Mesh::default();
@@ -848,6 +893,7 @@ mod tests {
                 Rect::from_min_max(pos2(45., 25.), pos2(130., 80.)),
                 Color32::WHITE,
             );
+            mesh.indices.truncate(3);
             vec![epaint::ClippedPrimitive {
                 clip_rect: Rect::from_min_max(pos2(62.5, 31.3), pos2(97.4, 64.6)),
                 primitive: epaint::Primitive::Mesh(mesh),
@@ -858,7 +904,7 @@ mod tests {
         renderer.clear([0.; 4])?;
         gui.paint_meshes(&renderer, &color, layout(), [0, 0, 320, 180], scale)?;
         let full = renderer.pixels()?;
-        assert!(full.iter().any(|pixel| pixel[3] > 0));
+        assert!(full.contains(&premultiplied));
 
         let crop = [93, 46, 54, 51];
         let cropped = InkTexture::new(
@@ -875,7 +921,16 @@ mod tests {
         })?;
         let [x, y, w, h] = crop.map(|coordinate| coordinate as f32);
         cropped.draw(&renderer, None, Some(&SDL_FRect { x, y, w, h }))?;
-        assert_eq!(renderer.pixels()?, full);
+        assert!(
+            renderer.pixels()? == full,
+            "Cropped GUI pixels differed from the full pass"
+        );
+
+        // An older SDL software renderer overwrites the destination for this
+        // blend mode. The opaque green background must contribute to the result.
+        renderer.clear([0., 0.25, 0., 1.])?;
+        gui.paint_meshes(&renderer, &color, layout(), [0, 0, 320, 180], scale)?;
+        assert!(renderer.pixels()?.contains(&[64, 63, 16, 255]));
         Ok(())
     }
 

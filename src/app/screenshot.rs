@@ -155,11 +155,9 @@ impl SelectionEvent {
     }
 }
 
-fn capture_mouse(pointer: Pointer, captured: bool) -> bool {
+fn capture_mouse(pointer: Pointer, captured: bool) {
     if matches!(pointer, Pointer::Mouse(_)) {
-        crate::sdl::capture_mouse(captured)
-    } else {
-        true
+        crate::sdl::capture_mouse(captured);
     }
 }
 
@@ -581,7 +579,7 @@ impl Screenshot {
                 let start = clamp(point);
                 // SDL capture is not available on every backend. Still allow
                 // in-window dragging; losing focus cancels an unfinished drag.
-                let _ = capture_mouse(pointer, true);
+                capture_mouse(pointer, true);
                 *drag = Some(Drag {
                     pointer,
                     start,
