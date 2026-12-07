@@ -43,7 +43,7 @@ libloading = "0.9"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 async-channel = "2"
-futures-lite = "2"
+futures-lite = "2.7.0"
 x11rb = { version = "0.14.0", default-features = false, features = ["randr", "shape"] }
 zbus = { version = "=6.6.0", default-features = false, features = ["default-rt", "proxy", "service"] }
 

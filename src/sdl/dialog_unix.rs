@@ -149,7 +149,7 @@ async fn portal(
     // The canvas is hidden while the chooser owns input. Do not parent the
     // native dialog to the transparent fullscreen overlay.
     let arguments = ("", title, options);
-    let mut invoking = Box::pin(chooser.call::<_, _, OwnedObjectPath>(method, &arguments));
+    let mut invoking = std::pin::pin!(chooser.call::<_, _, OwnedObjectPath>(method, &arguments));
     let handle = future::or(async { Some(invoking.as_mut().await) }, async {
         let _ = cancelled.recv().await;
         None

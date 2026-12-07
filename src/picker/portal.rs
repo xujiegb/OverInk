@@ -383,7 +383,8 @@ async fn request(
     // delivered, then close the (pre-subscribed) request again to cover the
     // race where the backend exports the Request after the first Close.
     let arguments = ("", options);
-    let mut invoking = Box::pin(screenshot.call::<_, _, OwnedObjectPath>("Screenshot", &arguments));
+    let mut invoking =
+        std::pin::pin!(screenshot.call::<_, _, OwnedObjectPath>("Screenshot", &arguments));
     let handle = future::or(async { Some(invoking.as_mut().await) }, async {
         let _ = cancelled.recv().await;
         None
