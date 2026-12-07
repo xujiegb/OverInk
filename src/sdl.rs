@@ -831,25 +831,26 @@ pub fn push_macos_direct_touch(window_id: u32, finger_id: u64, phase: u32, x: f3
     sdl_native(SdlNativeAction::PushEvent(&mut event)).succeeded()
 }
 
-/// Copy display metadata before releasing SDL's native allocation.
+/// Copy metadata from the displays reported by the SDL video subsystem.
 pub fn display_info() -> Result<Vec<crate::display::Display>, String> {
-    // SAFETY: SDL returns a caller-owned display ID list. Validate the count,
-    // copy native metadata synchronously, and release the list through RAII.
+    if !is_main_thread() || !SDL_VIDEO_READY.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("SDL display query requires the active video thread".into());
+    }
+    let displays = sdl3::init()
+        .and_then(|context| context.video())
+        .and_then(|video| video.displays())
+        .map_err(|error| error.to_string())?;
+    if displays.len() > 256 {
+        return Err("SDL returned an invalid display count".into());
+    }
+    // SAFETY: SDL validates each display ID. The name and current mode are
+    // borrowed on the video thread and their data is copied before returning.
     unsafe {
-        let mut count = 0;
-        let list = NonNull::new(SDL_GetDisplays(&mut count))
-            .map(SdlAllocation)
-            .ok_or_else(error)?;
-        let count = bounded_sdl_count(count, 256)
-            .ok_or_else(|| "SDL returned an invalid display count".to_owned())?;
-        // Keep the owned SDL allocation alive while iterating a bounded
-        // borrowed slice; Rust performs subsequent indexing safely.
-        let displays = NonNull::slice_from_raw_parts(list.0, count).as_ref();
         displays
-            .iter()
-            .copied()
+            .into_iter()
             .enumerate()
-            .map(|(i, id)| {
+            .map(|(i, display)| {
+                let id = display.to_ll();
                 let bounds = query_display_bounds(id.0, DisplayBoundsKind::Full)?;
                 let name = SDL_GetDisplayName(id);
                 let refresh = SDL_GetCurrentDisplayMode(id).as_ref().map_or(0., |mode| {

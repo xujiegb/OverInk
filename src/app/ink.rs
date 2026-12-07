@@ -1894,6 +1894,13 @@ fn submit_banded(
         let right = (a.x.max(b.x).max(c.x) as i32).clamp(visible.x, visible.x + visible.w);
         let top = (a.y.min(b.y).min(c.y) as i32).clamp(visible.y, visible.y + visible.h);
         let bottom = (a.y.max(b.y).max(c.y) as i32).clamp(visible.y, visible.y + visible.h);
+        // These triangles have no software pixels inside the clip.
+        if left == right || top == bottom {
+            let offset = index * 3;
+            submit(&indices[first..offset])?;
+            first = offset + 3;
+            continue;
+        }
         if i64::from(right - left) * i64::from(bottom - top) <= limit {
             continue;
         }
@@ -2599,6 +2606,59 @@ mod tests {
             assert_eq!(canvas.pixel(0, 0)? == [255; 4], clip.is_none());
             assert_eq!(canvas.pixel(100, 100)?, [255; 4]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn software_bands_skip_triangles_outside_the_clip() -> TestResult {
+        let pixels = [256, 128];
+        let canvas = TestCanvas::new(pixels)?;
+        let vertices = [
+            [30., 15.],
+            [90., 30.],
+            [60., 95.],
+            [101., 15.],
+            [150., 30.],
+            [120., 95.],
+            [50., 50.],
+            [80., 60.],
+            [45., 80.],
+        ]
+        .map(|[x, y]| SDL_Vertex {
+            position: SDL_FPoint { x, y },
+            color: SDL_FColor {
+                r: 0.25,
+                g: 0.5,
+                b: 0.75,
+                a: 0.5,
+            },
+            tex_coord: SDL_FPoint { x: 0., y: 0. },
+        });
+        let clip = SDL_Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        let indices = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+        canvas.renderer.clear(ORDINARY_BACKGROUND)?;
+        canvas.renderer.try_set_clip_rect(Some(&clip))?;
+        canvas
+            .renderer
+            .geometry(GeometryTexture::Solid, &vertices, &indices)?;
+        let expected = canvas.pixels()?;
+        canvas.renderer.clear(ORDINARY_BACKGROUND)?;
+        let mut queued = 0;
+        submit_banded(
+            &canvas.renderer,
+            (pixels, Some(clip)),
+            &vertices,
+            &indices,
+            &mut queued,
+            6000,
+        )?;
+        assert_eq!(queued, 6);
+        assert!(canvas.pixels()? == expected);
         Ok(())
     }
 
