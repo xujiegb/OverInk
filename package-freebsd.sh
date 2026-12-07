@@ -278,6 +278,9 @@ prepare_rust() {
 }
 
 target_pkg() {
+    if [ "$PACKAGE_ARCH" = i386 ] && [ "$NATIVE" = no ]; then
+        set -- -o IGNORE_OSMAJOR=yes "$@"
+    fi
     pkg -o "ABI=$ABI" -o "OSVERSION=$TARGET_OSVERSION" \
         -o "PKG_DBDIR=$SDK/pkgdb" -o "PKG_CACHEDIR=$SDK/pkgcache" \
         -o "REPOS_DIR=${OVERINK_PKG_REPOS_DIR:-$SDK/repos}" "$@"
@@ -659,6 +662,20 @@ main() {
             unset CMAKE_TOOLCHAIN_FILE PKG_CONFIG_SYSROOT_DIR PKG_CONFIG_LIBDIR PKG_CONFIG_ALLOW_CROSS
             describe_target "$arch"
             prepare_target_sdk
+            if [ "$PACKAGE_ARCH" = i386 ] && [ "$NATIVE" = no ]; then
+                mkdir -p "$SDK/packages"
+                if ! target_pkg fetch -y -d -o "$SDK/packages" libX11 ||
+                    ! target_pkg rquery -U '%n %o %v' libX11; then
+                    [ -z "${OVERINK_PKG_REPOS_DIR:-}" ] || die "Unable to resolve i386 libX11 from configured repository"
+                    printf '[WARN] i386 libX11 unavailable from latest; trying quarterly.\n' >&2
+                    sed -i '' 's@/latest"@/quarterly"@' "$SDK/repos/OverInk.conf"
+                    target_pkg update -f || die "Cannot update quarterly repository for $ABI"
+                    target_pkg fetch -y -d -o "$SDK/packages" libX11 ||
+                        die "Unable to fetch i386 libX11"
+                    target_pkg rquery -U '%n %o %v' libX11 ||
+                        die "Unable to resolve i386 libX11 metadata"
+                fi
+            fi
             build_binary
             stage_assets
             write_metadata
