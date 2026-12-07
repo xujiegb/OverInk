@@ -425,10 +425,9 @@ with (root / "repos" / "anyvm.conf").open("w", encoding="ascii") as out:
 PY
                 ;;
             i386)
-                # Bypass SRV mirror selection while keeping official signatures.
                 cat > "$SDK/repos/OverInk.conf" <<EOF
 OverInk: {
-  url: "https://pkg.FreeBSD.org/$ABI/latest",
+  url: "https://mirrors.aliyun.com/freebsd-pkg/FreeBSD/14/i386/latest",
   mirror_type: "none",
   signature_type: "fingerprints",
   fingerprints: "/usr/share/keys/pkg",
@@ -450,16 +449,11 @@ EOF
         esac
     fi
     DEPENDENCY_SOURCE=repository
-    if [ "$PACKAGE_ARCH" = i386 ]; then
-        target_pkg update -f || die "Cannot update signed target repository for $ABI"
-        if ! target_pkg rquery -U '%n' libX11 >/dev/null; then
-            target_pkg -d4 update -f || die "Cannot update signed target repository for $ABI"
+    if target_pkg update -f; then
+        if [ "$PACKAGE_ARCH" = i386 ]; then
             target_pkg rquery -U '%n' libX11 >/dev/null ||
                 die "Cannot open verified target repository or resolve libX11 for $ABI"
         fi
-        return
-    fi
-    if target_pkg update -f; then
         return
     fi
     if [ "$PACKAGE_ARCH" != powerpc64le ] || [ -n "${OVERINK_PKG_REPOS_DIR:-}" ]; then
