@@ -1877,76 +1877,93 @@ fn submit_banded(
     let Some(visible) = clip.map_or(Some(surface), |clip| pixel_intersection(surface, clip)) else {
         return Ok(());
     };
-    let mut submit = |indices: &[u32]| {
+    if rect_area(visible) <= limit {
+        return submit_geometry(renderer, GeometryTexture::Solid, vertices, indices, queued);
+    }
+    let mut current_clip = clip;
+    let mut submit = |next_clip, indices: &[u32]| {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        if current_clip != next_clip {
+            current_clip = next_clip;
+            renderer.try_set_clip_rect(current_clip.as_ref())?;
+        }
         submit_geometry(renderer, GeometryTexture::Solid, vertices, indices, queued)
     };
-    if rect_area(visible) <= limit {
-        return submit(indices);
-    }
-    let mut first = 0;
-    for (index, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
-        let [a, b, c] = triangle.map(|index| &vertices[index as usize]);
-        // SDL only merges uniformly colored rectangle pairs.
-        let uniform = a.color.a == b.color.a && b.color.a == c.color.a;
-        let [a, b, c] = [a.position, b.position, c.position];
-        if uniform
-            && (a.x == b.x || b.x == c.x || c.x == a.x)
-            && (a.y == b.y || b.y == c.y || c.y == a.y)
-        {
-            continue;
-        }
-        let left = (a.x.min(b.x).min(c.x) as i32).clamp(visible.x, visible.x + visible.w);
-        let right = (a.x.max(b.x).max(c.x) as i32).clamp(visible.x, visible.x + visible.w);
-        let top = (a.y.min(b.y).min(c.y) as i32).clamp(visible.y, visible.y + visible.h);
-        let bottom = (a.y.max(b.y).max(c.y) as i32).clamp(visible.y, visible.y + visible.h);
-        // These triangles have no software pixels inside the clip.
-        if left == right || top == bottom {
+    let result = (|| {
+        let mut first = 0;
+        for (index, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
+            let [a, b, c] = triangle.map(|index| &vertices[index as usize]);
+            // SDL only merges uniformly colored rectangle pairs.
+            let uniform = a.color.a == b.color.a && b.color.a == c.color.a;
+            let [a, b, c] = [a.position, b.position, c.position];
+            if uniform
+                && (a.x == b.x || b.x == c.x || c.x == a.x)
+                && (a.y == b.y || b.y == c.y || c.y == a.y)
+            {
+                continue;
+            }
+            let left = (a.x.min(b.x).min(c.x) as i32).clamp(visible.x, visible.x + visible.w);
+            let right = (a.x.max(b.x).max(c.x) as i32).clamp(visible.x, visible.x + visible.w);
+            let top = (a.y.min(b.y).min(c.y) as i32).clamp(visible.y, visible.y + visible.h);
+            let bottom = (a.y.max(b.y).max(c.y) as i32).clamp(visible.y, visible.y + visible.h);
+            // These triangles have no software pixels inside the clip.
+            if left == right || top == bottom {
+                let offset = index * 3;
+                submit(clip, &indices[first..offset])?;
+                first = offset + 3;
+                continue;
+            }
+            if i64::from(right - left) * i64::from(bottom - top) <= limit {
+                continue;
+            }
             let offset = index * 3;
-            submit(&indices[first..offset])?;
-            first = offset + 3;
-            continue;
-        }
-        if i64::from(right - left) * i64::from(bottom - top) <= limit {
-            continue;
-        }
-        let offset = index * 3;
-        submit(&indices[first..offset])?;
-        // SDL truncates vertices; intersect integer edges and pad for rounding.
-        let points = [a, b, c].map(|p| [f64::from(p.x as i32), f64::from(p.y as i32)]);
-        let [[ax, ay], [bx, by], [cx, cy]] = points;
-        let twice_area = ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)).abs();
-        let width = ax.max(bx).max(cx) - ax.min(bx).min(cx);
-        let height = ay.max(by).max(cy) - ay.min(by).min(cy);
-        // Extra SDL submissions pay off for shallow triangles spanning
-        // thousands of pixels, where each wide strip still contains mostly air.
-        let band_rows =
-            if right - left > 1024 && width >= height * 4. && twice_area * 8. < width * height {
+            submit(clip, &indices[first..offset])?;
+            // SDL truncates vertices; intersect integer edges and pad for rounding.
+            let points = [a, b, c].map(|p| [f64::from(p.x as i32), f64::from(p.y as i32)]);
+            let [[ax, ay], [bx, by], [cx, cy]] = points;
+            let twice_area = ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)).abs();
+            let width = ax.max(bx).max(cx) - ax.min(bx).min(cx);
+            let height = ay.max(by).max(cy) - ay.min(by).min(cy);
+            // Extra SDL submissions pay off for shallow triangles spanning
+            // thousands of pixels, where each wide strip still contains mostly air.
+            let band_rows = if right - left > 1024
+                && width >= height * 4.
+                && twice_area * 4. < width * height
+            {
                 SOFTWARE_THIN_TRIANGLE_BAND_ROWS
             } else {
                 SOFTWARE_TRIANGLE_BAND_ROWS
             };
-        let max_rows = (limit / i64::from(right - left)).clamp(1, i64::from(band_rows)) as i32;
-        let rows = ((bottom - top) / 4).clamp(1, max_rows);
-        let result = (|| {
+            let max_rows = (limit / i64::from(right - left)).clamp(1, i64::from(band_rows)) as i32;
+            let rows = ((bottom - top) / 4).clamp(1, max_rows);
             for y in (top..bottom).step_by(rows as usize) {
                 let end = (y + rows).min(bottom);
                 let Some((x, w)) = triangle_strip(points, y, end, left, right) else {
                     continue;
                 };
-                renderer.try_set_clip_rect(Some(&SDL_Rect {
-                    x,
-                    y,
-                    w,
-                    h: end - y,
-                }))?;
-                submit(triangle)?;
+                submit(
+                    Some(SDL_Rect {
+                        x,
+                        y,
+                        w,
+                        h: end - y,
+                    }),
+                    triangle,
+                )?;
             }
-            Ok(())
-        })();
-        result.and(renderer.try_set_clip_rect(clip.as_ref()))?;
-        first = offset + 3;
+            first = offset + 3;
+        }
+        submit(clip, &indices[first..])
+    })();
+    // Consecutive banded triangles can go directly to the next strip.
+    // Restore the original clip before any ordinary draw or on exit.
+    if result.is_err() || current_clip != clip {
+        result.and(renderer.try_set_clip_rect(clip.as_ref()))
+    } else {
+        result
     }
-    submit(&indices[first..])
 }
 
 fn triangle_strip(

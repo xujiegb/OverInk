@@ -423,41 +423,51 @@ impl Gui {
             }
             SDL_EVENT_TEXT_INPUT => {
                 if let Some((text, timestamp)) = text_input_data(e, id) {
-                    let event = if self.end_composition(timestamp) {
-                        Event::Ime(egui::ImeEvent::Commit(text))
-                    } else {
-                        Event::Text(text)
-                    };
-                    self.raw.events.push(event);
+                    self.queue_text_input(text, timestamp);
                 }
             }
             SDL_EVENT_TEXT_EDITING => {
-                let Some(edit) = text_editing_data(e, id) else {
-                    return;
-                };
-                let text = edit.text;
-                if text.is_empty() {
-                    self.cancel_composition(edit.timestamp);
-                    return;
+                if let Some(edit) = text_editing_data(e, id) {
+                    self.queue_text_editing(edit);
                 }
-                self.composing = true;
-                self.composition_ended = None;
-                let active_range_chars = if edit.start >= 0 && edit.length >= 0 {
-                    let count = text.chars().count();
-                    let start = (edit.start as usize).min(count);
-                    let end = (start + edit.length as usize).min(count);
-                    Some(start..end)
-                } else {
-                    None
-                };
-                self.raw.events.push(Event::Ime(egui::ImeEvent::Preedit {
-                    text,
-                    active_range_chars,
-                }));
             }
             _ => {}
         }
     }
+
+    pub(crate) fn queue_text_input(&mut self, text: String, timestamp: u64) {
+        self.last_mouse_motion = false;
+        let event = if self.end_composition(timestamp) {
+            Event::Ime(egui::ImeEvent::Commit(text))
+        } else {
+            Event::Text(text)
+        };
+        self.raw.events.push(event);
+    }
+
+    pub(crate) fn queue_text_editing(&mut self, edit: TextEditingData) {
+        self.last_mouse_motion = false;
+        let text = edit.text;
+        if text.is_empty() {
+            self.cancel_composition(edit.timestamp);
+            return;
+        }
+        self.composing = true;
+        self.composition_ended = None;
+        let active_range_chars = if edit.start >= 0 && edit.length >= 0 {
+            let count = text.chars().count();
+            let start = (edit.start as usize).min(count);
+            let end = (start + edit.length as usize).min(count);
+            Some(start..end)
+        } else {
+            None
+        };
+        self.raw.events.push(Event::Ime(egui::ImeEvent::Preedit {
+            text,
+            active_range_chars,
+        }));
+    }
+
     fn touch_event(&mut self, event: SDL_TouchFingerEvent, size: [f32; 2]) {
         let key = TouchKey::from(event);
         let phase = match event.r#type {
