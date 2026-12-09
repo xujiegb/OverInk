@@ -586,65 +586,58 @@ pub fn wayland_scale_to_display_forced() -> bool {
     WAYLAND_SCALE_TO_DISPLAY_FORCED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Display IDs come from SDL enumeration. Only these known queries can
-/// cross into the native display backend; no foreign buffers escape.
 enum DisplayBoundsKind {
     Full,
     Usable,
 }
-enum NativeDisplayQuery<'a> {
-    Bounds(u32, DisplayBoundsKind, &'a mut [i32; 4]),
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    DesktopMode(u32, &'a mut ([i32; 2], f32)),
-}
 
-fn native_display_query(query: NativeDisplayQuery<'_>) -> Result<(), String> {
-    if !is_main_thread() {
-        return Err("SDL display query requires the main thread".into());
+fn video_displays() -> Result<Vec<sdl3::video::Display>, String> {
+    if !is_main_thread() || !SDL_VIDEO_READY.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("SDL display query requires the active video thread".into());
     }
-    // SAFETY: The SDL video subsystem and display ID are checked by SDL.
-    // These queries only borrow initialized output rectangles or SDL-owned
-    // desktop-mode storage, and copy all scalar fields before returning.
-    unsafe {
-        match query {
-            NativeDisplayQuery::Bounds(id, kind, output) => {
-                let mut bounds = SDL_Rect::default();
-                let display = SDL_DisplayID(id);
-                check(match kind {
-                    DisplayBoundsKind::Full => SDL_GetDisplayBounds(display, &mut bounds),
-                    DisplayBoundsKind::Usable => SDL_GetDisplayUsableBounds(display, &mut bounds),
-                })?;
-                *output = [bounds.x, bounds.y, bounds.w, bounds.h];
-            }
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            NativeDisplayQuery::DesktopMode(id, output) => {
-                let mode = SDL_GetDesktopDisplayMode(SDL_DisplayID(id))
-                    .as_ref()
-                    .ok_or_else(error)?;
-                *output = ([mode.w, mode.h], mode.pixel_density);
-            }
-        }
+    let displays = sdl3::init()
+        .and_then(|context| context.video())
+        .and_then(|video| video.displays())
+        .map_err(|error| error.to_string())?;
+    if displays.len() > 256 {
+        return Err("SDL returned an invalid display count".into());
     }
-    Ok(())
+    Ok(displays)
 }
 
-fn query_display_bounds(id: u32, kind: DisplayBoundsKind) -> Result<[i32; 4], String> {
-    let mut bounds = [0; 4];
-    native_display_query(NativeDisplayQuery::Bounds(id, kind, &mut bounds))?;
-    Ok(bounds)
+fn display_by_id(id: u32) -> Result<sdl3::video::Display, String> {
+    video_displays()?
+        .into_iter()
+        .find(|display| display.to_ll().0 == id)
+        .ok_or_else(|| format!("SDL display {id} is unavailable"))
 }
 
-/// Return usable display bounds only when SDL provides them.
+fn display_bounds(
+    display: sdl3::video::Display,
+    kind: DisplayBoundsKind,
+) -> Result<[i32; 4], String> {
+    let bounds = match kind {
+        DisplayBoundsKind::Full => display.get_bounds(),
+        DisplayBoundsKind::Usable => display.get_usable_bounds(),
+    }
+    .map_err(|error| error.to_string())?;
+    Ok([
+        bounds.x(),
+        bounds.y(),
+        bounds.width() as i32,
+        bounds.height() as i32,
+    ])
+}
+
 pub fn usable_display_bounds(id: u32) -> Option<[i32; 4]> {
-    query_display_bounds(id, DisplayBoundsKind::Usable).ok()
+    display_bounds(display_by_id(id).ok()?, DisplayBoundsKind::Usable).ok()
 }
 
 /// Read the native mode's logical dimensions and pixel density.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn desktop_display_mode(id: u32) -> Option<([i32; 2], f32)> {
-    let mut mode = ([0; 2], 0.);
-    native_display_query(NativeDisplayQuery::DesktopMode(id, &mut mode)).ok()?;
-    Some(mode)
+    let mode = display_by_id(id).ok()?.get_mode().ok()?;
+    Some(([mode.w, mode.h], mode.pixel_density))
 }
 
 // Consolidate the checked SDL_Event union reads in one audited boundary.
@@ -833,16 +826,7 @@ pub fn push_macos_direct_touch(window_id: u32, finger_id: u64, phase: u32, x: f3
 
 /// Copy metadata from the displays reported by the SDL video subsystem.
 pub fn display_info() -> Result<Vec<crate::display::Display>, String> {
-    if !is_main_thread() || !SDL_VIDEO_READY.load(std::sync::atomic::Ordering::Acquire) {
-        return Err("SDL display query requires the active video thread".into());
-    }
-    let displays = sdl3::init()
-        .and_then(|context| context.video())
-        .and_then(|video| video.displays())
-        .map_err(|error| error.to_string())?;
-    if displays.len() > 256 {
-        return Err("SDL returned an invalid display count".into());
-    }
+    let displays = video_displays()?;
     // SAFETY: SDL validates each display ID. The name and current mode are
     // borrowed on the video thread and their data is copied before returning.
     unsafe {
@@ -851,7 +835,7 @@ pub fn display_info() -> Result<Vec<crate::display::Display>, String> {
             .enumerate()
             .map(|(i, display)| {
                 let id = display.to_ll();
-                let bounds = query_display_bounds(id.0, DisplayBoundsKind::Full)?;
+                let bounds = display_bounds(display, DisplayBoundsKind::Full)?;
                 let name = SDL_GetDisplayName(id);
                 let refresh = SDL_GetCurrentDisplayMode(id).as_ref().map_or(0., |mode| {
                     if mode.refresh_rate_numerator > 0 && mode.refresh_rate_denominator > 0 {
@@ -955,25 +939,6 @@ fn event_text(
             .into_owned()
     };
     Some((text, timestamp, start, length))
-}
-
-/// Synchronously deliver a synthetic SDL text event for smoke checks and
-/// IME regressions. Keep its C string and native payload inside this adapter,
-/// rather than duplicating pointer construction in the application.
-pub(crate) fn with_synthetic_text_event(
-    ty: SDL_EventType,
-    id: SDL_WindowID,
-    text: &CStr,
-    timestamp: u64,
-    deliver: impl FnOnce(&SDL_Event),
-) {
-    let text = text.as_ptr();
-    let event = if ty == SDL_EVENT_TEXT_EDITING {
-        event_packet!(edit: SDL_TextEditingEvent; r#type: ty, timestamp, windowID: id, text)
-    } else {
-        event_packet!(text: SDL_TextInputEvent; r#type: SDL_EVENT_TEXT_INPUT, timestamp, windowID: id, text)
-    };
-    deliver(&event);
 }
 
 /// Return text input while the SDL event's native text pointer remains valid.
@@ -1377,7 +1342,15 @@ impl Window {
                     Ok(())
                 }
                 WindowCommand::SetParent(parent) => {
-                    let raw = parent.map_or(ptr::null_mut(), |window| window.raw.as_ptr());
+                    let raw = if let Some(parent) = parent {
+                        let candidate = SDL_GetWindowFromID(parent.id);
+                        if NonNull::new(candidate) != Some(parent.raw) {
+                            return Err("SDL parent window has been destroyed".into());
+                        }
+                        candidate
+                    } else {
+                        ptr::null_mut()
+                    };
                     if SDL_GetWindowParent(native) == raw {
                         return Ok(());
                     }
@@ -1527,17 +1500,23 @@ impl Window {
                         owner: None,
                     });
                 }
-                WindowCreation::Tooltip(parent, [x, y, w, h]) => SDL_CreatePopupWindow(
-                    parent.raw.as_ptr(),
-                    *x,
-                    *y,
-                    *w,
-                    *h,
-                    SDL_WINDOW_TOOLTIP
-                        | SDL_WINDOW_HIDDEN
-                        | SDL_WINDOW_HIGH_PIXEL_DENSITY
-                        | SDL_WINDOW_NOT_FOCUSABLE,
-                ),
+                WindowCreation::Tooltip(parent, [x, y, w, h]) => {
+                    let native = SDL_GetWindowFromID(parent.id);
+                    if NonNull::new(native) != Some(parent.raw) {
+                        return Err("SDL tooltip parent has been destroyed".into());
+                    }
+                    SDL_CreatePopupWindow(
+                        native,
+                        *x,
+                        *y,
+                        *w,
+                        *h,
+                        SDL_WINDOW_TOOLTIP
+                            | SDL_WINDOW_HIDDEN
+                            | SDL_WINDOW_HIGH_PIXEL_DENSITY
+                            | SDL_WINDOW_NOT_FOCUSABLE,
+                    )
+                }
             };
             let window = NonNull::new(raw).ok_or_else(error)?;
             let id = SDL_GetWindowID(raw);
@@ -1896,7 +1875,7 @@ impl Window {
     }
     pub fn place_on_display(&self, id: u32, overlay: bool) -> Result<(), String> {
         let video = driver();
-        let [x, y, width, height] = query_display_bounds(id, DisplayBoundsKind::Full)?;
+        let [x, y, width, height] = display_bounds(display_by_id(id)?, DisplayBoundsKind::Full)?;
         if overlay && video == "wayland" {
             // XDG fullscreen hides unrelated content behind transparent
             // surfaces. Maximizing keeps the desktop in the compositor.
@@ -1922,7 +1901,8 @@ impl Window {
         // The display bounds and window position already have safe SDL
         // adapters. Compare in i64 to avoid overflow on unusual virtual
         // desktop layouts, without another raw FFI call here.
-        let [left, top, width, height] = query_display_bounds(id, DisplayBoundsKind::Usable)?;
+        let [left, top, width, height] =
+            display_bounds(display_by_id(id)?, DisplayBoundsKind::Usable)?;
         let [x, y] = self.position()?;
         let size = self.size();
         let center_x = i64::from(x) + (size[0] * 0.5) as i64;
@@ -2738,10 +2718,14 @@ impl Renderer {
         // SAFETY: The live Window and owned properties are valid through
         // renderer creation. A returned handle is checked before it is used.
         unsafe {
+            let native = SDL_GetWindowFromID(window.id);
+            if NonNull::new(native) != Some(window.raw) {
+                return Err("Cannot create a renderer for a destroyed SDL window".into());
+            }
             if !SDL_SetPointerProperty(
                 props.id(),
                 SDL_PROP_RENDERER_CREATE_WINDOW_POINTER,
-                window.raw.as_ptr().cast(),
+                native.cast(),
             ) {
                 return Err(error());
             }

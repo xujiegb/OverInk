@@ -28,6 +28,7 @@ const GEOMETRY_BATCH: usize = 24_576;
 // SDL software blending allocates a temporary surface the size of each
 // triangle's clipped bounding rectangle, even for a very thin diagonal.
 const SOFTWARE_TRIANGLE_PIXELS: i64 = 512 * 1024;
+const SOFTWARE_CLIPPED_SURFACE_PIXELS: i64 = 4 * 1024 * 1024;
 const SOFTWARE_TRIANGLE_BAND_ROWS: i32 = 64;
 const SOFTWARE_THIN_TRIANGLE_BAND_ROWS: i32 = 8;
 // Bound all retained ink and composition targets across displays, regardless
@@ -1828,13 +1829,17 @@ fn submit_ribbon(
     indices: &[u32],
     queued: &mut usize,
 ) -> Result<(), String> {
-    if indices.is_empty() {
-        return Ok(());
-    }
+    // A full 1080p frame can contain a triangle above the banding limit.
+    // Keep the same submission rules for tile and damage-clip boundaries.
+    let surface_limit = if region.is_some() || frame.clip.is_some() {
+        SOFTWARE_CLIPPED_SURFACE_PIXELS
+    } else {
+        SOFTWARE_TRIANGLE_PIXELS
+    };
     if texture.is_none()
         && frame.renderer.name == "software"
         && (region.is_some() || frame.scale == [1.; 2])
-        && layer_bytes(frame.pixels, SDL_PIXELFORMAT_RGBA32) > MAX_INK_TEXTURE_BYTES / 2
+        && i64::from(frame.pixels[0]) * i64::from(frame.pixels[1]) > surface_limit
     {
         let renderer = frame.renderer;
         let opaque = vertices.iter().all(|vertex| vertex.color.a == 1.);
@@ -1872,76 +1877,93 @@ fn submit_banded(
     let Some(visible) = clip.map_or(Some(surface), |clip| pixel_intersection(surface, clip)) else {
         return Ok(());
     };
-    let mut submit = |indices: &[u32]| {
+    if rect_area(visible) <= limit {
+        return submit_geometry(renderer, GeometryTexture::Solid, vertices, indices, queued);
+    }
+    let mut current_clip = clip;
+    let mut submit = |next_clip, indices: &[u32]| {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        if current_clip != next_clip {
+            current_clip = next_clip;
+            renderer.try_set_clip_rect(current_clip.as_ref())?;
+        }
         submit_geometry(renderer, GeometryTexture::Solid, vertices, indices, queued)
     };
-    if rect_area(visible) <= limit {
-        return submit(indices);
-    }
-    let mut first = 0;
-    for (index, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
-        let [a, b, c] = triangle.map(|index| &vertices[index as usize]);
-        // SDL only merges uniformly colored rectangle pairs.
-        let uniform = a.color.a == b.color.a && b.color.a == c.color.a;
-        let [a, b, c] = [a.position, b.position, c.position];
-        if uniform
-            && (a.x == b.x || b.x == c.x || c.x == a.x)
-            && (a.y == b.y || b.y == c.y || c.y == a.y)
-        {
-            continue;
-        }
-        let left = (a.x.min(b.x).min(c.x) as i32).clamp(visible.x, visible.x + visible.w);
-        let right = (a.x.max(b.x).max(c.x) as i32).clamp(visible.x, visible.x + visible.w);
-        let top = (a.y.min(b.y).min(c.y) as i32).clamp(visible.y, visible.y + visible.h);
-        let bottom = (a.y.max(b.y).max(c.y) as i32).clamp(visible.y, visible.y + visible.h);
-        // These triangles have no software pixels inside the clip.
-        if left == right || top == bottom {
+    let result = (|| {
+        let mut first = 0;
+        for (index, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
+            let [a, b, c] = triangle.map(|index| &vertices[index as usize]);
+            // SDL only merges uniformly colored rectangle pairs.
+            let uniform = a.color.a == b.color.a && b.color.a == c.color.a;
+            let [a, b, c] = [a.position, b.position, c.position];
+            if uniform
+                && (a.x == b.x || b.x == c.x || c.x == a.x)
+                && (a.y == b.y || b.y == c.y || c.y == a.y)
+            {
+                continue;
+            }
+            let left = (a.x.min(b.x).min(c.x) as i32).clamp(visible.x, visible.x + visible.w);
+            let right = (a.x.max(b.x).max(c.x) as i32).clamp(visible.x, visible.x + visible.w);
+            let top = (a.y.min(b.y).min(c.y) as i32).clamp(visible.y, visible.y + visible.h);
+            let bottom = (a.y.max(b.y).max(c.y) as i32).clamp(visible.y, visible.y + visible.h);
+            // These triangles have no software pixels inside the clip.
+            if left == right || top == bottom {
+                let offset = index * 3;
+                submit(clip, &indices[first..offset])?;
+                first = offset + 3;
+                continue;
+            }
+            if i64::from(right - left) * i64::from(bottom - top) <= limit {
+                continue;
+            }
             let offset = index * 3;
-            submit(&indices[first..offset])?;
-            first = offset + 3;
-            continue;
-        }
-        if i64::from(right - left) * i64::from(bottom - top) <= limit {
-            continue;
-        }
-        let offset = index * 3;
-        submit(&indices[first..offset])?;
-        // SDL truncates vertices; intersect integer edges and pad for rounding.
-        let points = [a, b, c].map(|p| [f64::from(p.x as i32), f64::from(p.y as i32)]);
-        let [[ax, ay], [bx, by], [cx, cy]] = points;
-        let twice_area = ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)).abs();
-        let width = ax.max(bx).max(cx) - ax.min(bx).min(cx);
-        let height = ay.max(by).max(cy) - ay.min(by).min(cy);
-        // Extra SDL submissions pay off for shallow triangles spanning
-        // thousands of pixels, where each wide strip still contains mostly air.
-        let band_rows =
-            if right - left > 1024 && width >= height * 4. && twice_area * 8. < width * height {
+            submit(clip, &indices[first..offset])?;
+            // SDL truncates vertices; intersect integer edges and pad for rounding.
+            let points = [a, b, c].map(|p| [f64::from(p.x as i32), f64::from(p.y as i32)]);
+            let [[ax, ay], [bx, by], [cx, cy]] = points;
+            let twice_area = ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)).abs();
+            let width = ax.max(bx).max(cx) - ax.min(bx).min(cx);
+            let height = ay.max(by).max(cy) - ay.min(by).min(cy);
+            // Extra SDL submissions pay off for shallow triangles spanning
+            // thousands of pixels, where each wide strip still contains mostly air.
+            let band_rows = if right - left > 1024
+                && width >= height * 4.
+                && twice_area * 4. < width * height
+            {
                 SOFTWARE_THIN_TRIANGLE_BAND_ROWS
             } else {
                 SOFTWARE_TRIANGLE_BAND_ROWS
             };
-        let max_rows = (limit / i64::from(right - left)).clamp(1, i64::from(band_rows)) as i32;
-        let rows = ((bottom - top) / 4).clamp(1, max_rows);
-        let result = (|| {
+            let max_rows = (limit / i64::from(right - left)).clamp(1, i64::from(band_rows)) as i32;
+            let rows = ((bottom - top) / 4).clamp(1, max_rows);
             for y in (top..bottom).step_by(rows as usize) {
                 let end = (y + rows).min(bottom);
                 let Some((x, w)) = triangle_strip(points, y, end, left, right) else {
                     continue;
                 };
-                renderer.try_set_clip_rect(Some(&SDL_Rect {
-                    x,
-                    y,
-                    w,
-                    h: end - y,
-                }))?;
-                submit(triangle)?;
+                submit(
+                    Some(SDL_Rect {
+                        x,
+                        y,
+                        w,
+                        h: end - y,
+                    }),
+                    triangle,
+                )?;
             }
-            Ok(())
-        })();
-        result.and(renderer.try_set_clip_rect(clip.as_ref()))?;
-        first = offset + 3;
+            first = offset + 3;
+        }
+        submit(clip, &indices[first..])
+    })();
+    // Consecutive banded triangles can go directly to the next strip.
+    // Restore the original clip before any ordinary draw or on exit.
+    if result.is_err() || current_clip != clip {
+        result.and(renderer.try_set_clip_rect(clip.as_ref()))
+    } else {
+        result
     }
-    submit(&indices[first..])
 }
 
 fn triangle_strip(
@@ -2302,6 +2324,47 @@ mod tests {
         Ok(())
     }
 
+    fn diagonal_geometry(frame: &Frame<'_>) -> (Vec<SDL_Vertex>, Vec<u32>) {
+        let [width, height] = frame.pixels;
+        let stroke = Stroke {
+            width: 18.,
+            points: [
+                Point::new(12.5, 12.5, 1., [0.; 2]),
+                Point::new(width as f32 - 12.5, height as f32 - 12.5, 1., [0.; 2]),
+            ]
+            .to_vec(),
+            ..Stroke::default()
+        };
+        let mesh = geometry::mesh(&stroke, frame.aa);
+        let mut vertices = Vec::new();
+        set_vertices(
+            &mesh,
+            &mut vertices,
+            [0.2, 0.6, 0.8],
+            stroke.opacity,
+            [1.; 2],
+            [0; 2],
+            false,
+        );
+        (vertices, mesh.indices)
+    }
+
+    #[test]
+    fn full_hd_software_diagonal_matches_unbanded_pixels() -> TestResult {
+        let canvas = TestCanvas::new([1920, 1080])?;
+        let frame = canvas.frame();
+        let (vertices, indices) = diagonal_geometry(&frame);
+        canvas.renderer.clear([0.; 4])?;
+        let mut queued = 0;
+        submit_ribbon(&frame, None, None, &vertices, &indices, &mut queued)?;
+        assert!(queued > indices.len());
+        let banded = canvas.pixels()?;
+        canvas.renderer.clear([0.; 4])?;
+        submit(frame.renderer, None, &vertices, &indices, &mut 0)?;
+        assert!(canvas.pixels()? == banded);
+        Ok(())
+    }
+
     // A thin screen-spanning diagonal used to reserve almost an entire
     // second surface inside SDL for every blended triangle.
     #[test]
@@ -2310,33 +2373,14 @@ mod tests {
         for &[width, height] in profile_sizes() {
             let canvas = TestCanvas::new([width, height])?;
             let frame = canvas.frame();
-            let stroke = Stroke {
-                width: 18.,
-                points: [
-                    Point::new(12.5, 12.5, 1., [0.; 2]),
-                    Point::new(width as f32 - 12.5, height as f32 - 12.5, 1., [0.; 2]),
-                ]
-                .to_vec(),
-                ..Stroke::default()
-            };
-            let mesh = geometry::mesh(&stroke, frame.aa);
-            let mut vertices = Vec::new();
-            set_vertices(
-                &mesh,
-                &mut vertices,
-                [0.2, 0.6, 0.8],
-                stroke.opacity,
-                [1.; 2],
-                [0; 2],
-                false,
-            );
+            let (vertices, indices) = diagonal_geometry(&frame);
             let reference = std::env::var_os("OVERINK_PROFILE_DIAGONAL_REFERENCE").is_some();
             profile_frames([width, height], "diagonal", 4, |_| {
                 canvas.renderer.clear([0.; 4])?;
                 if reference {
-                    submit(frame.renderer, None, &vertices, &mesh.indices, &mut 0)?;
+                    submit(frame.renderer, None, &vertices, &indices, &mut 0)?;
                 } else {
-                    submit_ribbon(&frame, None, None, &vertices, &mesh.indices, &mut 0)?;
+                    submit_ribbon(&frame, None, None, &vertices, &indices, &mut 0)?;
                 }
                 canvas.renderer.present()?;
                 Ok(())

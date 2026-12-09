@@ -763,7 +763,7 @@ impl App {
             // String for every pointer movement. Reset geometry from the
             // committed source so deltas remain absolute, not cumulative.
             let source = item.as_ref();
-            let mut preview = press.preview.take().unwrap_or_else(|| (*source).clone());
+            let preview = press.preview.get_or_insert_with(|| source.clone());
             preview.origin = source.origin;
             preview.size = source.size;
             preview.font_size = source.font_size;
@@ -781,7 +781,6 @@ impl App {
                 }
             }
             state.selected = Some(index);
-            press.preview = Some(preview);
         }
     }
 
@@ -2010,7 +2009,6 @@ mod tests {
         gui::Gui,
         sdl::*,
     };
-    use std::ffi::CString;
 
     const SIZE: [f32; 2] = [800., 600.];
 
@@ -2079,13 +2077,16 @@ mod tests {
     }
 
     fn ime_at(gui: &mut Gui, event_type: SDL_EventType, value: &str, timestamp: u64) {
-        let Ok(value) = CString::new(value) else {
-            panic!("IME test strings must not contain NUL bytes");
-        };
-        let id = SDL_WindowID(1);
-        with_synthetic_text_event(event_type, id, &value, timestamp, |event| {
-            gui.event(event, id, SIZE);
-        });
+        if event_type == SDL_EVENT_TEXT_EDITING {
+            gui.queue_text_editing(TextEditingData {
+                timestamp,
+                text: value.into(),
+                start: 0,
+                length: 0,
+            });
+        } else {
+            gui.queue_text_input(value.into(), timestamp);
+        }
     }
 
     fn key_down(gui: &mut Gui, key: SDL_Keycode) {

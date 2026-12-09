@@ -611,6 +611,12 @@ impl Canvas {
         self.invalidate(DirtyReason::Overlay);
     }
 
+    pub(super) fn queue_text_input(&mut self, text: String) {
+        self.text
+            .get_or_insert_with(Gui::new)
+            .queue_text_input(text, 0);
+    }
+
     pub fn flush_text_events(&mut self, app: &mut App, theme: egui::Theme) -> Result<(), String> {
         if app.input.text.editing()
             && self
