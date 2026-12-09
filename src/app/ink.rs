@@ -28,6 +28,7 @@ const GEOMETRY_BATCH: usize = 24_576;
 // SDL software blending allocates a temporary surface the size of each
 // triangle's clipped bounding rectangle, even for a very thin diagonal.
 const SOFTWARE_TRIANGLE_PIXELS: i64 = 512 * 1024;
+const SOFTWARE_CLIPPED_SURFACE_PIXELS: i64 = 4 * 1024 * 1024;
 const SOFTWARE_TRIANGLE_BAND_ROWS: i32 = 64;
 const SOFTWARE_THIN_TRIANGLE_BAND_ROWS: i32 = 8;
 // Bound all retained ink and composition targets across displays, regardless
@@ -1828,11 +1829,17 @@ fn submit_ribbon(
     indices: &[u32],
     queued: &mut usize,
 ) -> Result<(), String> {
+    // A full 1080p frame can contain a triangle above the banding limit.
+    // Keep the same submission rules for tile and damage-clip boundaries.
+    let surface_limit = if region.is_some() || frame.clip.is_some() {
+        SOFTWARE_CLIPPED_SURFACE_PIXELS
+    } else {
+        SOFTWARE_TRIANGLE_PIXELS
+    };
     if texture.is_none()
         && frame.renderer.name == "software"
         && (region.is_some() || frame.scale == [1.; 2])
-        // Even a 1080p surface can contain a triangle above the banding limit.
-        && i64::from(frame.pixels[0]) * i64::from(frame.pixels[1]) > SOFTWARE_TRIANGLE_PIXELS
+        && i64::from(frame.pixels[0]) * i64::from(frame.pixels[1]) > surface_limit
     {
         let renderer = frame.renderer;
         let opaque = vertices.iter().all(|vertex| vertex.color.a == 1.);
@@ -2300,6 +2307,47 @@ mod tests {
         Ok(())
     }
 
+    fn diagonal_geometry(frame: &Frame<'_>) -> (Vec<SDL_Vertex>, Vec<u32>) {
+        let [width, height] = frame.pixels;
+        let stroke = Stroke {
+            width: 18.,
+            points: [
+                Point::new(12.5, 12.5, 1., [0.; 2]),
+                Point::new(width as f32 - 12.5, height as f32 - 12.5, 1., [0.; 2]),
+            ]
+            .to_vec(),
+            ..Stroke::default()
+        };
+        let mesh = geometry::mesh(&stroke, frame.aa);
+        let mut vertices = Vec::new();
+        set_vertices(
+            &mesh,
+            &mut vertices,
+            [0.2, 0.6, 0.8],
+            stroke.opacity,
+            [1.; 2],
+            [0; 2],
+            false,
+        );
+        (vertices, mesh.indices)
+    }
+
+    #[test]
+    fn full_hd_software_diagonal_matches_unbanded_pixels() -> TestResult {
+        let canvas = TestCanvas::new([1920, 1080])?;
+        let frame = canvas.frame();
+        let (vertices, indices) = diagonal_geometry(&frame);
+        canvas.renderer.clear([0.; 4])?;
+        let mut queued = 0;
+        submit_ribbon(&frame, None, None, &vertices, &indices, &mut queued)?;
+        assert!(queued > indices.len());
+        let banded = canvas.pixels()?;
+        canvas.renderer.clear([0.; 4])?;
+        submit(frame.renderer, None, &vertices, &indices, &mut 0)?;
+        assert!(canvas.pixels()? == banded);
+        Ok(())
+    }
+
     // A thin screen-spanning diagonal used to reserve almost an entire
     // second surface inside SDL for every blended triangle.
     #[test]
@@ -2308,33 +2356,14 @@ mod tests {
         for &[width, height] in profile_sizes() {
             let canvas = TestCanvas::new([width, height])?;
             let frame = canvas.frame();
-            let stroke = Stroke {
-                width: 18.,
-                points: [
-                    Point::new(12.5, 12.5, 1., [0.; 2]),
-                    Point::new(width as f32 - 12.5, height as f32 - 12.5, 1., [0.; 2]),
-                ]
-                .to_vec(),
-                ..Stroke::default()
-            };
-            let mesh = geometry::mesh(&stroke, frame.aa);
-            let mut vertices = Vec::new();
-            set_vertices(
-                &mesh,
-                &mut vertices,
-                [0.2, 0.6, 0.8],
-                stroke.opacity,
-                [1.; 2],
-                [0; 2],
-                false,
-            );
+            let (vertices, indices) = diagonal_geometry(&frame);
             let reference = std::env::var_os("OVERINK_PROFILE_DIAGONAL_REFERENCE").is_some();
             profile_frames([width, height], "diagonal", 4, |_| {
                 canvas.renderer.clear([0.; 4])?;
                 if reference {
-                    submit(frame.renderer, None, &vertices, &mesh.indices, &mut 0)?;
+                    submit(frame.renderer, None, &vertices, &indices, &mut 0)?;
                 } else {
-                    submit_ribbon(&frame, None, None, &vertices, &mesh.indices, &mut 0)?;
+                    submit_ribbon(&frame, None, None, &vertices, &indices, &mut 0)?;
                 }
                 canvas.renderer.present()?;
                 Ok(())
