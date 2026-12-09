@@ -1377,7 +1377,15 @@ impl Window {
                     Ok(())
                 }
                 WindowCommand::SetParent(parent) => {
-                    let raw = parent.map_or(ptr::null_mut(), |window| window.raw.as_ptr());
+                    let raw = if let Some(parent) = parent {
+                        let candidate = SDL_GetWindowFromID(parent.id);
+                        if NonNull::new(candidate) != Some(parent.raw) {
+                            return Err("SDL parent window has been destroyed".into());
+                        }
+                        candidate
+                    } else {
+                        ptr::null_mut()
+                    };
                     if SDL_GetWindowParent(native) == raw {
                         return Ok(());
                     }
@@ -1527,17 +1535,23 @@ impl Window {
                         owner: None,
                     });
                 }
-                WindowCreation::Tooltip(parent, [x, y, w, h]) => SDL_CreatePopupWindow(
-                    parent.raw.as_ptr(),
-                    *x,
-                    *y,
-                    *w,
-                    *h,
-                    SDL_WINDOW_TOOLTIP
-                        | SDL_WINDOW_HIDDEN
-                        | SDL_WINDOW_HIGH_PIXEL_DENSITY
-                        | SDL_WINDOW_NOT_FOCUSABLE,
-                ),
+                WindowCreation::Tooltip(parent, [x, y, w, h]) => {
+                    let native = SDL_GetWindowFromID(parent.id);
+                    if NonNull::new(native) != Some(parent.raw) {
+                        return Err("SDL tooltip parent has been destroyed".into());
+                    }
+                    SDL_CreatePopupWindow(
+                        native,
+                        *x,
+                        *y,
+                        *w,
+                        *h,
+                        SDL_WINDOW_TOOLTIP
+                            | SDL_WINDOW_HIDDEN
+                            | SDL_WINDOW_HIGH_PIXEL_DENSITY
+                            | SDL_WINDOW_NOT_FOCUSABLE,
+                    )
+                }
             };
             let window = NonNull::new(raw).ok_or_else(error)?;
             let id = SDL_GetWindowID(raw);
@@ -2738,10 +2752,14 @@ impl Renderer {
         // SAFETY: The live Window and owned properties are valid through
         // renderer creation. A returned handle is checked before it is used.
         unsafe {
+            let native = SDL_GetWindowFromID(window.id);
+            if NonNull::new(native) != Some(window.raw) {
+                return Err("Cannot create a renderer for a destroyed SDL window".into());
+            }
             if !SDL_SetPointerProperty(
                 props.id(),
                 SDL_PROP_RENDERER_CREATE_WINDOW_POINTER,
-                window.raw.as_ptr().cast(),
+                native.cast(),
             ) {
                 return Err(error());
             }

@@ -1828,13 +1828,11 @@ fn submit_ribbon(
     indices: &[u32],
     queued: &mut usize,
 ) -> Result<(), String> {
-    if indices.is_empty() {
-        return Ok(());
-    }
     if texture.is_none()
         && frame.renderer.name == "software"
         && (region.is_some() || frame.scale == [1.; 2])
-        && layer_bytes(frame.pixels, SDL_PIXELFORMAT_RGBA32) > MAX_INK_TEXTURE_BYTES / 2
+        // Even a 1080p surface can contain a triangle above the banding limit.
+        && i64::from(frame.pixels[0]) * i64::from(frame.pixels[1]) > SOFTWARE_TRIANGLE_PIXELS
     {
         let renderer = frame.renderer;
         let opaque = vertices.iter().all(|vertex| vertex.color.a == 1.);

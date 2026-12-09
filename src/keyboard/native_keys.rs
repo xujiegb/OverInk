@@ -4,11 +4,16 @@
 //! SDL_TextInput remains active: the system IME owns preedit and candidates.
 //! Do not use Unicode text injection for ASCII keys; it bypasses IME composition.
 //!
-//! macOS requires Accessibility permission, requested by enigo's safe API.
-//! On Windows the virtual-key events are sent through the system SendInput API
-//! by the dependency. OverInk itself has no native pointers or FFI here.
-use enigo::{Direction, Enigo, Key, Keyboard, Settings};
-use std::cell::RefCell;
+//! Core Graphics and WinSafe send the platform's native key events.
+#[cfg(target_os = "macos")]
+use core_graphics::event::KeyCode;
+#[cfg(target_os = "macos")]
+use objc2_core_graphics::{
+    CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGPreflightPostEventAccess, CGRequestPostEventAccess,
+};
+#[cfg(target_os = "windows")]
+use winsafe::co::VK;
 
 #[cfg(not(test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,24 +24,6 @@ pub enum PhysicalKey {
     Return,
     Left,
     Right,
-}
-
-thread_local! {
-    static INJECTOR: RefCell<Option<Enigo>> = const { RefCell::new(None) };
-}
-
-fn with_injector<T>(action: impl FnOnce(&mut Enigo) -> Result<T, String>) -> Result<T, String> {
-    INJECTOR.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let injector = match &mut *guard {
-            Some(injector) => injector,
-            slot @ None => slot.insert(
-                Enigo::new(&Settings::default())
-                    .map_err(|e| format!("Could not initialize system key input: {e}"))?,
-            ),
-        };
-        action(injector)
-    })
 }
 
 // The physical QWERTY key, not the Unicode character, is what causes
@@ -77,28 +64,68 @@ fn base_key(ch: char) -> (char, bool) {
 }
 
 #[cfg(target_os = "windows")]
-fn physical_code(ch: char) -> Option<u32> {
-    match ch {
-        'a'..='z' => Some(u32::from(ch) - u32::from('a') + 0x41),
-        '0'..='9' => Some(u32::from(ch) - u32::from('0') + 0x30),
-        ' ' => Some(0x20),
-        '-' => Some(0xBD),
-        '=' => Some(0xBB),
-        '[' => Some(0xDB),
-        ']' => Some(0xDD),
-        '\\' => Some(0xDC),
-        ';' => Some(0xBA),
-        '\'' => Some(0xDE),
-        ',' => Some(0xBC),
-        '.' => Some(0xBE),
-        '/' => Some(0xBF),
-        '`' => Some(0xC0),
-        _ => None,
-    }
+fn physical_code(ch: char) -> Option<VK> {
+    const LETTERS: [VK; 26] = [
+        VK::CHAR_A,
+        VK::CHAR_B,
+        VK::CHAR_C,
+        VK::CHAR_D,
+        VK::CHAR_E,
+        VK::CHAR_F,
+        VK::CHAR_G,
+        VK::CHAR_H,
+        VK::CHAR_I,
+        VK::CHAR_J,
+        VK::CHAR_K,
+        VK::CHAR_L,
+        VK::CHAR_M,
+        VK::CHAR_N,
+        VK::CHAR_O,
+        VK::CHAR_P,
+        VK::CHAR_Q,
+        VK::CHAR_R,
+        VK::CHAR_S,
+        VK::CHAR_T,
+        VK::CHAR_U,
+        VK::CHAR_V,
+        VK::CHAR_W,
+        VK::CHAR_X,
+        VK::CHAR_Y,
+        VK::CHAR_Z,
+    ];
+    const DIGITS: [VK; 10] = [
+        VK::CHAR_0,
+        VK::CHAR_1,
+        VK::CHAR_2,
+        VK::CHAR_3,
+        VK::CHAR_4,
+        VK::CHAR_5,
+        VK::CHAR_6,
+        VK::CHAR_7,
+        VK::CHAR_8,
+        VK::CHAR_9,
+    ];
+    Some(match ch {
+        'a'..='z' => LETTERS[(ch as u8 - b'a') as usize],
+        '0'..='9' => DIGITS[(ch as u8 - b'0') as usize],
+        ' ' => VK::SPACE,
+        '-' => VK::OEM_MINUS,
+        '=' => VK::OEM_PLUS,
+        '[' => VK::OEM_4,
+        ']' => VK::OEM_6,
+        '\\' => VK::OEM_5,
+        ';' => VK::OEM_1,
+        '\'' => VK::OEM_7,
+        ',' => VK::OEM_COMMA,
+        '.' => VK::OEM_PERIOD,
+        '/' => VK::OEM_2,
+        '`' => VK::OEM_3,
+        _ => return None,
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn physical_code(ch: char) -> Option<u32> {
+fn physical_code(ch: char) -> Option<u16> {
     match ch {
         'a' => Some(0),
         's' => Some(1),
@@ -157,56 +184,152 @@ pub fn supports_character(ch: char) -> bool {
     physical_code(ch).is_some()
 }
 
-fn send_with_modifier(keyboard: &mut Enigo, key: Key, modifier: Option<Key>) -> Result<(), String> {
-    if let Some(modifier) = modifier {
-        keyboard
-            .key(modifier, Direction::Press)
-            .map_err(|e| e.to_string())?;
-        // Always release after the click, even if the click returns an error:
-        // never leave Shift/Control/Win logically held.
-        let click = keyboard.key(key, Direction::Click);
-        let release = keyboard.key(modifier, Direction::Release);
-        click.map_err(|e| e.to_string())?;
-        release.map_err(|e| e.to_string())
-    } else {
-        keyboard
-            .key(key, Direction::Click)
-            .map_err(|e| e.to_string())
+#[cfg(target_os = "macos")]
+fn send_macos_key(key: u16, modifier: Option<(u16, CGEventFlags)>) -> Result<(), String> {
+    use std::sync::Once;
+
+    static REQUEST_ACCESS: Once = Once::new();
+    if !CGPreflightPostEventAccess() {
+        let mut granted = false;
+        REQUEST_ACCESS.call_once(|| granted = CGRequestPostEventAccess());
+        if !granted {
+            return Err(
+                "Allow OverInk in macOS System Settings > Privacy & Security > Accessibility"
+                    .into(),
+            );
+        }
     }
+    let source = CGEventSource::new(CGEventSourceStateID::Private)
+        .ok_or("Cannot create a macOS keyboard event source")?;
+    let event = |code, down, flags| {
+        let event = CGEvent::new_keyboard_event(Some(&source), code, down)
+            .ok_or("Cannot create a macOS keyboard event")?;
+        CGEvent::set_flags(Some(&event), flags | CGEventFlags::MaskNonCoalesced);
+        Ok::<_, &str>(event)
+    };
+
+    let mut flags = modifier.map_or(CGEventFlags::empty(), |(_, flags)| flags);
+    if matches!(key, KeyCode::LEFT_ARROW | KeyCode::RIGHT_ARROW) {
+        flags |= CGEventFlags::MaskNumericPad | CGEventFlags::MaskSecondaryFn;
+    }
+    let down = event(key, true, flags)?;
+    let up = event(key, false, flags)?;
+    let modifier = modifier
+        .map(|(code, flag)| {
+            Ok::<_, &str>((
+                event(code, true, flag)?,
+                event(code, false, CGEventFlags::empty())?,
+            ))
+        })
+        .transpose()?;
+    // Allocate the whole sequence before posting the first event so an
+    // allocation failure cannot leave a modifier logically pressed.
+    let post = |event: &CGEvent| CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
+    if let Some((down, _)) = &modifier {
+        post(down);
+    }
+    post(&down);
+    post(&up);
+    if let Some((_, up)) = &modifier {
+        post(up);
+    }
+    Ok(())
 }
 
-#[cfg(not(test))]
+#[cfg(all(target_os = "macos", not(test)))]
 pub fn send_key(action: PhysicalKey) -> Result<(), String> {
-    with_injector(|keyboard| {
-        let (key, modifier) = match action {
-            PhysicalKey::Char(ch) => {
-                let (base, shift) = base_key(ch);
-                let Some(code) = physical_code(base) else {
-                    return Err(format!("No physical key maps to {ch:?}"));
-                };
-                (Key::Other(code), shift.then_some(Key::Shift))
-            }
-            PhysicalKey::Space => (Key::Space, None),
-            PhysicalKey::Backspace => (Key::Backspace, None),
-            PhysicalKey::Return => (Key::Return, None),
-            PhysicalKey::Left => (Key::LeftArrow, None),
-            PhysicalKey::Right => (Key::RightArrow, None),
-        };
-        send_with_modifier(keyboard, key, modifier)
-    })
+    let (key, modifier) = match action {
+        PhysicalKey::Char(ch) => {
+            let (base, shift) = base_key(ch);
+            let key =
+                physical_code(base).ok_or_else(|| format!("No physical key maps to {ch:?}"))?;
+            (
+                key,
+                shift.then_some((KeyCode::SHIFT, CGEventFlags::MaskShift)),
+            )
+        }
+        PhysicalKey::Space => (KeyCode::SPACE, None),
+        PhysicalKey::Backspace => (KeyCode::DELETE, None),
+        PhysicalKey::Return => (KeyCode::RETURN, None),
+        PhysicalKey::Left => (KeyCode::LEFT_ARROW, None),
+        PhysicalKey::Right => (KeyCode::RIGHT_ARROW, None),
+    };
+    send_macos_key(key, modifier)
 }
 
-/// Invoke each OS's established input-source shortcut without pretending
-/// that a UTF-8 insert event changes the input language.
-/// Windows: Win+Space. macOS: Control+Space (user-configurable in Settings).
+#[cfg(target_os = "windows")]
+fn send_windows_key(key: VK, modifier: Option<VK>) -> Result<(), String> {
+    use winsafe::{
+        HwKbMouse, KEYBDINPUT, MapVirtualKey, SendInput,
+        co::{KEYEVENTF, MAPVK},
+    };
+
+    let event = |key: VK, pressed| {
+        let scan = MapVirtualKey(u32::from(key.raw()), MAPVK::VK_TO_VSC_EX);
+        let extended = if scan >> 8 == 0xe0 {
+            KEYEVENTF::EXTENDEDKEY
+        } else {
+            KEYEVENTF::NoValue
+        };
+        let direction = if pressed {
+            KEYEVENTF::NoValue
+        } else {
+            KEYEVENTF::KEYUP
+        };
+        HwKbMouse::Kb(KEYBDINPUT {
+            wVk: key,
+            wScan: (scan & 0xff) as u16,
+            dwFlags: extended | direction,
+            ..Default::default()
+        })
+    };
+    let send = |inputs: &[HwKbMouse]| SendInput(inputs).map_err(|error| error.to_string());
+    let up = event(key, false);
+    if let Some(modifier) = modifier {
+        send(&[event(modifier, true)])?;
+    }
+    let clicked = send(&[event(key, true), up]).and_then(|count| {
+        if count == 2 {
+            return Ok(());
+        }
+        if count == 1 {
+            let _ = send(&[up]);
+        }
+        Err("Windows did not send the full keystroke".into())
+    });
+    let released = modifier.map_or(Ok(()), |modifier| {
+        send(&[event(modifier, false)]).map(|_| ())
+    });
+    clicked.and(released)
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+pub fn send_key(action: PhysicalKey) -> Result<(), String> {
+    let (key, modifier) = match action {
+        PhysicalKey::Char(ch) => {
+            let (base, shift) = base_key(ch);
+            let key =
+                physical_code(base).ok_or_else(|| format!("No physical key maps to {ch:?}"))?;
+            (key, shift.then_some(VK::SHIFT))
+        }
+        PhysicalKey::Space => (VK::SPACE, None),
+        PhysicalKey::Backspace => (VK::BACK, None),
+        PhysicalKey::Return => (VK::RETURN, None),
+        PhysicalKey::Left => (VK::LEFT, None),
+        PhysicalKey::Right => (VK::RIGHT, None),
+    };
+    send_windows_key(key, modifier)
+}
+
+/// Invoke the OS's input-source shortcut.
 pub fn switch_source() -> Result<(), String> {
-    with_injector(|keyboard| {
-        #[cfg(target_os = "windows")]
-        let modifier = Key::Meta;
-        #[cfg(target_os = "macos")]
-        let modifier = Key::Control;
-        send_with_modifier(keyboard, Key::Space, Some(modifier))
-    })
+    #[cfg(target_os = "windows")]
+    return send_windows_key(VK::SPACE, Some(VK::LWIN));
+    #[cfg(target_os = "macos")]
+    send_macos_key(
+        KeyCode::SPACE,
+        Some((KeyCode::CONTROL, CGEventFlags::MaskControl)),
+    )
 }
 
 #[cfg(test)]

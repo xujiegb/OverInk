@@ -763,7 +763,7 @@ impl App {
             // String for every pointer movement. Reset geometry from the
             // committed source so deltas remain absolute, not cumulative.
             let source = item.as_ref();
-            let mut preview = press.preview.take().unwrap_or_else(|| (*source).clone());
+            let preview = press.preview.get_or_insert_with(|| source.clone());
             preview.origin = source.origin;
             preview.size = source.size;
             preview.font_size = source.font_size;
@@ -781,7 +781,6 @@ impl App {
                 }
             }
             state.selected = Some(index);
-            press.preview = Some(preview);
         }
     }
 
