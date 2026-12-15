@@ -28,7 +28,7 @@ png = "0.18"
 tempfile = "3"
 
 [build-dependencies]
-cc = "=1.13.0"
+cc = "=1.14.0"
 
 [profile.release]
 lto = "fat"
